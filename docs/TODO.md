@@ -6,7 +6,7 @@
 
 ## 目前狀態
 
-v2.2.27 八項修復已公開交付，成品與原生 XHR 驗收完成。發布後 IAB 樣片仍載入 v2.2.26；待 Tampermonkey 完成更新後，續核新版執行本體、接線、控制中心與一次 1×／60 秒播放窗口。[本版驗收](TEST_REPORT.md#公開交付與安裝結案) · [前版 R1 紀錄](../archive/retired/docs/TEST_REPORT_HISTORY.md#v2226-r1-安裝驗收與供片調查)
+v2.2.27 八項修復已公開交付。成品、原生 XHR 與更新後的 Tampermonkey 抽驗均已完成，涵蓋執行本體、接線、控制中心及指定樣片的一次 1×／60 秒播放窗口。[本版安裝紀錄](TEST_REPORT.md#v2227-更新後安裝抽驗) · [前版 R1 紀錄](../archive/retired/docs/TEST_REPORT_HISTORY.md#v2226-r1-安裝驗收與供片調查)
 
 下一案優先調查 Auto 選到 2160p／60 fps 後的 2× 畫格掉落。先區分解碼、呈現與背景排程；當次 CDN 供片及判斷依據見 [R1 報告](TEST_REPORT.md#v2226-r1-安裝驗收與供片調查)。
 
