@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Bilibili CDN 台灣優化
 // @namespace    BiliCDN_TW
-// @version      2.2.26
+// @version      2.2.27
 // @description  台灣 CDN 與播放整合：自動選路、香港節點、起播與健康量測、慢請求重試及三頁控制中心
 // @author       jiyunshi <chocosensei214@gmail.com>
 // @license      MIT
@@ -1088,7 +1088,7 @@
       const decision = this.routes.plan(
         representation,
         demand,
-        this.session.get().affinity ? "representation" : "startup"
+        recordOutput ? this.session.get().affinity ? "representation" : "startup" : "output-preview"
       );
       const output = this.routes.playerOutput(
         representation,
@@ -1166,13 +1166,17 @@
         this.settings.subscribe((state) => {
           if (!state.earlyRetryEnabled || state.disabled) this.earlyRetry?.cancel("settings");
           this.visibility.setEnabled(!state.disabled);
-          if (!sameRouteSettings(state, routeSettings)) {
+          if (sameMeasurementSettings(state, routeSettings)) return;
+          const routeChanged = !sameRouteSettings(state, routeSettings);
+          const disabling = state.disabled && !routeSettings.disabled;
+          routeSettings = state;
+          if (routeChanged) {
             this.earlyRetry?.cancel("route-policy");
-            routeSettings = state;
             this.routes.invalidateForUserSetting();
-            this.measurement.reset();
-            this.recovery.reset();
           }
+          if (disabling || routeChanged)
+            this.measurement.reset(disabling ? "disabled" : "route-policy-changed");
+          if (routeChanged) this.recovery.reset();
         })
       );
     }
@@ -4516,7 +4520,9 @@
       if (!parsed || !source || !parsedSource || !parsedSource.replaceable || !this.isCatalogOnly() && parsedSource.kind !== "normal" || !context || this.settings.get().fixedHost || this.session.get().disabled)
         return null;
       const demand = this.#demandFor(context.representation, context.kind);
-      if (context.kind === "audio" && this.vault.startupMediaKind() !== "audio")
+      const owner = this.vault.startupMediaKind();
+      if (context.kind === "video" && owner === "audio") return null;
+      if (context.kind === "audio" && owner !== "audio")
         return { candidates: [], demand, originalHost: parsedSource.host, deferredToVideo: true };
       const candidates = [];
       for (const candidate of startupCandidates({
@@ -4704,18 +4710,20 @@
     plan(representation, demand, boundary, failedHost = null, requestBytes = null, timingBasis2) {
       const context = this.vault.identity(representation);
       if (!context) return this.#pass("missing-representation", null, demand.kind);
-      const previous = this.#currentPlan(representation);
+      const preview = boundary === "output-preview";
+      const previous = preview ? this.#planIdentities.get(representation) === context ? this.#plans.get(representation) : void 0 : this.#currentPlan(representation);
       const decision = this.#choose(
         context,
         demand,
-        boundary,
+        preview ? this.session.get().affinity ? "representation" : "startup" : boundary,
         failedHost,
         void 0,
         previous,
         requestBytes,
-        timingBasis2
+        timingBasis2,
+        preview
       );
-      this.#savePlan(representation, decision);
+      if (!preview) this.#savePlan(representation, decision);
       return decision;
     }
     recover(representation, demand, boundary, failedHost, requestBytes = null, timingBasis2) {
@@ -5101,7 +5109,8 @@
       const { primary, backups } = output;
       this.vault.registerAlias(representation, primary);
       for (const url of backups) this.vault.registerAlias(representation, url);
-      this.vault.registerOutput(representation, original, primary, backups, decision.id, source);
+      if (recordOutput)
+        this.vault.registerOutput(representation, original, primary, backups, decision.id, source);
       return this.isBilibiliMedia(primary) ? { primary, backups: backups.filter((url) => this.isBilibiliMedia(url)) } : { primary: "", backups: [] };
     }
     proposeChallenge(representation, preferNative, excludedHosts = /* @__PURE__ */ new Set(), catalogCursor = 0, priority) {
@@ -5594,7 +5603,7 @@
         action: { action: "route-fallback", id: actionId, kind, identity, decision }
       });
     }
-    #choose(context, demand, boundary, failedHost, sourceUrl, reuse, requestBytes = null, timingBasis2) {
+    #choose(context, demand, boundary, failedHost, sourceUrl, reuse, requestBytes = null, timingBasis2, preview = false) {
       const settings = this.settings.get();
       const { disabledCatalogHosts, defaultUnavailableHosts } = catalogRestrictions(
         settings.catalogOverrides
@@ -5612,7 +5621,7 @@
         () => this.isCatalogOnly(),
         (url, host) => this.#incompatible(url, host)
       );
-      const current = reuse ?? this.#currentPlan(context.representation), affinity = this.session.get().affinity;
+      const current = reuse ?? (preview ? void 0 : this.#currentPlan(context.representation)), affinity = this.session.get().affinity;
       const currentRoute = boundary === "representation" && context.kind === "video" && affinity ? { type: affinity.type, host: affinity.host } : current && current.action !== "block" && current.host ? { type: current.routeType, host: current.host } : context.kind === "video" && affinity ? { type: affinity.type, host: affinity.host } : null;
       const input = {
         completionBudget: this.completionBudget(
@@ -5644,7 +5653,7 @@
       const reusable = reuse && this.#decisionAllowed(reuse, context, demand.kind) && retainedRoute(input, ranking)?.candidate.host === reuse.host ? reuse : null;
       const pending = sourceUrl && boundary === "request" && timingBasis2 === "xhr-terminal" && context.kind === "video" && this.#pendingXhrTimeouts.size ? this.#pendingXhrTimeoutHosts(context) : null;
       if (reusable && !pending?.has(reusable.host ?? "")) return reusable;
-      const id2 = this.#nextId();
+      const id2 = preview ? decisionId("output-preview") : this.#nextId();
       const ordinary = reusable ?? chooseRoute(input, this.clock, id2, ranking);
       const decision = sourceUrl && ordinary.action !== "block" && ordinary.host && pending?.has(ordinary.host) ? this.#choosePendingXhrAlternative(
         context,
@@ -5654,7 +5663,7 @@
         id2,
         reuse
       ) ?? ordinary : ordinary;
-      if (decision === reuse) return decision;
+      if (preview || decision === reuse) return decision;
       this.session.noteDecision(id2);
       this.#remember(decision.id);
       this.#emit({ type: "route-planned", at: this.clock.now(), decision });
@@ -5899,7 +5908,7 @@
   var nextCursor = /* @__PURE__ */ __name((cursor) => Number.isSafeInteger(cursor) && cursor >= 0 && cursor < Number.MAX_SAFE_INTEGER ? cursor + 1 : 0, "nextCursor");
   var cancellationReason = /* @__PURE__ */ __name((signal) => "reason" in signal ? signal.reason : new DOMException("Aborted", "AbortError"), "cancellationReason");
   var MeasurementController = class {
-    constructor(routes, meta, probe, now, scheduler, rangeMetadata, random = () => 0, settings, monotonicNow = () => null, ids, readStartupSeeking) {
+    constructor(routes, meta, probe, now, scheduler, rangeMetadata, random = () => 0, settings, monotonicNow = () => null, ids, readStartupSeeking, isActuallyVisible = () => true) {
       this.routes = routes;
       this.meta = meta;
       this.probe = probe;
@@ -5907,20 +5916,11 @@
       this.scheduler = scheduler;
       this.rangeMetadata = rangeMetadata;
       this.random = random;
+      this.settings = settings;
       this.monotonicNow = monotonicNow;
       this.ids = ids;
       this.readStartupSeeking = readStartupSeeking;
-      if (settings) {
-        let previous = settings.get();
-        this.#stopSettings = settings.subscribe(() => {
-          const next = settings.get();
-          if (sameMeasurementSettings(previous, next)) return;
-          previous = next;
-          this.#marker++;
-          this.cancel("test-policy-changed");
-          this.#closeStartup("test-policy-changed");
-        });
-      }
+      this.isActuallyVisible = isActuallyVisible;
     }
     routes;
     meta;
@@ -5929,13 +5929,14 @@
     scheduler;
     rangeMetadata;
     random;
+    settings;
     monotonicNow;
     ids;
     readStartupSeeking;
+    isActuallyVisible;
     static {
       __name(this, "MeasurementController");
     }
-    #stopSettings = null;
     #disposed = false;
     #running = null;
     #failedAt = null;
@@ -5963,9 +5964,9 @@
         startup: this.#startupState
       });
     }
-    reset() {
-      this.cancel("generation");
-      this.#closeStartup("generation");
+    reset(reason = "generation") {
+      this.cancel(reason);
+      this.#closeStartup(reason);
       this.#startupQualifiedHosts = [];
       this.#marker++;
       this.#lastStatus = null;
@@ -5978,13 +5979,12 @@
     }
     dispose() {
       this.#disposed = true;
-      this.#stopSettings?.();
-      this.#stopSettings = null;
       this.reset();
     }
     #closeStartup(reason) {
       if (this.#startupLease.phase === "available") return;
       const lease = this.#startupLease;
+      if (lease.phase === "closed" && this.#startupState.state === "cancelled") return;
       this.#startupLease = { phase: "closed" };
       this.#startupState = Object.freeze({
         state: lease.phase === "reserved" || lease.phase === "probing" ? "cancelled" : "skipped",
@@ -6532,6 +6532,10 @@
           round.abort("source-changed");
           return;
         }
+        if (!this.isActuallyVisible()) {
+          round.abort("hidden");
+          return;
+        }
         if (!workCurrent() || controller.signal.aborted) return;
         result = await this.probe.read({
           url: applied.url,
@@ -6581,10 +6585,10 @@
       });
     }
     #unsafeReason(status) {
-      if (status.disabled) return "disabled";
+      if (status.disabled || this.settings?.get().disabled) return "disabled";
       if (!status.generationActive || !status.representation || !status.demand)
         return "no-representation";
-      if (!status.visible) return "hidden";
+      if (!status.visible || !this.isActuallyVisible()) return "hidden";
       if (status.seeking) return "seeking";
       if (status.recovering) return "recovering";
       if (!["progress", "duplicate", "insufficient"].includes(status.progressObservation) || !stableProgress(status.stableProgressTicks, status.stableProgressMs, 20))
@@ -9154,10 +9158,16 @@
     const cloneList = /* @__PURE__ */ __name((value, limit) => (Array.isArray(value) ? value : []).slice(0, limit).flatMap((item) => {
       if (!isRecord2(item)) return [];
       const base = typeof item.baseUrl === "string" ? item.baseUrl : typeof item.base_url === "string" ? item.base_url : typeof item.url === "string" ? item.url : "";
-      const backups = Array.isArray(item.backupUrl) ? item.backupUrl : Array.isArray(item.backup_url) ? item.backup_url : [];
-      const urls = [base, ...backups].filter(
+      const camelBackups = item.backupUrl;
+      const backups = Array.isArray(camelBackups) ? camelBackups : item.backup_url;
+      const positions = [base];
+      if (Array.isArray(backups)) {
+        const count = Math.min(backups.length, PROVISIONAL_SOURCE_SCAN - 1);
+        for (let index = 0; index < count; index++) positions.push(backups[index]);
+      }
+      const urls = positions.filter(
         (url) => typeof url === "string" && url.length > 0 && url.length <= 16 * 1024
-      ).slice(0, 4);
+      );
       if (!urls.length) return [];
       const frameRate = declaredFrameRate(item.frame_rate ?? item.frameRate);
       return [
@@ -9650,6 +9660,10 @@
         this.#lastMedia.status = status;
       }
     }
+    // Evidence writes run independently of the website's transport, including failed writes.
+    observeInBackground(task) {
+      void task.catch(() => void 0);
+    }
     async observeFetch(request, applied, targetUrl, response, startedAt, responseAt, bytes, outcome, failureKind, measurement) {
       const finalUrl = response?.url || "";
       if (measurement && response) {
@@ -9868,34 +9882,38 @@
         } catch (error) {
           const signal = sourceRequest.signal;
           const aborted = signal?.aborted === true || error instanceof DOMException && error.name === "AbortError";
-          void self.observeFetch(
-            request,
-            applied,
-            applied.url,
-            null,
-            startedAt,
-            0,
-            0,
-            aborted ? "abort" : "failure",
-            aborted ? void 0 : "network",
-            self.freezeMeasurement(startedTick, null, "fetch-consumer")
+          self.observeInBackground(
+            self.observeFetch(
+              request,
+              applied,
+              applied.url,
+              null,
+              startedAt,
+              0,
+              0,
+              aborted ? "abort" : "failure",
+              aborted ? void 0 : "network",
+              self.freezeMeasurement(startedTick, null, "fetch-consumer")
+            )
           );
           throw error;
         }
         const responseAt = self.now();
         const responseTick = self.tick();
         if (!response.body) {
-          void self.observeFetch(
-            request,
-            applied,
-            applied.url,
-            response,
-            startedAt,
-            responseAt,
-            0,
-            response.ok ? "success" : "failure",
-            responseFailure(applied.decision.routeType, response.status),
-            self.freezeMeasurement(startedTick, responseTick, "fetch-consumer")
+          self.observeInBackground(
+            self.observeFetch(
+              request,
+              applied,
+              applied.url,
+              response,
+              startedAt,
+              responseAt,
+              0,
+              response.ok ? "success" : "failure",
+              responseFailure(applied.decision.routeType, response.status),
+              self.freezeMeasurement(startedTick, responseTick, "fetch-consumer")
+            )
           );
           return response;
         }
@@ -9905,17 +9923,19 @@
           if (settled) return;
           const measurement = self.freezeMeasurement(startedTick, responseTick, "fetch-consumer");
           settled = true;
-          void self.observeFetch(
-            request,
-            applied,
-            applied.url ?? originalUrl,
-            response,
-            startedAt,
-            responseAt,
-            bytes,
-            outcome,
-            failure,
-            measurement
+          self.observeInBackground(
+            self.observeFetch(
+              request,
+              applied,
+              applied.url ?? originalUrl,
+              response,
+              startedAt,
+              responseAt,
+              bytes,
+              outcome,
+              failure,
+              measurement
+            )
           );
         }, "settle");
         const body = new ReadableStream({
@@ -10200,12 +10220,14 @@
       );
       const trustedTerminal = event?.isTrusted === true;
       const nativeXhrTimeout = nativeTimeout && outcome === "failure" && trustedTerminal && event.target === xhr && timeoutTarget !== null && status === 0 && timeoutHeadersMatch !== false && timeoutSourceMatches() && meta.phase === "sent" && accepted() && current();
-      void self.routes.observe({
-        circuitVerified: trustedTerminal && nativeBytes === meta.bytes && nativeBytes >= 65536,
-        ...observation,
-        ...nativeXhrTimeout ? { nativeXhrTimeout: true } : {},
-        ...verifiedBytes !== null ? { retryVerifiedBytes: verifiedBytes } : {}
-      });
+      self.observeInBackground(
+        self.routes.observe({
+          circuitVerified: trustedTerminal && nativeBytes === meta.bytes && nativeBytes >= 65536,
+          ...observation,
+          ...nativeXhrTimeout ? { nativeXhrTimeout: true } : {},
+          ...verifiedBytes !== null ? { retryVerifiedBytes: verifiedBytes } : {}
+        })
+      );
     }, "settle");
     return { noteHeaders, progress, settle };
   }
@@ -10565,18 +10587,20 @@
               action.state = "failed";
               this.routes?.revokeEarlyRetry(action.permit);
             }
-          void this.context.routes.observe(
-            this.context.observation(
-              meta.request,
-              meta.applied,
-              "",
-              0,
-              meta.bytes,
-              meta.startedAt,
-              meta.responseAt,
-              "abort",
-              void 0,
-              false
+          this.context.observeInBackground(
+            this.context.routes.observe(
+              this.context.observation(
+                meta.request,
+                meta.applied,
+                "",
+                0,
+                meta.bytes,
+                meta.startedAt,
+                meta.responseAt,
+                "abort",
+                void 0,
+                false
+              )
             )
           );
         }
@@ -10649,6 +10673,15 @@
       const responseTextDescriptor = Object.getOwnPropertyDescriptor(proto, "responseText");
       const responseUrlGetter = Object.getOwnPropertyDescriptor(proto, "responseURL")?.get;
       const readyStateDescriptor = Object.getOwnPropertyDescriptor(proto, "readyState");
+      const originalAdd = proto.addEventListener;
+      const addDescriptor = Object.getOwnPropertyDescriptor(proto, "addEventListener");
+      if (![originalOpen, originalSend, originalAbort, originalSetHeader, originalAdd].every(
+        (method) => typeof method === "function"
+      ) || !readyStateDescriptor?.get || !readyStateDescriptor.configurable || !responseDescriptor?.get || !responseDescriptor.configurable || !responseTextDescriptor?.get || !responseTextDescriptor.configurable)
+        return null;
+      const nativeReadyState = readyStateDescriptor.get;
+      const withRelay = /* @__PURE__ */ new WeakSet();
+      const relayLifetime = new AbortController();
       const bodyValue = createXhrBodyConverter();
       const self = this.context, xhrMeta = this.#xhrMeta;
       const retry = this.#retry = new XhrEarlyRetry(
@@ -10658,8 +10691,33 @@
         this.retryRoutes
       );
       const { waiting, finishLocal, rejectLocal } = createXhrRequestState((xhr) => xhrMeta.get(xhr));
+      const relayTimeout = /* @__PURE__ */ __name(function(event) {
+        if (event.isTrusted) xhrMeta.get(this)?.onTimeout?.(event);
+      }, "relayTimeout");
+      const ensureTimeoutRelay = /* @__PURE__ */ __name((xhr) => {
+        if (withRelay.has(xhr) || relayLifetime.signal.aborted) return;
+        originalAdd.call(xhr, "timeout", relayTimeout, {
+          capture: true,
+          signal: relayLifetime.signal
+        });
+        withRelay.add(xhr);
+      }, "ensureTimeoutRelay");
+      const addEventListener2 = /* @__PURE__ */ __name(function(type, listener) {
+        if (listener != null && (type === "timeout" || typeof type !== "string")) {
+          try {
+            nativeReadyState.call(this);
+            ensureTimeoutRelay(this);
+          } catch {
+          }
+        }
+        Reflect.apply(originalAdd, this, arguments);
+      }, "addEventListener");
       const open = /* @__PURE__ */ __name(function(method, url, async, username, password) {
-        readyStateDescriptor?.get?.call(this);
+        nativeReadyState.call(this);
+        try {
+          ensureTimeoutRelay(this);
+        } catch {
+        }
         retry.beforeOpen(this);
         if (arguments.length < 2) {
           Reflect.apply(originalOpen, this, Array.from(arguments));
@@ -10846,14 +10904,19 @@
               event
             );
           }, "load");
-          const error = /* @__PURE__ */ __name((event) => settle("failure", "network", false, event), "error"), timeout = /* @__PURE__ */ __name((event) => settle("failure", "timeout", true, event), "timeout"), abort2 = /* @__PURE__ */ __name((event) => settle("abort", void 0, false, event), "abort");
+          const error = /* @__PURE__ */ __name((event) => settle("failure", "network", false, event), "error"), timeout = /* @__PURE__ */ __name((event) => {
+            if (!event.isTrusted || nativeReadyState.call(this) === 4)
+              settle("failure", "timeout", true, event);
+          }, "timeout"), abort2 = /* @__PURE__ */ __name((event) => settle("abort", void 0, false, event), "abort");
           this.addEventListener("readystatechange", noteHeaders);
           this.addEventListener("progress", progress);
           this.addEventListener("load", load);
           this.addEventListener("error", error);
-          this.addEventListener("timeout", timeout, true);
+          meta.onTimeout = timeout;
+          originalAdd.call(this, "timeout", timeout, true);
           this.addEventListener("abort", abort2);
           meta.cleanup = () => {
+            delete meta.onTimeout;
             retry.cleanup(this, meta);
             this.removeEventListener("readystatechange", noteHeaders);
             this.removeEventListener("progress", progress);
@@ -10874,18 +10937,20 @@
             if (!meta.settled && xhrMeta.get(this) === meta) {
               meta.cleanup();
               if (meta.applied && meta.request)
-                void self.routes.observe(
-                  self.observation(
-                    meta.request,
-                    meta.applied,
-                    "",
-                    0,
-                    0,
-                    meta.startedAt,
-                    0,
-                    "abort",
-                    void 0,
-                    false
+                self.observeInBackground(
+                  self.routes.observe(
+                    self.observation(
+                      meta.request,
+                      meta.applied,
+                      "",
+                      0,
+                      0,
+                      meta.startedAt,
+                      0,
+                      "abort",
+                      void 0,
+                      false
+                    )
                   )
                 );
             }
@@ -10953,7 +11018,15 @@
       }, "setHeader");
       let responseGetter, responseTextGetter, readyStateGetter;
       const rollback = /* @__PURE__ */ __name(() => {
+        relayLifetime.abort();
         retry.restore();
+        try {
+          if (proto.addEventListener === addEventListener2) {
+            if (addDescriptor) Object.defineProperty(proto, "addEventListener", addDescriptor);
+            else Reflect.deleteProperty(proto, "addEventListener");
+          }
+        } catch {
+        }
         try {
           if (proto.open === open) proto.open = originalOpen;
         } catch {
@@ -10987,84 +11060,81 @@
         }
       }, "rollback");
       try {
+        Object.defineProperty(proto, "addEventListener", {
+          ...addDescriptor ?? { configurable: true, enumerable: true, writable: true },
+          value: addEventListener2
+        });
         proto.open = open;
         proto.send = send;
         proto.abort = abort;
         proto.setRequestHeader = setHeader;
         if (proto.open !== open || proto.send !== send || proto.abort !== abort || proto.setRequestHeader !== setHeader)
           throw new Error("XHR hook assignment did not stick");
-        if (readyStateDescriptor?.get && readyStateDescriptor.configurable) {
-          readyStateGetter = /* @__PURE__ */ __name(function() {
-            return xhrMeta.get(this)?.virtualReadyState ?? readyStateDescriptor.get.call(this);
-          }, "readyStateGetter");
-          Object.defineProperty(proto, "readyState", {
-            ...readyStateDescriptor,
-            get: readyStateGetter
-          });
-        }
-        if (responseDescriptor?.get && responseDescriptor.configurable) {
-          responseGetter = /* @__PURE__ */ __name(function() {
-            const raw = responseDescriptor.get?.call(this), meta = xhrMeta.get(this);
-            if (meta && meta.virtualReadyState !== null)
-              return this.responseType === "" || this.responseType === "text" ? "" : null;
-            if (!meta?.playurl || self.settings.get().disabled) return raw;
-            if (this.readyState !== 4)
-              return self.routes.isCatalogOnly() ? this.responseType === "" || this.responseType === "text" ? "" : null : raw;
-            if (!self.session.isGeneration(meta.generation)) {
-              self.notePlayurl(
-                "xhr",
-                this.status,
-                rejectedPlayurl("inactive"),
-                meta.apiEndpoint ?? "playurl"
-              );
-              return self.routes.isCatalogOnly() ? this.responseType === "" || this.responseType === "text" ? blockedPlayurlText() : blockedPlayurl() : raw;
-            }
-            const strict = self.routes.isCatalogOnly();
-            resetXhrTransform(meta, strict);
-            if (this.responseType === "json") {
-              return transformXhrJson(self, meta, raw, strict, () => this.status);
-            }
-            if ((this.responseType === "" || this.responseType === "text") && typeof raw === "string") {
-              return transformXhrText(self, meta, raw, strict, () => this.status);
-            }
+        readyStateGetter = /* @__PURE__ */ __name(function() {
+          return xhrMeta.get(this)?.virtualReadyState ?? readyStateDescriptor.get.call(this);
+        }, "readyStateGetter");
+        Object.defineProperty(proto, "readyState", {
+          ...readyStateDescriptor,
+          get: readyStateGetter
+        });
+        responseGetter = /* @__PURE__ */ __name(function() {
+          const raw = responseDescriptor.get?.call(this), meta = xhrMeta.get(this);
+          if (meta && meta.virtualReadyState !== null)
+            return this.responseType === "" || this.responseType === "text" ? "" : null;
+          if (!meta?.playurl || self.settings.get().disabled) return raw;
+          if (this.readyState !== 4)
+            return self.routes.isCatalogOnly() ? this.responseType === "" || this.responseType === "text" ? "" : null : raw;
+          if (!self.session.isGeneration(meta.generation)) {
             self.notePlayurl(
               "xhr",
               this.status,
-              rejectedPlayurl("unsupported-format"),
+              rejectedPlayurl("inactive"),
               meta.apiEndpoint ?? "playurl"
             );
-            return strict ? blockedPlayurl() : raw;
-          }, "responseGetter");
-          Object.defineProperty(proto, "response", { ...responseDescriptor, get: responseGetter });
-        }
-        if (responseTextDescriptor?.get && responseTextDescriptor.configurable) {
-          responseTextGetter = /* @__PURE__ */ __name(function() {
-            const raw = String(responseTextDescriptor.get?.call(this) ?? ""), meta = xhrMeta.get(this);
-            if (meta && meta.virtualReadyState !== null) return "";
-            if (!meta?.playurl || self.settings.get().disabled) return raw;
-            if (this.readyState !== 4) return self.routes.isCatalogOnly() ? "" : raw;
-            if (!self.session.isGeneration(meta.generation)) {
-              self.notePlayurl(
-                "xhr",
-                this.status,
-                rejectedPlayurl("inactive"),
-                meta.apiEndpoint ?? "playurl"
-              );
-              return self.routes.isCatalogOnly() ? blockedPlayurlText() : raw;
-            }
-            const strict = self.routes.isCatalogOnly();
-            resetXhrTransform(meta, strict);
+            return self.routes.isCatalogOnly() ? this.responseType === "" || this.responseType === "text" ? blockedPlayurlText() : blockedPlayurl() : raw;
+          }
+          const strict = self.routes.isCatalogOnly();
+          resetXhrTransform(meta, strict);
+          if (this.responseType === "json") {
+            return transformXhrJson(self, meta, raw, strict, () => this.status);
+          }
+          if ((this.responseType === "" || this.responseType === "text") && typeof raw === "string") {
             return transformXhrText(self, meta, raw, strict, () => this.status);
-          }, "responseTextGetter");
-          Object.defineProperty(proto, "responseText", {
-            ...responseTextDescriptor,
-            get: responseTextGetter
-          });
-        }
-        return {
-          restore: rollback,
-          isInstalled: /* @__PURE__ */ __name(() => proto.open === open && proto.send === send && proto.abort === abort && proto.setRequestHeader === setHeader && (!responseGetter || Object.getOwnPropertyDescriptor(proto, "response")?.get === responseGetter) && (!responseTextGetter || Object.getOwnPropertyDescriptor(proto, "responseText")?.get === responseTextGetter) && (!readyStateGetter || Object.getOwnPropertyDescriptor(proto, "readyState")?.get === readyStateGetter), "isInstalled")
-        };
+          }
+          self.notePlayurl(
+            "xhr",
+            this.status,
+            rejectedPlayurl("unsupported-format"),
+            meta.apiEndpoint ?? "playurl"
+          );
+          return strict ? blockedPlayurl() : raw;
+        }, "responseGetter");
+        Object.defineProperty(proto, "response", { ...responseDescriptor, get: responseGetter });
+        responseTextGetter = /* @__PURE__ */ __name(function() {
+          const raw = String(responseTextDescriptor.get?.call(this) ?? ""), meta = xhrMeta.get(this);
+          if (meta && meta.virtualReadyState !== null) return "";
+          if (!meta?.playurl || self.settings.get().disabled) return raw;
+          if (this.readyState !== 4) return self.routes.isCatalogOnly() ? "" : raw;
+          if (!self.session.isGeneration(meta.generation)) {
+            self.notePlayurl(
+              "xhr",
+              this.status,
+              rejectedPlayurl("inactive"),
+              meta.apiEndpoint ?? "playurl"
+            );
+            return self.routes.isCatalogOnly() ? blockedPlayurlText() : raw;
+          }
+          const strict = self.routes.isCatalogOnly();
+          resetXhrTransform(meta, strict);
+          return transformXhrText(self, meta, raw, strict, () => this.status);
+        }, "responseTextGetter");
+        Object.defineProperty(proto, "responseText", {
+          ...responseTextDescriptor,
+          get: responseTextGetter
+        });
+        const isInstalled = /* @__PURE__ */ __name(() => proto.addEventListener === addEventListener2 && proto.open === open && proto.send === send && proto.abort === abort && proto.setRequestHeader === setHeader && Object.getOwnPropertyDescriptor(proto, "response")?.get === responseGetter && Object.getOwnPropertyDescriptor(proto, "responseText")?.get === responseTextGetter && Object.getOwnPropertyDescriptor(proto, "readyState")?.get === readyStateGetter, "isInstalled");
+        if (!isInstalled()) throw new Error("XHR hook installation did not stick");
+        return { restore: rollback, isInstalled };
       } catch {
         rollback();
         return null;
@@ -11514,6 +11584,17 @@ h2,h3,p{margin:0}h2{font-size:21px;font-weight:600}h3{font-size:15px;font-weight
     );
   }, "measurementLabel");
   var startupLabel = /* @__PURE__ */ __name((state, reason, result) => {
+    if (state === "cancelled")
+      return plain(
+        reason,
+        {
+          disabled: "腳本停用，已取消起播測速",
+          "route-policy-changed": "路線設定已變更，已取消起播測速",
+          generation: "播放內容已變更，已取消起播測速"
+        },
+        "起播測速已取消"
+      );
+    if (state === "skipped" && reason === "budget-consumed") return "本分頁的起播測速額度已使用";
     if ((state === "complete" || state === "skipped" && result === "none") && result)
       return plain(result, {
         adequate: "本輪已選定足速路線",
@@ -12499,7 +12580,8 @@ ${label}備用路線：${row.plannedHost}｜${stage}` + (row.responseHost ? `｜
       settings,
       monotonicNow,
       ids,
-      () => player.readStartupSeeking()
+      () => player.readStartupSeeking(),
+      () => visibility.isActuallyVisible()
     );
     const transport = new TransportAdapter(
       session,

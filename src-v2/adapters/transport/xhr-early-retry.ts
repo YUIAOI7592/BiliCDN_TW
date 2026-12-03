@@ -445,18 +445,20 @@ export class XhrEarlyRetry implements InFlightVideoPort {
             action.state = 'failed'
             this.routes?.revokeEarlyRetry(action.permit)
           }
-        void this.context.routes.observe(
-          this.context.observation(
-            meta.request,
-            meta.applied,
-            '',
-            0,
-            meta.bytes,
-            meta.startedAt,
-            meta.responseAt,
-            'abort',
-            undefined,
-            false,
+        this.context.observeInBackground(
+          this.context.routes.observe(
+            this.context.observation(
+              meta.request,
+              meta.applied,
+              '',
+              0,
+              meta.bytes,
+              meta.startedAt,
+              meta.responseAt,
+              'abort',
+              undefined,
+              false,
+            ),
           ),
         )
       }

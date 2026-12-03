@@ -132,6 +132,53 @@ test('V226 L01: older same-cid data adds a missing representation without adding
   assert.ok(f.vault.contextForUrl(extra))
 })
 
+for (const native of [true, false])
+  test(`late same-cid preview preserves the published backup and decision (Native=${native})`, async (t) => {
+    const scope = testScope(t)
+    const f = fixture(scope)
+    const original = media('preview-role', 'video.m4s')
+    await f.settings.update({ considerNativeSources: native })
+    const current = dash(original)
+    assert.ok(
+      f.adapter.transform(current, 'trusted-api', 'current', { contentId: '7', requestSequence: 2 })
+        .accepted,
+    )
+    const item = current.data.dash.video[0]!
+    const backup = item.backup_url.find((url) =>
+      TRUSTED_CATALOG.includes(new URL(url).hostname as (typeof TRUSTED_CATALOG)[number]),
+    )
+    assert.ok(backup)
+    const identity = f.vault.contextForUrl(backup)
+    assert.ok(identity)
+    const role = f.vault.outputRole(identity.representation, backup)
+    assert.equal(role?.role, 'backup')
+    const fixedHost = new URL(backup).hostname
+    await f.settings.update({ fixedHost })
+    const before = f.session.get()
+    const planned: string[] = []
+    scope.defer(
+      f.routes.subscribe((event) => {
+        if (event.type === 'route-planned') planned.push(event.decision.id)
+      }),
+    )
+    const old = dash(original)
+    assert.ok(
+      f.adapter.transform(old, 'trusted-api', 'older', { contentId: '7', requestSequence: 1 })
+        .accepted,
+    )
+    assert.equal(old.data.dash.video[0]!.base_url, backup)
+    assert.deepEqual(f.vault.outputRole(identity.representation, backup), role)
+    assert.equal(f.session.get().lastDecisionId, before.lastDecisionId)
+    assert.deepEqual(f.session.get().affinity, before.affinity)
+    assert.deepEqual(planned, [])
+    const latest = dash(original)
+    assert.ok(
+      f.adapter.transform(latest, 'trusted-api', 'latest', { contentId: '7', requestSequence: 3 })
+        .accepted,
+    )
+    assert.equal(f.vault.outputRole(identity.representation, backup)?.role, 'primary')
+  })
+
 test('V226 L01: an old response without a cid cannot introduce Native authority', async (t) => {
   const f = fixture(testScope(t))
   await f.settings.update({ considerNativeSources: true })

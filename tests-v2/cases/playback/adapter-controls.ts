@@ -3,6 +3,7 @@ import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { PagePlayinfoAdapter } from '../../../src-v2/adapters/playurl/page-playinfo.ts'
 import { PlayerAdapter } from '../../../src-v2/adapters/player/player.ts'
+import { clonePlayerManifest } from '../../../src-v2/adapters/player/player-media.ts'
 import { VisibilityAdapter } from '../../../src-v2/adapters/visibility.ts'
 import { WebRtcAdapter } from '../../../src-v2/adapters/webrtc.ts'
 import { RangeProbeAdapter } from '../../../src-v2/adapters/transport/range-probe.ts'
@@ -148,6 +149,30 @@ test('CONTROL player: a connected zero-area cache is retained until a visible re
   assert.equal(adapter.video(), first)
   second.clientWidth = 640
   assert.equal(adapter.video(), second)
+})
+
+test('V2227 F3 player MPD reads only the four original source positions', () => {
+  const backups = ['', 'x'.repeat(16385), 'https://example.test/fourth.m4s']
+  Object.defineProperty(backups, 'slice', {
+    get() {
+      assert.fail('the adapter must read raw positions without invoking SDK array methods')
+    },
+  })
+  let fifthReads = 0
+  Object.defineProperty(backups, 3, {
+    get() {
+      fifthReads++
+      return 'https://example.test/fifth.m4s'
+    },
+  })
+  const clone = clonePlayerManifest({ video: [{ baseUrl: '', backupUrl: backups }] })
+  assert.equal(fifthReads, 0)
+  assert.ok(JSON.stringify(clone).includes('fourth.m4s'))
+  assert.ok(!JSON.stringify(clone).includes('fifth.m4s'))
+  assert.equal(
+    clonePlayerManifest({ video: [{ baseUrl: '', backupUrl: ['', '', '', 'too-late'] }] }),
+    null,
+  )
 })
 
 test('CONTROL player: manifest observation clones bounded media without exposing SDK extra fields', (t) => {

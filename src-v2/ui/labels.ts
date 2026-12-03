@@ -102,6 +102,17 @@ export const measurementLabel = (state: unknown, reason: unknown): string => {
 }
 
 export const startupLabel = (state: unknown, reason: unknown, result?: unknown): string => {
+  if (state === 'cancelled')
+    return plain(
+      reason,
+      {
+        disabled: '腳本停用，已取消起播測速',
+        'route-policy-changed': '路線設定已變更，已取消起播測速',
+        generation: '播放內容已變更，已取消起播測速',
+      },
+      '起播測速已取消',
+    )
+  if (state === 'skipped' && reason === 'budget-consumed') return '本分頁的起播測速額度已使用'
   if ((state === 'complete' || (state === 'skipped' && result === 'none')) && result)
     return plain(result, {
       adequate: '本輪已選定足速路線',

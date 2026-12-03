@@ -83,6 +83,7 @@ export const start = (): void => {
     monotonicNow,
     ids,
     () => player.readStartupSeeking(),
+    () => visibility.isActuallyVisible(),
   )
   const transport = new TransportAdapter(
     session,

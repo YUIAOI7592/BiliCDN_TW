@@ -295,6 +295,11 @@ export class TransportContext {
     }
   }
 
+  // Evidence writes run independently of the website's transport, including failed writes.
+  observeInBackground(task: Promise<void>): void {
+    void task.catch(() => undefined)
+  }
+
   async observeFetch(
     request: RequestContext,
     applied: AppliedRouteDecision,

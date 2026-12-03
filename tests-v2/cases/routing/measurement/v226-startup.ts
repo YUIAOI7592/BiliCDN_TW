@@ -131,6 +131,14 @@ test('V226 S07: trusted audio-only ownership overrides a provisional video inven
       }
     },
   })
+  const provisional = media('provisional', 'v.m4s')
+  assert.equal(
+    controller.willGateStartup(provisional),
+    false,
+    'provisional video cannot take the audio lease',
+  )
+  await controller.prepareStartup(provisional)
+  assert.equal(probes, 0)
   await controller.prepareStartup(audio.base_url)
   assert.equal(probes, 3)
 })

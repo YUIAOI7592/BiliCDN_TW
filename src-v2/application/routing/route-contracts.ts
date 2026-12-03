@@ -263,7 +263,13 @@ export interface RouteCoordinatorPort {
     representation: RepresentationId,
     demand: PlaybackDemand,
     boundary:
-      'startup' | 'new-epoch' | 'representation' | 'verified-failure' | 'watchdog' | 'user-setting',
+      | 'startup'
+      | 'new-epoch'
+      | 'representation'
+      | 'verified-failure'
+      | 'watchdog'
+      | 'user-setting'
+      | 'output-preview',
     failedHost?: string | null,
     requestBytes?: number | null,
     timingBasis?: TimingBasis,

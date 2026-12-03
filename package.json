@@ -1,6 +1,6 @@
 {
   "name": "bilicdn-tw",
-  "version": "2.2.26",
+  "version": "2.2.27",
   "private": true,
   "description": "Locally built, modular BiliCDN Taiwan userscript",
   "license": "MIT",
@@ -9,6 +9,7 @@
     "architecture": "node scripts/checks/architecture-check.mts",
     "build": "node scripts/build.mts",
     "test": "node scripts/test.mts",
+    "test:artifact": "node scripts/test-artifact.mts",
     "verify": "node scripts/verify.mts",
     "package": "node scripts/package.mts",
     "format": "node scripts/checks/format.mts",

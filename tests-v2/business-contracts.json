@@ -118,6 +118,11 @@
       "id": "entry-transport-installation",
       "rule": "Fetch 與 XHR 包裝必須驗證實際安裝結果，不完整安裝還原。",
       "tests": [
+        ["adapters", "V2227 locked XHR readyState rolls back the incomplete transport installation"],
+        ["adapters", "V2227 locked XHR response rolls back the incomplete transport installation"],
+        ["adapters", "V2227 locked XHR responseText rolls back the incomplete transport installation"],
+        ["adapters", "V2227 missing native XHR send prevents a successful installation"],
+        ["adapters", "V2227 missing native XHR responseText prevents a successful installation"],
         ["adapters", "Fetch and XHR hook assignments are verified [1]"],
         ["adapters", "failed XHR hook installation rolls back Fetch and keeps native XHR descriptors"]
       ]
@@ -469,6 +474,10 @@
       "id": "route-pending-xhr-timeout",
       "rule": "已歸屬的影片 XHR 原生逾時後，證據提交前的下一筆同資源網站重送可使用合法備援；暫時避讓有期限與所有權，保留原生 timeout 與網站送出次數。",
       "tests": [
+        ["native-transport", "V2227 capture before open routes the reused XHR retry before persistence"],
+        ["native-transport", "V2227 capture before open routes the new XHR retry before persistence"],
+        ["native-transport", "V2227 a timeout delivered after DONE reopened the XHR cannot settle the replacement"],
+        ["native-transport", "V2227 XHR listener registration keeps native conversion, removal, borrowed receivers and cleanup"],
         ["native-transport", "pending XHR timeout routes the Native immediate website retry away from its failed host before persistence"],
         ["native-transport", "pending XHR timeout routes the fixed Catalog preopened 3ms retry away from its failed host before persistence"],
         ["native-transport", "pending XHR timeout keeps the ordinary route on a synthetic timeout"],
@@ -542,7 +551,9 @@
       "rule": "預覽只登記有界 alias，與挑戰或起播規劃同樣不推進當前親和。",
       "tests": [
         ["progressive-routing", "routing output preview registers bounded aliases without publishing output roles"],
-        ["progressive-routing", "routing Native startup preserves exact source order while challenge and output planning leave affinity unchanged"]
+        ["progressive-routing", "routing Native startup preserves exact source order while challenge and output planning leave affinity unchanged"],
+        ["application", "late same-cid preview preserves the published backup and decision (Native=true)"],
+        ["application", "late same-cid preview preserves the published backup and decision (Native=false)"]
       ]
     },
     {
@@ -713,6 +724,15 @@
     }
   ],
   "Fetch、XHR 與受控讀取": [
+    {
+      "id": "transport-background-observation",
+      "rule": "網站傳輸的背景觀察自行收束證據保存拒絕，保留原生回應、例外與取消語意。",
+      "tests": [
+        ["adapters", "V2227 Fetch background observation rejection preserves the caller result"],
+        ["adapters", "V2227 XHR background observation rejection preserves the caller result"],
+        ["native-transport", "V2227 an unreadable evidence record releases the timed-out request and the next can save"]
+      ]
+    },
     {
       "id": "fetch-request-semantics",
       "rule": "改寫 Request 時保留 headers，init.method 遵守原生覆蓋，嚴格模式禁止非允許派送。",

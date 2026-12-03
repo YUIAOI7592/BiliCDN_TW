@@ -8,7 +8,6 @@ import {
 } from './startup-evaluation.ts'
 import { startupTransition } from '../../domain/startup-policy.ts'
 import { ROUTE_HEADROOM } from '../../domain/route-capacity.ts'
-import { sameMeasurementSettings } from '../../state/settings-policy.ts'
 import {
   type CommittedChallenge,
   type StartupCandidate,
@@ -22,7 +21,7 @@ import { probeStartByte } from '../../domain/probe-range.ts'
 import { mediaIdentity } from '../../domain/url-policy.ts'
 import { type RuntimeIdPort } from '../../platform/runtime-id-port.ts'
 import { type StorageLock } from '../../platform/storage-port.ts'
-import { type SettingsReader, type SettingsObserver } from '../../state/settings-contracts.ts'
+import { type SettingsReader } from '../../state/settings-contracts.ts'
 import {
   type RangeProbePort,
   type MeasurementPort,
@@ -59,7 +58,6 @@ interface RoundRange {
 }
 
 export class MeasurementController implements MeasurementPort {
-  #stopSettings: (() => void) | null = null
   #disposed = false
   #running: MeasurementWork | null = null
   #failedAt: number | null = null
@@ -99,23 +97,12 @@ export class MeasurementController implements MeasurementPort {
     private readonly scheduler: SchedulerPort,
     private readonly rangeMetadata?: MeasurementRangeMetadataPort,
     private readonly random: () => number = () => 0,
-    settings?: SettingsReader & SettingsObserver,
+    private readonly settings?: SettingsReader,
     private readonly monotonicNow: () => number | null = () => null,
     private readonly ids?: RuntimeIdPort,
     private readonly readStartupSeeking?: () => boolean | null,
-  ) {
-    if (settings) {
-      let previous = settings.get()
-      this.#stopSettings = settings.subscribe(() => {
-        const next = settings.get()
-        if (sameMeasurementSettings(previous, next)) return
-        previous = next
-        this.#marker++
-        this.cancel('test-policy-changed')
-        this.#closeStartup('test-policy-changed')
-      })
-    }
-  }
+    private readonly isActuallyVisible: () => boolean = () => true,
+  ) {}
 
   snapshot(): MeasurementSnapshot {
     return Object.freeze({
@@ -123,9 +110,9 @@ export class MeasurementController implements MeasurementPort {
       startup: this.#startupState,
     })
   }
-  reset(): void {
-    this.cancel('generation')
-    this.#closeStartup('generation')
+  reset(reason: 'generation' | 'disabled' | 'route-policy-changed' = 'generation'): void {
+    this.cancel(reason)
+    this.#closeStartup(reason)
     this.#startupQualifiedHosts = []
     this.#marker++
     this.#lastStatus = null
@@ -138,13 +125,12 @@ export class MeasurementController implements MeasurementPort {
   }
   dispose(): void {
     this.#disposed = true
-    this.#stopSettings?.()
-    this.#stopSettings = null
     this.reset()
   }
   #closeStartup(reason: string): void {
     if (this.#startupLease.phase === 'available') return
     const lease = this.#startupLease
+    if (lease.phase === 'closed' && this.#startupState.state === 'cancelled') return
     this.#startupLease = { phase: 'closed' }
     this.#startupState = Object.freeze({
       state: lease.phase === 'reserved' || lease.phase === 'probing' ? 'cancelled' : 'skipped',
@@ -877,6 +863,10 @@ export class MeasurementController implements MeasurementPort {
         round.abort('source-changed')
         return
       }
+      if (!this.isActuallyVisible()) {
+        round.abort('hidden')
+        return
+      }
       if (!workCurrent() || controller.signal.aborted) return
       result = await this.probe.read({
         url: applied.url,
@@ -938,10 +928,10 @@ export class MeasurementController implements MeasurementPort {
   }
 
   #unsafeReason(status: MeasurementStatus): string | null {
-    if (status.disabled) return 'disabled'
+    if (status.disabled || this.settings?.get().disabled) return 'disabled'
     if (!status.generationActive || !status.representation || !status.demand)
       return 'no-representation'
-    if (!status.visible) return 'hidden'
+    if (!status.visible || !this.isActuallyVisible()) return 'hidden'
     if (status.seeking) return 'seeking'
     if (status.recovering) return 'recovering'
     if (

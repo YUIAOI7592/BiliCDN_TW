@@ -1,5 +1,6 @@
 import { type VideoSnapshot } from '../../application/playback/player-contracts.ts'
 import { declaredFrameRate } from '../../domain/frame-rate.ts'
+import { PROVISIONAL_SOURCE_SCAN } from '../../domain/source-admission.ts'
 import { isRecord, safeCall, safeNumber, type UnknownRecord } from './player-sdk.ts'
 // Video selection retains the prior connected cache while no visible replacement exists.
 export class PlayerMediaReader {
@@ -119,17 +120,17 @@ export function clonePlayerManifest(mpd: UnknownRecord): UnknownRecord | null {
             : typeof item.url === 'string'
               ? item.url
               : ''
-      const backups = Array.isArray(item.backupUrl)
-        ? item.backupUrl
-        : Array.isArray(item.backup_url)
-          ? item.backup_url
-          : []
-      const urls = [base, ...backups]
-        .filter(
-          (url): url is string =>
-            typeof url === 'string' && url.length > 0 && url.length <= 16 * 1024,
-        )
-        .slice(0, 4)
+      const camelBackups = item.backupUrl
+      const backups = Array.isArray(camelBackups) ? camelBackups : item.backup_url
+      const positions: unknown[] = [base]
+      if (Array.isArray(backups)) {
+        const count = Math.min(backups.length, PROVISIONAL_SOURCE_SCAN - 1)
+        for (let index = 0; index < count; index++) positions.push(backups[index])
+      }
+      const urls = positions.filter(
+        (url): url is string =>
+          typeof url === 'string' && url.length > 0 && url.length <= 16 * 1024,
+      )
       if (!urls.length) return []
       const frameRate = declaredFrameRate(item.frame_rate ?? item.frameRate)
       return [

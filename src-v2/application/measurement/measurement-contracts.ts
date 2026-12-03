@@ -72,7 +72,7 @@ export interface MeasurementMetadataPort extends Pick<
 > {}
 export interface MeasurementPort {
   snapshot(): MeasurementSnapshot
-  reset(): void
+  reset(reason?: 'generation' | 'disabled' | 'route-policy-changed'): void
   dispose(): void
   startupFallbackHosts(): readonly string[]
   cancel(reason: string): void

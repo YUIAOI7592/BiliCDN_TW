@@ -62,7 +62,11 @@ async function createPriorityRound(t: TestContext, storage = new SharedEvidenceS
   const readControl = (host: string, kind: 'video' | 'audio') =>
     f.evidence.readCurrentControl(host, kind)
   const meta = new MeasurementMetaStore(storage, f.clock.now, createRuntimeIds(), readControl)
-  const controller = (before?: () => void | Promise<void>, metadata = meta) =>
+  const controller = (
+    before?: () => void | Promise<void>,
+    metadata = meta,
+    visible?: () => boolean,
+  ) =>
     scope.own(
       new MeasurementController(
         f.routes,
@@ -88,6 +92,8 @@ async function createPriorityRound(t: TestContext, storage = new SharedEvidenceS
         f.settings,
         f.clock.monotonicNow,
         createRuntimeIds(),
+        undefined,
+        visible,
       ),
     )
   return { ...f, scope, hosts, status, calls, meta, controller, readControl }
@@ -184,6 +190,7 @@ test('UP142 seek and content reset preserve the shared health cooldown', async (
 })
 
 class HealthInterleavingStorage extends SharedEvidenceStorage {
+  beforeMeasurementLock?: () => void
   afterMeasurementLock?: () => void
   beforeEvidenceWrite?: () => void
 
@@ -192,6 +199,7 @@ class HealthInterleavingStorage extends SharedEvidenceStorage {
     task: (lock?: StorageLock) => T | Promise<T>,
   ): Promise<T> {
     const result = await super.withLock(name, (lock) => {
+      if (name === 'measurement') this.beforeMeasurementLock?.()
       if (name === 'routeEvidence') this.beforeEvidenceWrite?.()
       return task(lock)
     })
@@ -199,6 +207,29 @@ class HealthInterleavingStorage extends SharedEvidenceStorage {
     return result
   }
 }
+
+for (const phase of ['before-lock', 'after-lock', 'after-first'] as const)
+  test(`V2227 F5 live hidden state stops health probes ${phase}`, async (t) => {
+    const storage = new HealthInterleavingStorage()
+    const f = await createPriorityRound(t, storage)
+    let visible = true
+    const hide = () => {
+      visible = false
+    }
+    if (phase === 'before-lock') storage.beforeMeasurementLock = hide
+    if (phase === 'after-lock') storage.afterMeasurementLock = hide
+    const controller = f.controller(
+      phase === 'after-first' ? hide : undefined,
+      f.meta,
+      () => visible,
+    )
+    controller.tick(f.status)
+    await nextTurn()
+    assert.equal(f.calls.length, phase === 'after-first' ? 1 : 0)
+    assert.equal(f.meta.get().lastChallengeAt, phase === 'before-lock' ? 0 : f.clock.now())
+    assert.equal(f.meta.get().catalogCursor, phase === 'before-lock' ? 0 : 1)
+    assert.equal(f.clock.pendingCount, 0)
+  })
 
 async function createHealthSourceRenewal(t: TestContext, catalogFirst = false) {
   const scope = testScope(t),

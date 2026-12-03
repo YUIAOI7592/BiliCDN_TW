@@ -57,7 +57,7 @@ export async function exerciseEntryStartup(
   const body = outputFiles[0]?.text
   assert.ok(body)
 
-  class NativeXhr {
+  class NativeXhr extends EventTarget {
     open() {}
     send() {}
     abort() {}
@@ -161,6 +161,7 @@ export async function exerciseEntryStartup(
     unsafeWindow: window,
     document: doc,
     Document,
+    AbortController,
     URLSearchParams,
     location: new URL('https://www.bilibili.com/video/test'),
     history,

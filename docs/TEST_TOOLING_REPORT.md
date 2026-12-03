@@ -1566,3 +1566,13 @@ skill-creator quick_validate 六份均通過；IAB 的 openai.yaml 由官方 gen
 首次安全審查後補驗單調期限、播放頁路徑身分、同片刷新、額外查詢變更與輔助 XHR 的原生 JSON。變更前的四個導航案例及一個輔助 XHR 斷言均重現失敗，修改後定向套件通過。正式 Fetch 對照另驗證較舊回應晚到時保留已接納新片的配對。
 
 `npm run verify` 退出 0，2,279 案及 131 條業務規則的具名引用全數通過。v2.2.22 五項原件經標籤位元組、原有校驗與獨立還原逐檔核對，完整報告與安裝原判保存於[前版歷史](../archive/retired/docs/TEST_REPORT_HISTORY.md#v2222-完整正文保存2026-11-19)。本版安全、公開交付及安裝證據見[本版報告](TEST_REPORT.md)。
+
+## 2026-12-03 v2.2.27 成品腳本功能驗收
+
+使用工作區 Runtime 的 Node 24.22.3，執行檔為 `C:\Program Files\WindowsApps\OpenAI.CodexPrimaryRuntime.v26-1201-1055-0_26.1201.1055.0_x64__3k8sg7r9htsxt\dependencies\node\bin\node.exe`。npm CLI 11.21.3 位於 `C:\Program Files\nodejs\node_modules\npm\bin\npm-cli.js`；由選定的 Node 執行，只在當次程序 PATH 前置其目錄。
+
+新增 `npm run test:artifact`。命令可選指定檔案及案例名稱，在載入完整腳本前核對可信 SHA-256，並印出實際檔案、版本、雜湊與每案結果。每個具名案例使用獨立 VM 與頁面，透過 Fetch／XHR、模擬儲存或控制中心檢查外部行為。[命令範例與摘要來源](../.agents/skills/bilicdn-verify-change/references/runtime-and-commands.md#命令與範圍)
+
+雜湊來源回歸測試以純註解腳本建立反例。舊工具接納內容不同、旁邊附自訂清單的副本；修正後在建立頁面前拒絕。正式路徑與逐位元組相同的外部副本均可依儲存庫清單通過，缺少該版正式清單時，獨立指定摘要才可通過。另補上 verify CLI 測試替身的成品命令匯出，原有套件失敗訊息及私有輸出保護案例通過。
+
+完整 verify 在最後的暫存封裝直接對腳本執行成品案例。2,345 個來源與工具測試、133 條業務契約引用通過，暫存腳本與獨立指定的 dist 腳本均為 37／37。v2.2.26 正式原件在同一組 37 案有 27 案失敗，10 案對照通過。[各版本 SHA-256、成品案例與原生瀏覽器結果](TEST_REPORT.md)

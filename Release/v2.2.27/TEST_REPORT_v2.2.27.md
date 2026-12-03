@@ -1,44 +1,62 @@
-# BiliCDN_TW v2.2.26 完整驗證報告
-
-驗證日期為 2026-11-22（Asia/Taipei）。修復前用 v2.2.25 的正式 XHR 掛鉤、選路器及證據儲存層重現。
+# BiliCDN_TW v2.2.27 完整驗證報告
 
 ## 驗收結論
 
-有合法替代來源時，第一筆影片 XHR 原生逾時後，網站發起的下一筆同資源 XHR 在證據寫入完成前即可改派。兩種受控交錯中，錯派從 **2/2 降到 0/2**。腳本未自行發起重試。真站尋位的節省秒數尚未量測。[v2.2.25 真站時序](https://github.com/YUIAOI7592/BiliCDN_TW/blob/main/archive/retired/docs/TEST_REPORT_HISTORY.md#基準片的續播尋位延遲)
+v2.2.27 的完整腳本通過八項功能修復的 37 個成品案例。相同案例在 v2.2.26 正式腳本上重現 27 項失敗，10 項對照通過。另在 IAB 本機測試頁觀察到真實 XHR 逾時後的網站重送，在證據保存前從 A 改送 B 並取得 HTTP 206。
 
 ## 自動驗證
 
-扣住證據儲存鎖，等待第一筆失敗開始寫入後，在鎖仍被占用時檢查第二筆實際原生 `send()` 的目標、送出次數、Range 與 timeout。修復前兩案均在目的地主機斷言失敗。
+| 成品 | 位元組 | SHA-256 |
+| --- | ---: | --- |
+| v2.2.26 正式發行原件 | 562,498 | `74e9bec4f6558c4126a9082aa440ef1428508abdee36aae35b8c6f975bb676a4` |
+| v2.2.27 候選成品 | 566,498 | `bb96856fa3fe751a324bc2b93cb41dd7a27b42a90abbc67a577e7cf3f5e2be82` |
 
-| 網站發起的重送 | v2.2.25 | v2.2.26 | 保留設定 |
-| --- | --- | --- | --- |
-| 預設模式，在原生逾時回呼立即重送 | 派回 A | 證據鎖釋放前派往合法 B 一次 | 相同 Range、13 秒 timeout |
-| 僅內建模式且固定 A，事先 open，逾時後 3 ms send | 派回 A | 證據鎖釋放前派往合法 B 一次 | 相同 Range、16 秒 timeout |
+`npm run verify` 退出 0，2,345 個來源與工具測試通過，133 條業務契約的具名引用全部對上通過案例。暫存封裝的腳本與建置輸出位元組一致，通過以下 37 案；獨立指定同一 SHA-256 的 dist 腳本亦為 37／37。舊版和新版成品兩輪的取消、跳過及待辦均為零。
 
-另驗證逾時前已派送的請求、已提交失敗、唯一合法來源、Fetch／音訊／其他影片表示、授權與政策修訂、換片、取消、合成逾時和已知跨主機轉址。證據寫入失敗與重疊提交只清除各自登記；三秒期限及最多 32 筆同時有效。晚到結果不奪回已採用的備援。[正式 XHR 掛鉤案例](https://github.com/YUIAOI7592/BiliCDN_TW/blob/main/tests-v2/cases/transport/xhr.ts) · [選路控制器案例](https://github.com/YUIAOI7592/BiliCDN_TW/blob/main/tests-v2/cases/routing/pending-xhr-timeout.ts) · [業務契約](https://github.com/YUIAOI7592/BiliCDN_TW/blob/main/tests-v2/business-contracts.json)
+下表的計數單位為獨立具名案例。每案先以 SHA-256 核身，再把完整 IIFE 載入新的 Node VM，透過網站可見的 Fetch／XHR、控制中心或模擬儲存介面取得結果。
 
-Windows 完整 `npm run verify` 通過，18 個正式套件共 2,325 案，失敗、取消、跳過與待辦均為零，132 條業務規則均連到通過的具名案例。檢查包含型別、架構、格式、文件、公開封存、可重現建置、產物語法及暫存封裝校驗。執行環境為工作區提供的 Node 24.22.3，用同一 Node 執行 npm CLI 11.20.0。
+| 項目 | v2.2.26 失敗／通過 | v2.2.27 通過數 | v2.2.27 的驗收斷言 |
+| --- | ---: | ---: | --- |
+| F1 網站 XHR 逾時重送 | 6／4 | 10 | 網站已拿到 A 主、B 備，在 open 前後登記捕捉監聽，或使用預存原生監聽方法。A 逾時後在回呼內重用原 XHR 或送出預先開啟的 XHR，保存鎖釋放前實際派送為 A、B 各一次，Range 與網站 timeout 保留，B 回 206。DONE 回呼已重開時，新請求沒有逾時債；人工事件、取消、網路錯誤，以及網站監聽的 once、移除、AbortSignal、停止傳播均有對照。 |
+| F2 傳輸攔截安裝 | 6／2 | 8 | `readyState`、`response`、`responseText` 分別缺失或不可覆寫時，控制中心顯示無法啟用，Fetch 與 XHR 保留宿主原行為。正常環境的 text 雙讀及 JSON 包含轉換後的主網址；等待起播探測時取消，三個終止事件內均讀到 DONE，返回後為 UNSENT，網站請求沒有送出。 |
+| F3 播放器 MPD 網址上限 | 1／0 | 1 | 主網址算第一個位置，空的備援仍占位。SDK 陣列自訂的 `slice` 不被讀取，第四個原始位置可讀，第五個 getter 的讀取次數為零。 |
+| F4 可信純音訊的起播測速 | 2／0 | 2 | 可信 API 只有音訊且暫定影片先到時，Fetch 與 XHR 的影片請求都直接通過。之後由音訊使用唯一測速額度；再送音訊沒有新增探測。 |
+| F5 健康探測的分頁可見性 | 2／1 | 3 | 鎖內規劃前轉隱藏，冷卻不寫入、Range 不送出；鎖已完成規劃、派送前轉隱藏，保留既有冷卻、Range 不送出。持續可見的對照有送出探測。 |
+| F6 同片播放資訊逆序返回 | 1／1 | 2 | 後發回應先把 B 列為備援。偏好切換至 B 後，舊回應提供以 B 為主的預覽；網站請求精確 B 網址時，總覽仍顯示「播放器取得的備用網址」。允許 Native 與僅內建兩種模式各驗一次。 |
+| F7 起播中切換原生來源設定 | 1／0 | 1 | 設定變更會中止本輪全部 Range 探測，釋放網站等待，控制中心顯示「路線設定已變更，已取消起播測速」。第二筆網站請求正常送出，探測總數維持不變。 |
+| F8 背景觀察與網站結果 | 8／2 | 10 | GM 儲存拋錯或寫後權威讀值不符時，核對送存樣本的來源與結果。網站仍收到原 206／503 本文、讀取或原生例外、XHR 終止事件或原取消原因。等待宿主通知後未處理拒絕為零，未確認樣本不發布熔斷或備援，恢復儲存後下一筆可保存。原生 send 拋錯另驗例外身分及無錯誤懲罰。 |
 
-| 工具 | 執行位置 |
-| --- | --- |
-| Node | `C:\Program Files\WindowsApps\OpenAI.CodexPrimaryRuntime.v26-1119-907-0_26.1119.907.0_x64__3k8sg7r9htsxt\dependencies\node\bin\node.exe` |
-| npm CLI | `C:\Program Files\nodejs\node_modules\npm\bin\npm-cli.js` |
+v2.2.26 的失敗包含同 Range 連續派送 A、DONE 回呼重開後記錯逾時、必要 getter 未接管卻留下 Fetch 包裝、晚到預覽改寫備用角色，以及 GM 寫入失敗產生未處理拒絕。曾在 SHA-256 開頭為 `b220c0d6` 的中間成品加強 F3 的 SDK 清單反例，當時 36／37 通過；這項反例保留在最後版本的同一具名案例。
+
+成品 VM 的事件、時鐘、可見性、網路回應及 GM 儲存由測試頁供應，可核對同一腳本的監聽順序、派送與保存結果。F1 的網站重送與腳本主動縮短 timeout 是兩條路徑；後者的授權、清理、復原 timeout 與避免錯記逾時，另由來源層契約核對。此組案例沒有量測真站恢復延遲、背景排程或播放流暢度。[成品案例入口](https://github.com/YUIAOI7592/BiliCDN_TW/blob/main/scripts/testing/artifact/suite.mts) · [主動提前重試契約](https://github.com/YUIAOI7592/BiliCDN_TW/blob/main/tests-v2/cases/transport/up141-retry-transport.ts)
 
 ## 安全差異
 
-逾時訊號限已派送且歸屬明確的可信原生影片 XHR。選路仍驗證目前內容、來源授權、政策與合法輸出 URL，Native 使用精確授權，僅內建模式只採用合法 Catalog。暫避只在記憶體保存。未另執行安全掃描。
+Codex Security 已封存對 `fb1e5afb..9d6e3932` 的固定差異審查。共結案 38／38 個變動檔，0 項安全發現，0 項延後。審查涵蓋 Fetch／XHR 掛鉤、逾時歸屬、撤回、來源接納、成品輸入核身及測試工具的執行邊界。已將受審來源抽對上述 SHA-256 成品；此結論適用於本次差異。掃描識別碼為 `77ccba71-edfe-4f2b-9814-7522e6dd9c88`。
 
 <a name="公開交付與安裝結案"></a>
 
 ## 封存與公開交付
 
-v2.2.25 的五個發行原件已與 Git 標籤、原校驗清單及獨立解壓副本逐檔核對，依授權轉入公開封存。封存 SHA-256 為 `f34af2e49b16d63a916cd1b2ae81267f9a0308331d2285ff621aaf9692515f1c`。全部公開包獨立解壓後通過 `archive:check -- --restore-root`。原 Git 標籤與 GitHub Release 保留。[v2.2.25 完整正文](https://github.com/YUIAOI7592/BiliCDN_TW/blob/main/archive/retired/docs/TEST_REPORT_HISTORY.md#v2225-完整正文保存2026-11-22)
-
-封裝時已完成 Node 驗證。發布後將把遠端標籤、唯一附件及公開下載的版本、大小與 SHA-256 記入現行報告。
+v2.2.26 五個原件已與 Git 標籤比對，並從新封存獨立還原核對。本版封裝快照記錄發布前的結果。正式檔、公開下載與安裝抽驗的後續讀值見[現行驗收報告](https://github.com/YUIAOI7592/BiliCDN_TW/blob/main/docs/TEST_REPORT.md#公開交付與安裝結案)。
 
 ## 來源隔離與實際安裝
 
-本輪使用 Node 驗證正式掛鉤和受控事件。來源隔離、瀏覽器安裝及真站效益未執行。
+IAB 在本機 HTTP 測試頁載入完整 v2.2.27 腳本，讀回的 566,498 位元組與上述 SHA-256 一致。原生 XHR 與掛鉤後的 XHR 分別測一次 timeout 與 abort；四筆都收到瀏覽器產生的可信事件，順序為 DONE 的 `readystatechange`、相應的 `timeout` 或 `abort`、`loadend`。
+
+在同一受控服務驗證合法 A、B 均可達，普通網站請求送給 A 一次並收到 HTTP 206。持有證據鎖時，讓發給 A 的請求發生真實 timeout；網站在回呼中重用同一個 XHR，A 與 B 各收到一筆，兩筆均保有原 Range，B 回 HTTP 206。第一次跨來源重新導向的測試頁沒有完成該案例；校正合成服務的 CORS 後，僅重跑雙主機案例並通過。
+
+F1 的順序保證涵蓋腳本安裝後由一般 XHR 方法註冊的網站監聽器。安裝前已登記的監聽器、借用預存原生 EventTarget 方法在產品接手前直接註冊的監聽器，皆可能先執行。
+
+此輪的腳本由受控本機頁載入。重載後的位置與倍率還原、恢復後持續播放 15 秒，以及 2× 掉幀原因，保留各自的既有驗證狀態。
+
+<a name="v2226-r1-安裝驗收與供片調查"></a>
+
+[v2.2.26 R1 安裝驗收與供片調查](https://github.com/YUIAOI7592/BiliCDN_TW/blob/main/archive/retired/docs/TEST_REPORT_HISTORY.md#v2226-r1-安裝驗收與供片調查)。
+
+<a name="v2226-r1-自然逾時改派"></a>
+
+[v2.2.26 自然逾時改派](https://github.com/YUIAOI7592/BiliCDN_TW/blob/main/archive/retired/docs/TEST_REPORT_HISTORY.md#v2226-r1-自然逾時改派)。
 
 <a name="v2225-r1-安裝驗收與供片調查"></a>
 

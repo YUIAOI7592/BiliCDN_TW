@@ -1,5 +1,5 @@
 import { type SettingsReader, type SettingsObserver } from '../state/settings-contracts.ts'
-import { sameRouteSettings } from '../state/settings-policy.ts'
+import { sameMeasurementSettings, sameRouteSettings } from '../state/settings-policy.ts'
 import { type DomainEvent, type RouteCoordinatorPort } from './routing/route-contracts.ts'
 import { type EarlyRetryPort } from './routing/early-retry-contracts.ts'
 import { type PlayerPort } from './playback/player-contracts.ts'
@@ -43,13 +43,17 @@ export class RuntimeController implements RuntimePort {
       this.settings.subscribe((state) => {
         if (!state.earlyRetryEnabled || state.disabled) this.earlyRetry?.cancel('settings')
         this.visibility.setEnabled(!state.disabled)
-        if (!sameRouteSettings(state, routeSettings)) {
+        if (sameMeasurementSettings(state, routeSettings)) return
+        const routeChanged = !sameRouteSettings(state, routeSettings)
+        const disabling = state.disabled && !routeSettings.disabled
+        routeSettings = state
+        if (routeChanged) {
           this.earlyRetry?.cancel('route-policy')
-          routeSettings = state
           this.routes.invalidateForUserSetting()
-          this.measurement.reset()
-          this.recovery.reset()
         }
+        if (disabling || routeChanged)
+          this.measurement.reset(disabling ? 'disabled' : 'route-policy-changed')
+        if (routeChanged) this.recovery.reset()
       }),
     )
   }

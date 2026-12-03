@@ -1,12 +1,12 @@
 # 目前工作
 
-現行版本 **v2.2.26**。本頁只維護工作狀態、未完成項目及停止邊界；驗收結果見 [TEST_REPORT](TEST_REPORT.md)，歷史證據由 [HISTORY](HISTORY.md) 追溯。
+現行版本 **v2.2.27**。本頁只維護工作狀態、未完成項目及停止邊界；驗收結果見 [TEST_REPORT](TEST_REPORT.md)，歷史證據由 [HISTORY](HISTORY.md) 追溯。
 
 <a name="另案處理的產品契約"></a>
 
 ## 目前狀態
 
-v2.2.26 已完成發布與 [R1 安裝驗收](TEST_REPORT.md#v2226-r1-安裝驗收與供片調查)。真站取得一次證據尚未寫入即改派的完整時序。
+v2.2.27 正在進行八項功能修復的成品、原生 XHR 與安裝驗收。v2.2.26 的自然逾時改派與四個播放窗口保存在[前版 R1 紀錄](../archive/retired/docs/TEST_REPORT_HISTORY.md#v2226-r1-安裝驗收與供片調查)。
 
 下一案優先調查 Auto 選到 2160p／60 fps 後的 2× 畫格掉落。先區分解碼、呈現與背景排程；當次 CDN 供片及判斷依據見 [R1 報告](TEST_REPORT.md#v2226-r1-安裝驗收與供片調查)。
 

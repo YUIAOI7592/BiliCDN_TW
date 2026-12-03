@@ -2,6 +2,7 @@ import { CatalogSettingsStore } from '../../support/catalog-settings.ts'
 import { installProgressEvent } from '../../support/progress-event.ts'
 import { createRuntimeIds } from '../../../src-v2/platform/runtime-ids.ts'
 import { test, type TestContext } from 'node:test'
+import { getEventListeners } from 'node:events'
 import assert from 'node:assert/strict'
 import { TransportAdapter } from '../../../src-v2/adapters/transport/transport.ts'
 import { PlayurlAdapter } from '../../../src-v2/adapters/playurl/playurl.ts'
@@ -9,7 +10,7 @@ import { PlayurlController } from '../../../src-v2/application/playurl/playurl-c
 import { RouteCoordinator } from '../../../src-v2/application/routing/route-coordinator.ts'
 import { SessionStore } from '../../../src-v2/state/session-store.ts'
 import { RestrictionStore } from '../../../src-v2/state/restriction-store.ts'
-import { EvidenceStore } from '../../../src-v2/state/evidence-store.ts'
+import { EVIDENCE_KEY, EvidenceStore } from '../../../src-v2/state/evidence-store.ts'
 import { SignedRouteVault } from '../../../src-v2/state/signed-route-vault.ts'
 import { testScope } from '../../support/scope.ts'
 import { deferred } from '../../support/deferred.ts'
@@ -417,8 +418,119 @@ async function timeoutRetryFixture(t: TestContext, native: boolean) {
   }
   f.scope.defer(finishWrite)
   await entered.promise
-  return { ...f, clock: f.clock!, first, alternative, range, open, finishWrite }
+  return {
+    ...f,
+    clock: f.clock!,
+    first,
+    alternative,
+    range,
+    open,
+    sourceUrl: source.href,
+    finishWrite,
+  }
 }
+
+for (const reuse of [true, false]) {
+  test(`V2227 capture before open routes the ${reuse ? 'reused' : 'new'} XHR retry before persistence`, async (t) => {
+    const f = await timeoutRetryFixture(t, false)
+    const xhr = new f.NativeXhr()
+    const retry = reuse ? xhr : f.open(3000)
+    xhr.addEventListener(
+      'timeout',
+      (event) => {
+        event.stopImmediatePropagation()
+        if (reuse) {
+          retry.open('GET', f.sourceUrl)
+          retry.setRequestHeader('Range', f.range)
+          retry.timeout = 3000
+        }
+        retry.send()
+      },
+      { capture: true, once: true },
+    )
+    xhr.open('GET', f.sourceUrl)
+    xhr.setRequestHeader('Range', f.range)
+    xhr.timeout = 10
+    xhr.send()
+    f.clock.advance(10)
+    assert.equal(new URL(xhr.sentUrls[0]!).hostname, f.first)
+    assert.equal(new URL(retry.sentUrls.at(-1)!).hostname, f.alternative)
+    assert.deepEqual(retry.sentTimeouts, reuse ? [10, 3000] : [3000])
+    assert.deepEqual(retry.headers, [['Range', f.range]])
+    assert.equal(f.evidence.get(f.first, 'video'), null)
+    await f.finishWrite()
+    assert.equal(
+      f.evidence.get(f.first, 'video')?.samples.filter((s) => s.failureKind === 'timeout').length,
+      1,
+    )
+  })
+}
+
+test('V2227 a timeout delivered after DONE reopened the XHR cannot settle the replacement', async (t) => {
+  const f = await timeoutRetryFixture(t, false)
+  const xhr = f.open(10)
+  xhr.addEventListener(
+    'readystatechange',
+    () => {
+      if (xhr.readyState !== 4) return
+      xhr.open('GET', f.sourceUrl)
+      xhr.timeout = 1000
+      xhr.send()
+    },
+    { once: true, capture: true },
+  )
+  xhr.send()
+  f.clock.advance(10)
+  assert.equal(xhr.nativeSends, 2)
+  await f.finishWrite()
+  assert.equal(
+    f.evidence.get(f.first, 'video')?.samples.some((s) => s.failureKind === 'timeout') ?? false,
+    false,
+  )
+})
+
+test('V2227 open installs one timeout capture across reuse and disposal releases it', async (t) => {
+  const f = await fixture(t)
+  const xhr = new f.NativeXhr()
+  for (let i = 0; i < 2; i++) {
+    xhr.open('GET', 'https://api.bilibili.com/x/player/playurl?cid=7')
+    assert.equal(getEventListeners(xhr, 'timeout').length, 1)
+  }
+  f.transport.dispose()
+  assert.equal(getEventListeners(xhr, 'timeout').length, 0)
+})
+
+test('V2227 XHR listener registration keeps native conversion, removal, borrowed receivers and cleanup', async (t) => {
+  const f = await fixture(t)
+  const xhr = new f.NativeXhr()
+  const foreign = new EventTarget()
+  let conversions = 0,
+    calls = 0
+  const type = {
+    toString() {
+      conversions++
+      return 'timeout'
+    },
+  }
+  const options = { capture: true }
+  const listener = () => {
+    calls++
+  }
+  const add = f.NativeXhr.prototype.addEventListener
+  for (const target of [xhr, foreign]) {
+    Reflect.apply(add, target, [type, listener, options])
+    target.dispatchEvent(new Event('timeout'))
+    target.removeEventListener('timeout', listener, options)
+    target.dispatchEvent(new Event('timeout'))
+  }
+  assert.equal(conversions, 2)
+  assert.equal(calls, 2)
+  assert.equal(getEventListeners(foreign, 'timeout').length, 0)
+  assert.equal(getEventListeners(xhr, 'timeout').length, 1)
+  f.transport.dispose()
+  assert.equal(getEventListeners(xhr, 'timeout').length, 0)
+  assert.equal(Object.hasOwn(f.NativeXhr.prototype, 'addEventListener'), false)
+})
 
 for (const native of [true, false]) {
   const scenario = native ? 'Native immediate website retry' : 'fixed Catalog preopened 3ms retry'
@@ -476,6 +588,38 @@ for (const native of [true, false]) {
     assert.equal(f.settings.get().fixedHost, native ? null : first)
   })
 }
+
+test('V2227 an unreadable evidence record releases the timed-out request and the next can save', async (t) => {
+  const f = await timeoutRetryFixture(t, false)
+  const first = f.open(10)
+  first.send()
+  f.clock.advance(10)
+  const read = f.storage.readResult.bind(f.storage)
+  let refused = 0
+  f.storage.readResult = function <T>(key: string, fallback: T) {
+    if (key !== EVIDENCE_KEY) return read(key, fallback)
+    refused++
+    return { ok: false as const }
+  }
+  try {
+    await f.finishWrite()
+    await new Promise<void>((resolve) => setImmediate(resolve))
+    assert.ok(refused > 0)
+    assert.equal(f.evidence.get(f.first, 'video'), null)
+    assert.equal(first.nativeSends, 1)
+  } finally {
+    f.storage.readResult = read
+  }
+  const next = f.open(10)
+  next.send()
+  assert.equal(new URL(next.sentUrls[0]!).hostname, f.first)
+  f.clock.advance(10)
+  await f.finishWrite()
+  assert.equal(
+    f.evidence.get(f.first, 'video')?.samples.filter((s) => s.failureKind === 'timeout').length,
+    1,
+  )
+})
 
 for (const terminal of ['synthetic timeout', 'redirected native timeout'] as const) {
   test(`pending XHR timeout keeps the ordinary route on a ${terminal}`, async (t) => {

@@ -1,0 +1,80 @@
+import assert from 'node:assert/strict'
+import { type Artifact, type ArtifactPage, type ModelXhr } from './fixture.mts'
+
+export const evidence = 'bilicdn.v2.routeEvidence'
+export const first = 'upos-sz-mirroraliov.bilivideo.com'
+export const alternative = 'upos-sz-mirrorali.bilivideo.com'
+export const api = 'https://api.bilibili.com/x/player/playurl?cid=100001'
+export const range = 'bytes=65536-131071'
+const otherEnabled = [
+  'upos-sz-mirroralib',
+  'upos-sz-mirrorali02',
+  'upos-sz-mirrorbos',
+  'upos-tf-all-tx',
+  'upos-sz-mirrorcos',
+  'cn-hk-eq-01-03',
+  'cn-hk-eq-01-05',
+  'cn-hk-eq-01-01',
+]
+export function setup(page: ArtifactPage, artifact: Artifact) {
+  const url = page.mediaUrl('video', first)
+  page.remoteSettings({
+    considerNativeSources: false,
+    fixedHost: first,
+    catalogOverrides: Object.fromEntries(
+      otherEnabled.map((host) => [host + '.bilivideo.com', false]),
+    ),
+  })
+  page.manualXhr = true
+  page.fetchHandler = async (request) => {
+    if (request.url === api)
+      return Response.json({
+        code: 0,
+        data: {
+          dash: {
+            video: [
+              {
+                id: 80,
+                height: 720,
+                codecid: 7,
+                codecs: 'avc1.640028',
+                bandwidth: 4_000_000,
+                base_url: url,
+                backup_url: [page.mediaUrl('video', alternative)],
+              },
+            ],
+            audio: [],
+          },
+        },
+      })
+    const response = new Response('origin failure', { status: 503 })
+    Object.defineProperty(response, 'url', { value: request.url })
+    return response
+  }
+  page.start(artifact)
+  return url
+}
+export async function acceptManifest(page: ArtifactPage, url: string) {
+  const website = page.window.fetch as typeof fetch
+  const response = await website(api)
+  const payload = (await response.json()) as {
+    data: { dash: { video: { base_url: string; backup_url: string[] }[] } }
+  }
+  assert.equal(
+    payload.data.dash.video[0]?.base_url,
+    url,
+    'website obtained the fixed A primary from playurl',
+  )
+  assert.ok(
+    payload.data.dash.video[0]?.backup_url.includes(page.mediaUrl('video', alternative)),
+    'the same accepted playurl offers B as a legal backup',
+  )
+}
+export function openMedia(xhr: ModelXhr, url: string, timeout: number) {
+  xhr.open('GET', url)
+  xhr.setRequestHeader('Range', range)
+  xhr.timeout = timeout
+}
+export type StoredEvidence = {
+  records: Record<string, { samples: { outcome: string; failureKind: string | null }[] }>
+}

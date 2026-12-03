@@ -25,13 +25,18 @@ Codex 執行 Node 或必要的 Python 前，以 load_workspace_dependencies 取�
 | `npm test -- application --name "startup"` | 依實際名稱正規表示式選案 |
 | `npm test -- --list` | 列選擇器與來源，不執行測試 |
 | `npm run build` | 正式 IIFE、source map 與建置清單 |
-| `npm run verify` | 完整自動驗證及暫存封裝 |
+| `npm run test:artifact` | 核對目前版本的 Release 腳本 SHA-256，再對完整 IIFE 執行具名功能案例 |
+| `npm run test:artifact -- <腳本路徑>` | 核對指定副本。依腳本版本從儲存庫的 `Release/v<版本>/BUILD_MANIFEST_v<版本>.json` 取預期摘要 |
+| `npm run test:artifact -- <腳本路徑> --sha256 <64位十六進位摘要> --name "^F1 "` | 用獨立核對的摘要驗指定維護版或歷史版，只執行名稱符合的案例；略去 `--name` 可跑全部 |
+| `npm run verify` | 完整自動驗證、暫存封裝及該封裝的成品功能案例 |
 
 文件命令由[文件維護](../../bilicdn-maintain-docs/SKILL.md)維護，封存／還原命令見[封存程序](../../bilicdn-archive-workspace/references/packing-and-restore.md)，正式封裝見[發行流程](../../bilicdn-release/SKILL.md)，專項模型見[離線評估](../../bilicdn-offline-evaluation/SKILL.md)。選定任務才讀相應方法，不把專項評估混入正式套件。
 
+腳本標頭只用來定位版本。外部副本旁的 manifest 不提供信任依據；若儲存庫缺少該版正式清單，須以獨立取得的原始發行或建置摘要傳入 `--sha256`。路徑含空白時加雙引號。雜湊不符、找不到可信清單或名稱篩選沒有選中案例時，命令會以非零退出碼結束。每案在新的 Node VM 載入同一份已核身的完整腳本，觀察網站請求、儲存與介面；原生瀏覽器事件及安裝身分依 IAB 另外取證。[成品命令](../../../../scripts/test-artifact.mts)
+
 ## 完整驗證
 
-[verify](../../../../scripts/verify.mts) 核對能力、格式、公開封存、文件、型別、架構、全部測試、兩次建置與資訊清單一致性、JavaScript 語法、禁止的歷史／Worker 標記及必要儲存標記，最後再建置並校驗暫存封裝 SHA-256。使用 dist 下新建的 verify-package-* 目錄，核對解析位置與前綴後清理，不寫入正式 Release。它不包含安全審查、IAB 或實機效益。
+[verify](../../../../scripts/verify.mts) 核對能力、格式、公開封存、文件、型別、架構、全部登記套件、兩次建置與資訊清單一致性、JavaScript 語法、禁止的歷史／Worker 標記及必要儲存標記。接著比對暫存封裝與建置位元組、逐列核對校驗檔，再以第二次建置記錄的 SHA-256 對暫存腳本執行全部成品功能案例。使用 dist 下新建的 verify-package-* 目錄，核對解析位置與前綴後清理。安全審查、IAB 與實機效益另行驗證。
 
 失敗摘要包含套件、階段與原因，退出碼仍為 1；不重複傾印完整 outcome。已通過的最終差異不必逐項重跑，單項檢查保留供定位問題使用。
 

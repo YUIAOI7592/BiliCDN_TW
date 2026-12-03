@@ -801,7 +801,9 @@ export class RouteCoordinator implements RouteCoordinatorPort {
     )
       return null
     const demand = this.#demandFor(context.representation, context.kind)
-    if (context.kind === 'audio' && this.vault.startupMediaKind() !== 'audio')
+    const owner = this.vault.startupMediaKind()
+    if (context.kind === 'video' && owner === 'audio') return null
+    if (context.kind === 'audio' && owner !== 'audio')
       return { candidates: [], demand, originalHost: parsedSource.host, deferredToVideo: true }
     const candidates: StartupCandidate[] = []
     for (const candidate of startupCandidates({
@@ -1059,25 +1061,37 @@ export class RouteCoordinator implements RouteCoordinatorPort {
     representation: RepresentationId,
     demand: PlaybackDemand,
     boundary:
-      'startup' | 'new-epoch' | 'representation' | 'verified-failure' | 'watchdog' | 'user-setting',
+      | 'startup'
+      | 'new-epoch'
+      | 'representation'
+      | 'verified-failure'
+      | 'watchdog'
+      | 'user-setting'
+      | 'output-preview',
     failedHost: string | null = null,
     requestBytes: number | null = null,
     timingBasis?: TimingBasis,
   ): RouteDecision {
     const context = this.vault.identity(representation)
     if (!context) return this.#pass('missing-representation', null, demand.kind)
-    const previous = this.#currentPlan(representation)
+    const preview = boundary === 'output-preview'
+    const previous = preview
+      ? this.#planIdentities.get(representation) === context
+        ? this.#plans.get(representation)
+        : undefined
+      : this.#currentPlan(representation)
     const decision = this.#choose(
       context,
       demand,
-      boundary,
+      preview ? (this.session.get().affinity ? 'representation' : 'startup') : boundary,
       failedHost,
       undefined,
       previous,
       requestBytes,
       timingBasis,
+      preview,
     )
-    this.#savePlan(representation, decision)
+    if (!preview) this.#savePlan(representation, decision)
     return decision
   }
 
@@ -1648,7 +1662,8 @@ export class RouteCoordinator implements RouteCoordinatorPort {
     const { primary, backups } = output
     this.vault.registerAlias(representation, primary)
     for (const url of backups) this.vault.registerAlias(representation, url)
-    this.vault.registerOutput(representation, original, primary, backups, decision.id, source)
+    if (recordOutput)
+      this.vault.registerOutput(representation, original, primary, backups, decision.id, source)
     // Alias and output indexes are bounded. Prune a cap-skipped Native backup
     // before the page can retain it across a later switch to Catalog-only mode.
     return this.isBilibiliMedia(primary)
@@ -2481,6 +2496,7 @@ export class RouteCoordinator implements RouteCoordinatorPort {
     reuse?: RouteDecision,
     requestBytes: number | null = null,
     timingBasis?: TimingBasis,
+    preview = false,
   ): RouteDecision {
     const settings = this.settings.get()
     const { disabledCatalogHosts, defaultUnavailableHosts } = catalogRestrictions(
@@ -2501,7 +2517,7 @@ export class RouteCoordinator implements RouteCoordinatorPort {
       () => this.isCatalogOnly(),
       (url, host) => this.#incompatible(url, host),
     )
-    const current = reuse ?? this.#currentPlan(context.representation),
+    const current = reuse ?? (preview ? undefined : this.#currentPlan(context.representation)),
       affinity = this.session.get().affinity
     const currentRoute =
       boundary === 'representation' && context.kind === 'video' && affinity
@@ -2553,7 +2569,7 @@ export class RouteCoordinator implements RouteCoordinatorPort {
         ? this.#pendingXhrTimeoutHosts(context)
         : null
     if (reusable && !pending?.has(reusable.host ?? '')) return reusable
-    const id = this.#nextId()
+    const id = preview ? decisionId('output-preview') : this.#nextId()
     const ordinary = reusable ?? chooseRoute(input, this.clock, id, ranking)
     const decision =
       sourceUrl && ordinary.action !== 'block' && ordinary.host && pending?.has(ordinary.host)
@@ -2566,7 +2582,7 @@ export class RouteCoordinator implements RouteCoordinatorPort {
             reuse,
           ) ?? ordinary)
         : ordinary
-    if (decision === reuse) return decision
+    if (preview || decision === reuse) return decision
     this.session.noteDecision(id)
     this.#remember(decision.id)
     this.#emit({ type: 'route-planned', at: this.clock.now(), decision })

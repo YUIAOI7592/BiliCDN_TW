@@ -16,6 +16,8 @@ import {
   type RangeProbeResult,
 } from '../../../src-v2/application/measurement/measurement-contracts.ts'
 import { deferred } from '../../support/deferred.ts'
+import { blankVideo } from '../../support/runtime-fixture.ts'
+import { RuntimeController } from '../../../src-v2/application/runtime-controller.ts'
 
 class HeldEvidenceStorage extends FakeStorage {
   held = true
@@ -98,6 +100,26 @@ async function validation(t: TestContext, storage = new FakeStorage()) {
       f.clock.now,
     ),
   )
+  // Use the installed settings owner while driving health observations explicitly in this fixture.
+  scope
+    .own(
+      new RuntimeController(
+        f.settings,
+        f.routes,
+        { snapshot: blankVideo, reset: () => undefined },
+        {
+          start: () => undefined,
+          stop: () => undefined,
+          reset: () => undefined,
+          subscribe: () => () => undefined,
+        },
+        controller,
+        { reset: () => undefined, armRouteFailure: () => undefined },
+        { setEnabled: () => undefined },
+        f.controller,
+      ),
+    )
+    .install()
   const status: MeasurementStatus = {
     generationActive: true,
     representation: context.representation,

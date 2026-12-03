@@ -132,7 +132,7 @@ export function fixture(
           clock,
           undefined,
           undefined,
-          undefined,
+          settings,
           clock.now,
           undefined,
           readStartupSeeking,

@@ -30,6 +30,7 @@ export interface XhrMeta {
   epoch: EpochId
   responseKey: string
   cleanup: () => void
+  onTimeout?: (event: Event) => void
   async: boolean
   headers: [string, string][]
   username?: string | null
@@ -208,12 +209,14 @@ export function createXhrCompletion(
       meta.phase === 'sent' &&
       accepted() &&
       current()
-    void self.routes.observe({
-      circuitVerified: trustedTerminal && nativeBytes === meta.bytes && nativeBytes >= 65536,
-      ...observation,
-      ...(nativeXhrTimeout ? { nativeXhrTimeout: true } : {}),
-      ...(verifiedBytes !== null ? { retryVerifiedBytes: verifiedBytes } : {}),
-    })
+    self.observeInBackground(
+      self.routes.observe({
+        circuitVerified: trustedTerminal && nativeBytes === meta.bytes && nativeBytes >= 65536,
+        ...observation,
+        ...(nativeXhrTimeout ? { nativeXhrTimeout: true } : {}),
+        ...(verifiedBytes !== null ? { retryVerifiedBytes: verifiedBytes } : {}),
+      }),
+    )
   }
 
   return { noteHeaders, progress, settle }

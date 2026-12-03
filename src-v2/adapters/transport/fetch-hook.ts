@@ -183,34 +183,38 @@ export class FetchHookAdapter {
         const signal = sourceRequest.signal
         const aborted =
           signal?.aborted === true || (error instanceof DOMException && error.name === 'AbortError')
-        void self.observeFetch(
-          request,
-          applied,
-          applied.url,
-          null,
-          startedAt,
-          0,
-          0,
-          aborted ? 'abort' : 'failure',
-          aborted ? undefined : 'network',
-          self.freezeMeasurement(startedTick, null, 'fetch-consumer'),
+        self.observeInBackground(
+          self.observeFetch(
+            request,
+            applied,
+            applied.url,
+            null,
+            startedAt,
+            0,
+            0,
+            aborted ? 'abort' : 'failure',
+            aborted ? undefined : 'network',
+            self.freezeMeasurement(startedTick, null, 'fetch-consumer'),
+          ),
         )
         throw error
       }
       const responseAt = self.now()
       const responseTick = self.tick()
       if (!response.body) {
-        void self.observeFetch(
-          request,
-          applied,
-          applied.url,
-          response,
-          startedAt,
-          responseAt,
-          0,
-          response.ok ? 'success' : 'failure',
-          responseFailure(applied.decision.routeType, response.status),
-          self.freezeMeasurement(startedTick, responseTick, 'fetch-consumer'),
+        self.observeInBackground(
+          self.observeFetch(
+            request,
+            applied,
+            applied.url,
+            response,
+            startedAt,
+            responseAt,
+            0,
+            response.ok ? 'success' : 'failure',
+            responseFailure(applied.decision.routeType, response.status),
+            self.freezeMeasurement(startedTick, responseTick, 'fetch-consumer'),
+          ),
         )
         return response
       }
@@ -221,17 +225,19 @@ export class FetchHookAdapter {
         if (settled) return
         const measurement = self.freezeMeasurement(startedTick, responseTick, 'fetch-consumer')
         settled = true
-        void self.observeFetch(
-          request,
-          applied,
-          applied.url ?? originalUrl,
-          response,
-          startedAt,
-          responseAt,
-          bytes,
-          outcome,
-          failure,
-          measurement,
+        self.observeInBackground(
+          self.observeFetch(
+            request,
+            applied,
+            applied.url ?? originalUrl,
+            response,
+            startedAt,
+            responseAt,
+            bytes,
+            outcome,
+            failure,
+            measurement,
+          ),
         )
       }
       const body = new ReadableStream<Uint8Array>({

@@ -2,6 +2,7 @@ import { existsSync, readFileSync, mkdtempSync, rmSync } from 'node:fs'
 import { resolve, sep } from 'node:path'
 import { build } from './build.mts'
 import { runTests } from './test.mts'
+import { runArtifactTests } from './test-artifact.mts'
 import { typecheck } from './checks/typecheck.mts'
 import { formatProject } from './checks/format.mts'
 import { checkDocumentation } from './checks/docs-check.mts'
@@ -81,6 +82,7 @@ export async function verify() {
         throw Error(`Invalid checksum row: ${row}`)
       if (sha256(readFileSync(match[2])) !== match[1]) throw Error(`Checksum mismatch: ${match[2]}`)
     }
+    runArtifactTests(packaged.script, second.manifest.userscriptSha256)
   } finally {
     const target = resolve(scratch),
       parent = resolve('dist')
@@ -92,7 +94,7 @@ export async function verify() {
     rmSync(target, { recursive: true })
   }
   console.log(
-    `Verified v${config.version}: typecheck, architecture, functional tests, deterministic build, syntax, v2-only bundle and checksums.`,
+    `Verified v${config.version}: typecheck, architecture, functional tests, deterministic build, syntax, v2-only bundle, checksums and packaged userscript functional tests.`,
   )
 }
 

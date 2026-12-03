@@ -67,6 +67,79 @@ for (const existing of [true, false])
     )
   })
 
+test('V2227 artifact CLI uses the repository Release digest or an independent explicit digest', async (t) => {
+  const root = directory(t)
+  const repo = join(root, 'repo')
+  const scripts = join(repo, 'scripts')
+  const suite = join(scripts, 'testing', 'artifact')
+  const downloads = join(root, 'downloads')
+  const version = '1.2.3'
+  const { artifactName } = readRelease()
+  const official = join(repo, 'Release', 'v' + version)
+  for (const path of [suite, downloads, official]) mkdirSync(path, { recursive: true })
+  writeFileSync(join(repo, 'release.json'), JSON.stringify({ ...readRelease(), version }))
+  await esbuild.build({
+    entryPoints: ['scripts/test-artifact.mts'],
+    outfile: join(scripts, 'test-artifact.mts'),
+    bundle: true,
+    platform: 'node',
+    format: 'esm',
+  })
+  // The stub stops immediately before page creation. Its inputs contain metadata and comments only.
+  const boundary = 'ARTIFACT_PASSED_IDENTITY_CHECK'
+  writeFileSync(
+    join(suite, 'suite.mts'),
+    [
+      "import { readArtifact } from '../../test-artifact.mts'",
+      'readArtifact(process.env.BILICDN_ARTIFACT_PATH, process.env.BILICDN_ARTIFACT_SHA256)',
+      'console.log(' + JSON.stringify(boundary) + ')',
+    ].join('\n'),
+  )
+  const source = (v: string, comment: string) =>
+    ['// ==UserScript==', '// @version ' + v, '// ==/UserScript==', '// ' + comment].join('\n')
+  const manifest = (dir: string, v: string, digest: string) =>
+    writeFileSync(
+      join(dir, 'BUILD_MANIFEST_v' + v + '.json'),
+      JSON.stringify({ version: v, userscriptSha256: digest }),
+    )
+  const script = join(downloads, artifactName)
+  const canonical = source(version, 'repository bytes')
+  const other = source(version, 'different bytes')
+  writeFileSync(join(official, artifactName), canonical)
+  manifest(official, version, sha256(canonical))
+  writeFileSync(script, other)
+  manifest(downloads, version, sha256(other))
+  const invoke = (...args: string[]) =>
+    supervise(process.execPath, ['scripts/test-artifact.mts', ...args], { cwd: repo })
+  const denied = await invoke(script)
+  assert.equal(
+    denied.code,
+    1,
+    'a matching adjacent manifest cannot admit different downloaded bytes',
+  )
+  assert.match(denied.stdout + denied.stderr, /Artifact SHA-256 mismatch/)
+  assert.ok(!denied.stdout.includes(boundary))
+  writeFileSync(script, canonical)
+  for (const path of [join(official, artifactName), script]) {
+    const allowed = await invoke(path)
+    assert.equal(allowed.code, 0)
+    assert.ok(
+      allowed.stdout.includes(boundary),
+      'official and identical downloaded bytes must reach the suite',
+    )
+  }
+  const unknown = source('9.9.9', 'no repository release exists')
+  writeFileSync(script, unknown)
+  manifest(downloads, '9.9.9', sha256(unknown))
+  const absent = await invoke(script)
+  assert.equal(absent.code, 1)
+  assert.match(absent.stderr, /explicit --sha256/)
+  assert.ok(!absent.stdout.includes(boundary))
+  const pinned = await invoke(script, '--sha256', sha256(unknown))
+  assert.equal(pinned.code, 0)
+  assert.ok(pinned.stdout.includes(boundary))
+})
+
 test('V2218 verify CLI reports failed suite phases without dumping attached outcomes', async (t) => {
   const root = directory(t)
   mkdirSync(`${root}/scripts`)
@@ -97,6 +170,7 @@ test('V2218 verify CLI reports failed suite phases without dumping attached outc
         export const command = () => {};
         export const build = () => {};
         export const packageRelease = () => {};
+        export const runArtifactTests = () => {};
         export const sha256 = () => '';
         export const errorMessage = error => error instanceof Error ? error.message : String(error);
         export async function runTests() {

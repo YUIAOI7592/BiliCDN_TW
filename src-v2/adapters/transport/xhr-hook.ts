@@ -60,6 +60,23 @@ export class XhrHookAdapter {
     const responseTextDescriptor = Object.getOwnPropertyDescriptor(proto, 'responseText')
     const responseUrlGetter = Object.getOwnPropertyDescriptor(proto, 'responseURL')?.get
     const readyStateDescriptor = Object.getOwnPropertyDescriptor(proto, 'readyState')
+    const originalAdd = proto.addEventListener
+    const addDescriptor = Object.getOwnPropertyDescriptor(proto, 'addEventListener')
+    if (
+      ![originalOpen, originalSend, originalAbort, originalSetHeader, originalAdd].every(
+        (method) => typeof method === 'function',
+      ) ||
+      !readyStateDescriptor?.get ||
+      !readyStateDescriptor.configurable ||
+      !responseDescriptor?.get ||
+      !responseDescriptor.configurable ||
+      !responseTextDescriptor?.get ||
+      !responseTextDescriptor.configurable
+    )
+      return null
+    const nativeReadyState = readyStateDescriptor.get
+    const withRelay = new WeakSet<XMLHttpRequest>()
+    const relayLifetime = new AbortController()
     const bodyValue = createXhrBodyConverter()
     const self = this.context,
       xhrMeta = this.#xhrMeta
@@ -71,6 +88,35 @@ export class XhrHookAdapter {
     ))
     const { waiting, finishLocal, rejectLocal } = createXhrRequestState((xhr) => xhrMeta.get(xhr))
 
+    // A capture listener registered by the website before open can synchronously reuse this XHR.
+    // Keep one earlier relay across open calls; the current owner supplies its own completion.
+    const relayTimeout = function (this: XMLHttpRequest, event: Event): void {
+      if (event.isTrusted) xhrMeta.get(this)?.onTimeout?.(event)
+    }
+    const ensureTimeoutRelay = (xhr: XMLHttpRequest): void => {
+      if (withRelay.has(xhr) || relayLifetime.signal.aborted) return
+      originalAdd.call(xhr, 'timeout', relayTimeout, {
+        capture: true,
+        signal: relayLifetime.signal,
+      })
+      withRelay.add(xhr)
+    }
+    const addEventListener = function (
+      this: XMLHttpRequest,
+      type: string,
+      listener: unknown,
+    ): void {
+      if (listener != null && (type === 'timeout' || typeof type !== 'string')) {
+        try {
+          nativeReadyState.call(this)
+          ensureTimeoutRelay(this)
+        } catch {
+          // The standard method can also be borrowed by other EventTargets.
+        }
+      }
+      Reflect.apply(originalAdd, this, arguments)
+    }
+
     const open: typeof XMLHttpRequest.prototype.open = function (
       this: XMLHttpRequest,
       method: string,
@@ -81,7 +127,13 @@ export class XhrHookAdapter {
     ): void {
       // Check the receiver before user-controlled argument conversions. Native open still
       // owns method/URL/options validation and its original exception.
-      readyStateDescriptor?.get?.call(this)
+      nativeReadyState.call(this)
+      try {
+        ensureTimeoutRelay(this)
+      } catch {
+        // A nonstandard event surface can refuse an optional early observer.
+        // The request still installs its own per-send terminal observation.
+      }
       retry.beforeOpen(this)
       if (arguments.length < 2) {
         Reflect.apply(originalOpen, this, Array.from(arguments))
@@ -312,15 +364,21 @@ export class XhrHookAdapter {
           )
         }
         const error = (event: Event): void => settle('failure', 'network', false, event),
-          timeout = (event: Event): void => settle('failure', 'timeout', true, event),
+          timeout = (event: Event): void => {
+            // A DONE readystatechange handler may already have sent the replacement on this object.
+            if (!event.isTrusted || nativeReadyState.call(this) === 4)
+              settle('failure', 'timeout', true, event)
+          },
           abort = (event: Event): void => settle('abort', undefined, false, event)
         this.addEventListener('readystatechange', noteHeaders)
         this.addEventListener('progress', progress)
         this.addEventListener('load', load)
         this.addEventListener('error', error)
-        this.addEventListener('timeout', timeout, true)
+        meta.onTimeout = timeout
+        originalAdd.call(this, 'timeout', timeout, true)
         this.addEventListener('abort', abort)
         meta.cleanup = () => {
+          delete meta.onTimeout
           retry.cleanup(this, meta)
           this.removeEventListener('readystatechange', noteHeaders)
           this.removeEventListener('progress', progress)
@@ -343,18 +401,20 @@ export class XhrHookAdapter {
           if (!meta.settled && xhrMeta.get(this) === meta) {
             meta.cleanup()
             if (meta.applied && meta.request)
-              void self.routes.observe(
-                self.observation(
-                  meta.request,
-                  meta.applied,
-                  '',
-                  0,
-                  0,
-                  meta.startedAt,
-                  0,
-                  'abort',
-                  undefined,
-                  false,
+              self.observeInBackground(
+                self.routes.observe(
+                  self.observation(
+                    meta.request,
+                    meta.applied,
+                    '',
+                    0,
+                    0,
+                    meta.startedAt,
+                    0,
+                    'abort',
+                    undefined,
+                    false,
+                  ),
                 ),
               )
           }
@@ -449,7 +509,16 @@ export class XhrHookAdapter {
       responseTextGetter: PropertyDescriptor['get'],
       readyStateGetter: PropertyDescriptor['get']
     const rollback = (): void => {
+      relayLifetime.abort()
       retry.restore()
+      try {
+        if (proto.addEventListener === addEventListener) {
+          if (addDescriptor) Object.defineProperty(proto, 'addEventListener', addDescriptor)
+          else Reflect.deleteProperty(proto, 'addEventListener')
+        }
+      } catch {
+        /* host-owned */
+      }
       try {
         if (proto.open === open) proto.open = originalOpen
       } catch {
@@ -499,6 +568,10 @@ export class XhrHookAdapter {
       }
     }
     try {
+      Object.defineProperty(proto, 'addEventListener', {
+        ...(addDescriptor ?? { configurable: true, enumerable: true, writable: true }),
+        value: addEventListener,
+      })
       proto.open = open
       proto.send = send
       proto.abort = abort
@@ -510,101 +583,89 @@ export class XhrHookAdapter {
         proto.setRequestHeader !== setHeader
       )
         throw new Error('XHR hook assignment did not stick')
-      if (readyStateDescriptor?.get && readyStateDescriptor.configurable) {
-        readyStateGetter = function (this: XMLHttpRequest): number {
-          return xhrMeta.get(this)?.virtualReadyState ?? readyStateDescriptor.get!.call(this)
-        }
-        Object.defineProperty(proto, 'readyState', {
-          ...readyStateDescriptor,
-          get: readyStateGetter,
-        })
+      readyStateGetter = function (this: XMLHttpRequest): number {
+        return xhrMeta.get(this)?.virtualReadyState ?? readyStateDescriptor.get!.call(this)
       }
-      if (responseDescriptor?.get && responseDescriptor.configurable) {
-        responseGetter = function (this: XMLHttpRequest): unknown {
-          const raw: unknown = responseDescriptor.get?.call(this),
-            meta = xhrMeta.get(this)
-          if (meta && meta.virtualReadyState !== null)
-            return this.responseType === '' || this.responseType === 'text' ? '' : null
-          if (!meta?.playurl || self.settings.get().disabled) return raw
-          if (this.readyState !== 4)
-            return self.routes.isCatalogOnly()
-              ? this.responseType === '' || this.responseType === 'text'
-                ? ''
-                : null
-              : raw
-          if (!self.session.isGeneration(meta.generation)) {
-            self.notePlayurl(
-              'xhr',
-              this.status,
-              rejectedPlayurl('inactive'),
-              meta.apiEndpoint ?? 'playurl',
-            )
-            return self.routes.isCatalogOnly()
-              ? this.responseType === '' || this.responseType === 'text'
-                ? blockedPlayurlText()
-                : blockedPlayurl()
-              : raw
-          }
-          const strict = self.routes.isCatalogOnly()
-          resetXhrTransform(meta, strict)
-          if (this.responseType === 'json') {
-            return transformXhrJson(self, meta, raw, strict, () => this.status)
-          }
-          if (
-            (this.responseType === '' || this.responseType === 'text') &&
-            typeof raw === 'string'
-          ) {
-            return transformXhrText(self, meta, raw, strict, () => this.status)
-          }
+      Object.defineProperty(proto, 'readyState', {
+        ...readyStateDescriptor,
+        get: readyStateGetter,
+      })
+      responseGetter = function (this: XMLHttpRequest): unknown {
+        const raw: unknown = responseDescriptor.get?.call(this),
+          meta = xhrMeta.get(this)
+        if (meta && meta.virtualReadyState !== null)
+          return this.responseType === '' || this.responseType === 'text' ? '' : null
+        if (!meta?.playurl || self.settings.get().disabled) return raw
+        if (this.readyState !== 4)
+          return self.routes.isCatalogOnly()
+            ? this.responseType === '' || this.responseType === 'text'
+              ? ''
+              : null
+            : raw
+        if (!self.session.isGeneration(meta.generation)) {
           self.notePlayurl(
             'xhr',
             this.status,
-            rejectedPlayurl('unsupported-format'),
+            rejectedPlayurl('inactive'),
             meta.apiEndpoint ?? 'playurl',
           )
-          return strict ? blockedPlayurl() : raw
+          return self.routes.isCatalogOnly()
+            ? this.responseType === '' || this.responseType === 'text'
+              ? blockedPlayurlText()
+              : blockedPlayurl()
+            : raw
         }
-        Object.defineProperty(proto, 'response', { ...responseDescriptor, get: responseGetter })
-      }
-      if (responseTextDescriptor?.get && responseTextDescriptor.configurable) {
-        responseTextGetter = function (this: XMLHttpRequest): string {
-          const raw = String(responseTextDescriptor.get?.call(this) ?? ''),
-            meta = xhrMeta.get(this)
-          if (meta && meta.virtualReadyState !== null) return ''
-          if (!meta?.playurl || self.settings.get().disabled) return raw
-          if (this.readyState !== 4) return self.routes.isCatalogOnly() ? '' : raw
-          if (!self.session.isGeneration(meta.generation)) {
-            self.notePlayurl(
-              'xhr',
-              this.status,
-              rejectedPlayurl('inactive'),
-              meta.apiEndpoint ?? 'playurl',
-            )
-            return self.routes.isCatalogOnly() ? blockedPlayurlText() : raw
-          }
-          const strict = self.routes.isCatalogOnly()
-          resetXhrTransform(meta, strict)
+        const strict = self.routes.isCatalogOnly()
+        resetXhrTransform(meta, strict)
+        if (this.responseType === 'json') {
+          return transformXhrJson(self, meta, raw, strict, () => this.status)
+        }
+        if ((this.responseType === '' || this.responseType === 'text') && typeof raw === 'string') {
           return transformXhrText(self, meta, raw, strict, () => this.status)
         }
-        Object.defineProperty(proto, 'responseText', {
-          ...responseTextDescriptor,
-          get: responseTextGetter,
-        })
+        self.notePlayurl(
+          'xhr',
+          this.status,
+          rejectedPlayurl('unsupported-format'),
+          meta.apiEndpoint ?? 'playurl',
+        )
+        return strict ? blockedPlayurl() : raw
       }
-      return {
-        restore: rollback,
-        isInstalled: () =>
-          proto.open === open &&
-          proto.send === send &&
-          proto.abort === abort &&
-          proto.setRequestHeader === setHeader &&
-          (!responseGetter ||
-            Object.getOwnPropertyDescriptor(proto, 'response')?.get === responseGetter) &&
-          (!responseTextGetter ||
-            Object.getOwnPropertyDescriptor(proto, 'responseText')?.get === responseTextGetter) &&
-          (!readyStateGetter ||
-            Object.getOwnPropertyDescriptor(proto, 'readyState')?.get === readyStateGetter),
+      Object.defineProperty(proto, 'response', { ...responseDescriptor, get: responseGetter })
+      responseTextGetter = function (this: XMLHttpRequest): string {
+        const raw = String(responseTextDescriptor.get?.call(this) ?? ''),
+          meta = xhrMeta.get(this)
+        if (meta && meta.virtualReadyState !== null) return ''
+        if (!meta?.playurl || self.settings.get().disabled) return raw
+        if (this.readyState !== 4) return self.routes.isCatalogOnly() ? '' : raw
+        if (!self.session.isGeneration(meta.generation)) {
+          self.notePlayurl(
+            'xhr',
+            this.status,
+            rejectedPlayurl('inactive'),
+            meta.apiEndpoint ?? 'playurl',
+          )
+          return self.routes.isCatalogOnly() ? blockedPlayurlText() : raw
+        }
+        const strict = self.routes.isCatalogOnly()
+        resetXhrTransform(meta, strict)
+        return transformXhrText(self, meta, raw, strict, () => this.status)
       }
+      Object.defineProperty(proto, 'responseText', {
+        ...responseTextDescriptor,
+        get: responseTextGetter,
+      })
+      const isInstalled = () =>
+        proto.addEventListener === addEventListener &&
+        proto.open === open &&
+        proto.send === send &&
+        proto.abort === abort &&
+        proto.setRequestHeader === setHeader &&
+        Object.getOwnPropertyDescriptor(proto, 'response')?.get === responseGetter &&
+        Object.getOwnPropertyDescriptor(proto, 'responseText')?.get === responseTextGetter &&
+        Object.getOwnPropertyDescriptor(proto, 'readyState')?.get === readyStateGetter
+      if (!isInstalled()) throw new Error('XHR hook installation did not stick')
+      return { restore: rollback, isInstalled }
     } catch {
       rollback()
       return null

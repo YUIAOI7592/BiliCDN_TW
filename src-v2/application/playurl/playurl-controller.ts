@@ -460,7 +460,11 @@ export class PlayurlController implements PlayurlControllerPort {
     const decision = this.routes.plan(
       representation,
       demand,
-      this.session.get().affinity ? 'representation' : 'startup',
+      recordOutput
+        ? this.session.get().affinity
+          ? 'representation'
+          : 'startup'
+        : 'output-preview',
     )
     const output = this.routes.playerOutput(
       representation,

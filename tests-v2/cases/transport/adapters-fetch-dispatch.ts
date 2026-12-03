@@ -764,6 +764,55 @@ test('failed XHR hook installation rolls back Fetch and keeps native XHR descrip
   assert.deepEqual(Object.getOwnPropertyDescriptors(base.FakeXhr.prototype), nativeDescriptors)
 })
 
+for (const key of ['readyState', 'response', 'responseText']) {
+  test(`V2227 locked XHR ${key} rolls back the incomplete transport installation`, async (t) => {
+    let before: PropertyDescriptorMap = {}
+    const base = await createTransportFixture(t, (proto) => {
+      Object.defineProperty(proto, key, { configurable: false })
+      before = Object.getOwnPropertyDescriptors(proto)
+    })
+    assert.equal(base.transport.snapshot().hookState, 'failed')
+    assert.equal(base.fakeWindow.fetch, base.nativeFetch)
+    assert.deepEqual(Object.getOwnPropertyDescriptors(base.FakeXhr.prototype), before)
+  })
+}
+
+for (const key of ['send', 'responseText']) {
+  test(`V2227 missing native XHR ${key} prevents a successful installation`, async (t) => {
+    const base = await createTransportFixture(t, (proto) => {
+      assert.ok(Reflect.deleteProperty(proto, key))
+    })
+    assert.equal(base.transport.snapshot().hookState, 'failed')
+    assert.equal(base.fakeWindow.fetch, base.nativeFetch)
+    assert.equal(Object.hasOwn(base.FakeXhr.prototype, key), false)
+  })
+}
+
+for (const transport of ['Fetch', 'XHR']) {
+  test(`V2227 ${transport} background observation rejection preserves the caller result`, async (t) => {
+    const base = await createTransportFixture(t)
+    let observed = 0
+    base.routeStub.observe = async () => {
+      observed++
+      throw Error('controlled unconfirmed evidence')
+    }
+    if (transport === 'Fetch') {
+      const response = await base.fakeWindow.fetch(base.gatedUrl)
+      assert.equal(response.status, 206)
+      await response.body!.cancel('caller')
+      assert.equal(base.cancelReason, 'caller')
+    } else {
+      const xhr = new base.FakeXhr()
+      xhr.open('GET', base.gatedUrl)
+      xhr.send()
+      assert.equal(xhr.nativeSends, 1)
+      assert.equal(xhr.status, 200)
+    }
+    await new Promise<void>((resolve) => setImmediate(resolve))
+    assert.equal(observed, 1)
+  })
+}
+
 test('managed Fetch uses one response reader and reports caller cancellation once', async (t) => {
   const base = await createTransportFixture(t)
   const mediaResponse = await base.fakeWindow.fetch(base.passDecision.url ?? '')

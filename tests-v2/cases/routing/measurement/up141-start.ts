@@ -8,6 +8,11 @@ import { measurementRoutes } from '../../../support/controllers.ts'
 import { testScope } from '../../../support/scope.ts'
 import { fixture, dash, media } from '../routing-fixture.ts'
 import { deferred } from '../../../support/deferred.ts'
+import {
+  fixture as runtimeFixture,
+  media as runtimeMedia,
+} from '../../../support/runtime-fixture.ts'
+import { startupLabel } from '../../../../src-v2/ui/labels.ts'
 
 function startup(t: TestContext, cached = false) {
   const scope = testScope(t),
@@ -119,16 +124,42 @@ test('V2218 startup below demand waits common deadline, preserves probe count an
 })
 
 test('UP141-TEST startup policy change releases owned gate but never renews startup budget', async (t) => {
-  const f = startup(t)
-  const wait = f.controller.prepareStartup(f.url)
-  await f.f.settings.update({ considerNativeSources: true })
+  const pending = deferred<RangeProbeResult>(),
+    signals: AbortSignal[] = []
+  const f = runtimeFixture(t, undefined, {
+    read: ({ signal }) => {
+      signals.push(signal)
+      return pending.promise
+    },
+  })
+  const payload = runtimeMedia(141)
+  assert.ok(f.playurl.transform(payload).accepted)
+  assert.ok(f.measurement instanceof MeasurementController)
+  const url = payload.data.dash.video[0]!.base_url
+  const wait = f.measurement.prepareStartup(url)
+  const count = signals.length
+  assert.ok(count > 0)
+  await f.settings.update({ considerNativeSources: true })
   await wait
-  for (const p of f.pending) p.resolve(f.measured())
+  const cancelled = f.measurement.snapshot().startup
+  assert.equal(cancelled?.state, 'cancelled')
+  assert.equal(cancelled.reason, 'route-policy-changed')
+  assert.match(startupLabel(cancelled.state, cancelled.reason, cancelled.result), /設定.*取消/)
+  assert.ok(signals.every((signal) => signal.aborted))
+  pending.resolve({
+    bytes: 262144,
+    elapsedMs: 100,
+    ttfbMs: 5,
+    status: 206,
+    directRange: true,
+    reason: 'measured',
+  })
   await nextTurn()
-  assert.equal(f.recorded.length, 0)
-  await f.f.settings.update({ considerNativeSources: false })
-  await f.controller.prepareStartup(f.url)
-  assert.equal(f.pending.length, 2)
+  await f.settings.update({ considerNativeSources: false })
+  await f.measurement.prepareStartup(url)
+  assert.deepEqual(f.measurement.snapshot().startup, cancelled)
+  assert.equal(signals.length, count)
+  assert.deepEqual(f.deps.evidence.list(), [], 'a late result cannot teach stale startup evidence')
 })
 
 test('UP141-START cached candidate must complete all 16KiB before early release', async (t) => {
