@@ -40,6 +40,8 @@ Codex Security 已封存對 `fb1e5afb..9d6e3932` 的固定差異審查。共結�
 
 v2.2.26 五個原件已與 Git 標籤比對，並從新封存獨立還原核對。v2.2.27 正式封裝含五項產物，建置清單的 118 個輸入與校驗表的四筆紀錄均經複核。直接執行 `npm run test:artifact -- Release/v2.2.27/BiliCDN_TW.user.js`，37／37 通過；正式腳本逐位元組等於暫存驗收腳本。[正式腳本](https://github.com/YUIAOI7592/BiliCDN_TW/blob/main/Release/v2.2.27/BiliCDN_TW.user.js)
 
+**公開交付通過。** 發布時遠端 main 與 `v2.2.27` 標籤均指向產品提交 `6479f57`。GitHub 將此版列為 latest，唯一附件為 `BiliCDN_TW.user.js`。分別從版本頁的附件及公開 latest 入口下載，兩份標頭均為 2.2.27、各 566,498 位元組，SHA-256 與正式封裝一致。[版本頁](https://github.com/YUIAOI7592/BiliCDN_TW/releases/tag/v2.2.27) · [公開 latest 下載](https://github.com/YUIAOI7592/BiliCDN_TW/releases/latest/download/BiliCDN_TW.user.js)
+
 ## 來源隔離與實際安裝
 
 IAB 在本機 HTTP 測試頁載入完整 v2.2.27 腳本，讀回的 566,498 位元組與上述 SHA-256 一致。原生 XHR 與掛鉤後的 XHR 分別測一次 timeout 與 abort；四筆都收到瀏覽器產生的可信事件，順序為 DONE 的 `readystatechange`、相應的 `timeout` 或 `abort`、`loadend`。
@@ -49,6 +51,8 @@ IAB 在本機 HTTP 測試頁載入完整 v2.2.27 腳本，讀回的 566,498 位�
 F1 的順序保證涵蓋腳本安裝後由一般 XHR 方法註冊的網站監聽器。安裝前已登記的監聽器、借用預存原生 EventTarget 方法在產品接手前直接註冊的監聽器，皆可能先執行。
 
 此輪的腳本由受控本機頁載入。重載後的位置與倍率還原、恢復後持續播放 15 秒，以及 2× 掉幀原因，保留各自的既有驗證狀態。
+
+**發布後安裝抽驗待更新。** 隱藏 IAB 分頁開啟公開 latest 入口後，Tampermonkey 顯示安裝中繼頁。其後在樣片 `BV1tFZZBQE57` P1 的新文件中，從實際 Fetch、XHR open 與 send 取得同一份執行來源，Tampermonkey 包裝內的腳本標頭仍為 **2.2.26**。導覽後對真正的影片靜音並讀回（readyState 0）；確認舊版後再讀回靜音及暫停。內建瀏覽器的 URL 政策拒絕直接開啟擴充套件管理頁。新版載入本體、單一實例、控制中心與 1×／60 秒播放窗口均待實際完成安裝更新後查證。
 
 <a name="v2226-r1-安裝驗收與供片調查"></a>
 
