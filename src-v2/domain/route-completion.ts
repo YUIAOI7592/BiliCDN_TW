@@ -1,6 +1,12 @@
 import { type TimingBasis } from './measurement-time.ts'
+export interface ClosedByteRange {
+  readonly start: number
+  readonly end: number
+  readonly length: number
+}
+
 /** A request hint only; this never grants route or transport authority. */
-export function closedRangeLength(value: unknown): number | null {
+export function closedByteRange(value: unknown): ClosedByteRange | null {
   if (typeof value !== 'string') return null
   const match = /^bytes=(\d+)-(\d+)$/i.exec(value.trim())
   if (!match) return null
@@ -13,8 +19,12 @@ export function closedRangeLength(value: unknown): number | null {
     end >= start &&
     Number.isSafeInteger(length) &&
     length > 0
-    ? length
+    ? { start, end, length }
     : null
+}
+
+export function closedRangeLength(value: unknown): number | null {
+  return closedByteRange(value)?.length ?? null
 }
 export function completionReason(
   budget: CompletionBudget | null | undefined,

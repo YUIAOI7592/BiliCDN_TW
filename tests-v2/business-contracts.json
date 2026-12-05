@@ -492,6 +492,31 @@
       ]
     },
     {
+      "id": "route-audio-range-avoidance",
+      "rule": "可信音訊 Range XHR 收到原生超量 200 標頭時，下一筆合格網站請求優先改走同資源的合法替代。暫避採短期有界狀態，保留既有授權、固定偏好及網站派送語意。",
+      "tests": [
+        ["native-transport", "V2228 audio Range: trusted headers reroute a website retry before the original body"],
+        ["application", "audio Range reroutes two admitted nonreplaceable Native URLs without generating a Catalog URL"],
+        ["application", "audio Range skips the marked host on the next eligible XHR in normal and Catalog-only routing"],
+        ["application", "audio Range clears only on a newer exact-range completion including an already dispatched request"],
+        ["application", "audio Range expires at 15000 monotonic milliseconds and cannot escape fixed or single-source policy"],
+        ["application", "audio Range rejects weak and promoted aliases and preserves unrelated media choices"],
+        ["application", "audio Range rejects copied, only prepared and retired audio owners"],
+        ["application", "audio Range keeps other bad ranges when the same host supplies one valid partial response"],
+        ["application", "audio Range permits a newer in-flight completion to clear its host after a backup is selected"],
+        ["application", "audio Range caps cross-request results at 32 and ignores the invalidated monotonic clock"]
+      ]
+    },
+    {
+      "id": "transport-audio-range-evidence",
+      "rule": "超量的音訊 200 與可核對為偏移的 206 均保留網站所見 HTTP 結果，且不記為成功健康證據。",
+      "tests": [
+        ["native-transport", "V2228 audio Range: incompatible 200 does not write successful health evidence"],
+        ["native-transport", "V2228 audio Range: incompatible 206 does not write successful health evidence"],
+        ["native-transport", "V2228 audio Range: the oversized response indicator exposes no endpoint address"]
+      ]
+    },
+    {
       "id": "route-fixed-recovery",
       "rule": "固定主機失敗後，目前同媒體合法備援仍能建立恢復資格，舊成功完成不得奪回固定政策。",
       "tests": [

@@ -115,6 +115,7 @@ export class TransportContext {
     blocked: 0,
   }
   #lastMedia: LastMediaRequest | null = null
+  #lastOversizedAudio: RequestContext | null = null
   #lastBlocked: TransportStats['lastBlocked'] = null
   #lastPlayurl: PlayurlTransportSummary | null = null
   #lastApiEndpoint: ApiEndpointSummary | null = null
@@ -224,9 +225,18 @@ export class TransportContext {
     })
   }
   snapshot(): TransportStats {
+    const oversized = this.#lastOversizedAudio,
+      state = this.session.get()
     return Object.freeze({
       ...this.#stats,
       lastMediaRequest: this.#lastMedia ? Object.freeze({ ...this.#lastMedia }) : null,
+      ...(oversized &&
+      oversized.generation === state.generation &&
+      oversized.epoch === state.epoch &&
+      oversized.routePolicyRevision === this.routes.policyRevision() &&
+      !this.settings.get().disabled
+        ? { lastOversizedAudio: true as const }
+        : {}),
       lastBlocked: this.#lastBlocked,
       lastPlayurl: this.#lastPlayurl,
       lastApiEndpoint: this.#lastApiEndpoint,
@@ -266,6 +276,7 @@ export class TransportContext {
         expectedBytes:
           Number.isSafeInteger(expectedBytes) && (expectedBytes ?? 0) > 0 ? expectedBytes : null,
         ...(timingBasis ? { timingBasis } : {}),
+        ...(applied.audioRangeEligible ? { audioRangeEligible: true as const } : {}),
       }),
     )
     this.#lastMedia = {
@@ -293,6 +304,11 @@ export class TransportContext {
       this.#lastMedia.responseObserved = true
       this.#lastMedia.status = status
     }
+  }
+
+  noteOversizedAudio(request: RequestContext): void {
+    if ((this.#lastOversizedAudio?.dispatchSequence ?? 0) <= (request.dispatchSequence ?? 0))
+      this.#lastOversizedAudio = request
   }
 
   // Evidence writes run independently of the website's transport, including failed writes.

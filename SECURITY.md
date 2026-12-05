@@ -156,6 +156,8 @@ XHR 每個等待請求內部最多兩次原生 open；每個同步還原邊界�
 
 XHR header 依 ByteString 在入口轉換一次，原生接受後才存字串供內部 reopen；body 的字串分支在 phase 變更前轉為 USVString，原例外保留，更正後可送出。平台品牌檢查保留跨 realm Blob／Document／FormData／URLSearchParams／ArrayBuffer／view，轉換重入後重新取得 metadata；已送出請求不重播。原生未送出的 abort 不一律變成 UNSENT，正式替身依原生對照校準。
 
+音訊 Range 暫避要求同一筆已接受的原生 XHR、可信標頭事件及最終網址與派送網址吻合。資源資格來自目前可信播放資料中的 DASH 音訊精確網址，或由其中可改寫網址產生的合法 Catalog 等價網址。弱比對與單獨登記的別名不具此資格。暫避只會排除候選，替代網址仍須經既有授權和派送檢查。狀態僅在當前內容、授權與政策修訂內有效；超量提示只輸出問題類別，Range 起訖、標頭和端點位址不寫入提示或持久化。
+
 版本別安全審查與原生 XHR 對照見 [CR 修復報告](archive/retired/docs/CR01_CR05_FIX_REPORT.md) 及 [TEST_REPORT](docs/TEST_REPORT.md)。S-02 相對 URL／base 與 raw SharedArrayBuffer 尚未取得原生結論，不能宣稱所有 body 型別或整份安裝矩陣通過。
 
 ## 剪貼簿寫入邊界

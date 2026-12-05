@@ -16,14 +16,16 @@ const otherEnabled = [
   'cn-hk-eq-01-05',
   'cn-hk-eq-01-01',
 ]
+export function catalogOverrides(allowed: readonly string[]): Record<string, boolean> {
+  const hosts = [first, alternative, ...otherEnabled.map((host) => host + '.bilivideo.com')]
+  return Object.fromEntries(hosts.map((host) => [host, allowed.includes(host)]))
+}
 export function setup(page: ArtifactPage, artifact: Artifact) {
   const url = page.mediaUrl('video', first)
   page.remoteSettings({
     considerNativeSources: false,
     fixedHost: first,
-    catalogOverrides: Object.fromEntries(
-      otherEnabled.map((host) => [host + '.bilivideo.com', false]),
-    ),
+    catalogOverrides: catalogOverrides([first, alternative]),
   })
   page.manualXhr = true
   page.fetchHandler = async (request) => {

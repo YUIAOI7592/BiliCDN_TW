@@ -65,6 +65,7 @@ export function describeStatus(model: ControlCenterSnapshot, now: number): strin
     summary += '\n請求攔截未完整，無法確認影音只依內建 CDN 選路；請以 Chrome「網路」面板核對。'
   }
   const lastHook = hook.lastMediaRequest
+  if (hook.lastOversizedAudio) summary += '\n音訊分段回應超量（HTTP 200）'
   if (lastHook)
     summary += `\n最近一筆影音請求：${plain(lastHook.kind, { video: '影片', audio: '音訊', unknown: '尚未分類' })}，送往 ${lastHook.targetHost ?? '未知'}｜${lastHook.nativeCalled ? '已交給瀏覽器' : '未交給瀏覽器'}｜${lastHook.responseObserved ? `收到回應${lastHook.status ? `（HTTP ${lastHook.status}）` : ''}` : '尚未看到回應'}`
   const lastBlocked = hook.lastBlocked
@@ -129,7 +130,15 @@ export function describeStatus(model: ControlCenterSnapshot, now: number): strin
       continue
     }
     const age = Math.max(0, Math.floor((now - Number(row.observedAt)) / 1000))
-    summary += `\n${label}：送往 ${row.targetHost ?? '未知'} → ${row.responseHost ? `回應來自 ${row.responseHost}` : '尚未取得回應來源'}｜${age} 秒前｜${plain(row.outcome, { success: '成功', failure: '失敗', abort: '已取消' })}${row.status ? `（HTTP ${row.status}）` : ''}\n  腳本在送出前換 CDN：${row.hostChanged === true ? '有' : row.hostChanged === false ? '沒有' : '尚未確認'}｜提供播放器時換 CDN：${row.playurlHostChanged === true ? '有' : row.playurlHostChanged === false ? '沒有' : '尚未確認'}｜這筆請求：${attributionLabel(row.attributionStatus)}`
+    const outcome =
+      row.outcome === 'success' && row.audioRangeIssue
+        ? plain(row.audioRangeIssue, {
+            oversized: '音訊分段回應超量',
+            'unverified-200': '分段交付未確認',
+            'outside-range': '回應超出請求範圍',
+          })
+        : plain(row.outcome, { success: '成功', failure: '失敗', abort: '已取消' })
+    summary += `\n${label}：送往 ${row.targetHost ?? '未知'} → ${row.responseHost ? `回應來自 ${row.responseHost}` : '尚未取得回應來源'}｜${age} 秒前｜${outcome}${row.status ? `（HTTP ${row.status}）` : ''}\n  腳本在送出前換 CDN：${row.hostChanged === true ? '有' : row.hostChanged === false ? '沒有' : '尚未確認'}｜提供播放器時換 CDN：${row.playurlHostChanged === true ? '有' : row.playurlHostChanged === false ? '沒有' : '尚未確認'}｜這筆請求：${attributionLabel(row.attributionStatus)}`
     const output = row.playurlOutput
     if (output)
       summary += `\n  播放器取得的${output.role === 'backup' ? '備用' : '主要'}網址：${output.originalHost} → ${output.outputHost}`

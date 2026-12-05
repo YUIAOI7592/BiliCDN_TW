@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Bilibili CDN 台灣優化
 // @namespace    BiliCDN_TW
-// @version      2.2.27
+// @version      2.2.28
 // @description  台灣 CDN 與播放整合：自動選路、香港節點、起播與健康量測、慢請求重試及三頁控制中心
 // @author       jiyunshi <chocosensei214@gmail.com>
 // @license      MIT
@@ -98,12 +98,16 @@
   __name(readMonotonic, "readMonotonic");
 
   // src-v2/domain/route-completion.ts
-  function closedRangeLength(value) {
+  function closedByteRange(value) {
     if (typeof value !== "string") return null;
     const match = /^bytes=(\d+)-(\d+)$/i.exec(value.trim());
     if (!match) return null;
     const start2 = Number(match[1]), end = Number(match[2]), length = end - start2 + 1;
-    return Number.isSafeInteger(start2) && Number.isSafeInteger(end) && start2 >= 0 && end >= start2 && Number.isSafeInteger(length) && length > 0 ? length : null;
+    return Number.isSafeInteger(start2) && Number.isSafeInteger(end) && start2 >= 0 && end >= start2 && Number.isSafeInteger(length) && length > 0 ? { start: start2, end, length } : null;
+  }
+  __name(closedByteRange, "closedByteRange");
+  function closedRangeLength(value) {
+    return closedByteRange(value)?.length ?? null;
   }
   __name(closedRangeLength, "closedRangeLength");
   function completionReason(budget, now) {
@@ -3210,6 +3214,68 @@
     }
   };
 
+  // src-v2/application/routing/audio-range-history.ts
+  var TTL_MS = 15e3;
+  var MAX_RECORDS = 32;
+  var AudioRangeHistory = class {
+    static {
+      __name(this, "AudioRangeHistory");
+    }
+    #identity = null;
+    #started = /* @__PURE__ */ new WeakSet();
+    #results = [];
+    #lastTick = null;
+    #retiredSequence = 0;
+    reset(identity = null) {
+      this.#identity = identity;
+      this.#started = /* @__PURE__ */ new WeakSet();
+      this.#results = [];
+      this.#lastTick = null;
+      this.#retiredSequence = 0;
+    }
+    started(owner, identity) {
+      if (this.#identity !== identity) this.reset(identity);
+      if (identity && owner.audioRangeEligible) this.#started.add(owner);
+    }
+    note(identity, owner, range, verdict, tick) {
+      if (identity !== this.#identity || !this.#started.delete(owner) || !this.#prune(tick)) return;
+      const sequence = owner.dispatchSequence;
+      const index = this.#results.findIndex(
+        (row) => row.host === owner.targetHost && row.start === range.start && row.end === range.end
+      );
+      const prior = this.#results[index];
+      if (sequence <= (prior?.sequence ?? this.#retiredSequence)) return;
+      if (prior) this.#results.splice(index, 1);
+      this.#results.push({
+        host: owner.targetHost,
+        start: range.start,
+        end: range.end,
+        sequence,
+        tick,
+        oversized: verdict === "oversized"
+      });
+      if (this.#results.length > MAX_RECORDS) {
+        const oldest = this.#results.shift();
+        this.#retiredSequence = Math.max(this.#retiredSequence, oldest.sequence);
+      }
+    }
+    avoided(identity, tick) {
+      if (this.#identity !== identity || !this.#prune(tick)) return null;
+      return new Set(this.#results.filter((row) => row.oversized).map((row) => row.host));
+    }
+    #prune(tick) {
+      if (tick === null || this.#lastTick !== null && tick < this.#lastTick) {
+        this.reset(this.#identity);
+        return false;
+      }
+      this.#lastTick = tick;
+      while (this.#results.length && tick - this.#results[0].tick >= TTL_MS) {
+        this.#retiredSequence = Math.max(this.#retiredSequence, this.#results.shift().sequence);
+      }
+      return true;
+    }
+  };
+
   // src-v2/application/routing/retry-permit-state.ts
   var RetryPermitState = class {
     static {
@@ -3989,6 +4055,7 @@
       responseHost: observation.finalHost,
       outcome: observation.outcome,
       status: observation.status,
+      ...observation.audioRangeIssue ? { audioRangeIssue: observation.audioRangeIssue } : {},
       observedAt: observation.completedAt,
       attributionStatus: request?.attributionStatus ?? (observation.representation ? "matched" : "waiting-data")
     });
@@ -4017,6 +4084,7 @@
       return { type: "ignore" };
     const requestId2 = request?.requestId ?? `${Number(observation.generation)}:${Number(observation.epoch)}:${observation.completedAt}:${observation.targetHost}`;
     if (observation.outcome === "success") {
+      if (observation.audioRangeIssue) return { type: "ignore" };
       if (!observation.finalHost) return { type: "ignore" };
       return {
         type: "success",
@@ -4111,11 +4179,13 @@
     #retryEvidence = new RetryEvidence();
     #retryPermits = new RetryPermitState();
     #pendingXhrTimeouts = /* @__PURE__ */ new Map();
+    #audioRanges = new AudioRangeHistory();
     subscribe(listener) {
       this.#listeners.add(listener);
       return () => this.#listeners.delete(listener);
     }
     resetEpoch() {
+      this.#audioRanges.reset();
       this.#circuits.reset("content-changed");
       this.#retryEvidence.reset();
       this.#retryPermits.clear();
@@ -4143,6 +4213,7 @@
       this.#fallbacks.clear();
     }
     invalidateForUserSetting() {
+      this.#audioRanges.reset();
       this.#circuits.invalidate("policy-changed");
       this.#playbackFacts = null;
       this.#startupExhausted.clear();
@@ -4202,6 +4273,10 @@
       if (request.kind === "video" && !this.#firstVideoAt) this.#firstVideoAt = request.startedAt;
       const key = request.kind ?? "unknown";
       this.#requested.set(key, stamped);
+      if (stamped.kind === "audio") {
+        const identity = stamped.representation ? this.vault.identity(stamped.representation) : null;
+        this.#audioRanges.started(stamped, identity);
+      }
       this.#stepCircuits();
       if (stamped.kind)
         this.#circuits.capture(
@@ -4229,6 +4304,17 @@
         status: request.attributionStatus,
         kind: request.kind
       });
+    }
+    noteXhrAudioRange(request, range, verdict) {
+      const owner = this.#ownership.owner(request);
+      const state = this.session.get();
+      const settings = this.settings.get();
+      if (!owner?.audioRangeEligible || !owner.representation || owner.kind !== "audio" || owner.timingBasis !== "xhr-terminal" || owner.attributionStatus !== "matched" || owner.expectedBytes !== range.length || !Number.isSafeInteger(range.start) || !Number.isSafeInteger(range.end) || range.start < 0 || range.end < range.start || range.end - range.start + 1 !== range.length || state.disabled || settings.disabled || settings.fixedHost || owner.generation !== state.generation || owner.epoch !== state.epoch || owner.routePolicyRevision !== this.#policyRevision)
+        return;
+      const identity = this.vault.identity(owner.representation);
+      if (!identity || !this.vault.isCurrentIdentity(identity) || identity.authorityRevision !== owner.authorityRevision || this.vault.isInvalid(owner.representation, owner.targetHost) || this.#hardRestriction(owner.targetHost, "audio"))
+        return;
+      this.#audioRanges.note(identity, owner, range, verdict, this.#circuitTick());
     }
     earlyRetryRequestCurrent(request) {
       const settings = this.settings.get(), state = this.session.get();
@@ -4721,7 +4807,7 @@
         previous,
         requestBytes,
         timingBasis2,
-        preview
+        { preview }
       );
       if (!preview) this.#savePlan(representation, decision);
       return decision;
@@ -4767,7 +4853,7 @@
         this.#trackFallback(representation, "video", decision);
       return decision && decision.host !== failedHost ? decision : null;
     }
-    apply(url, kindHint = null, demand, trustedPlayurl = false, requestBytes = null, timingBasis2) {
+    apply(url, kindHint = null, demand, trustedPlayurl = false, requestBytes = null, timingBasis2, audioRange = false) {
       const parsed = parseMediaUrl(url);
       const startupContext = this.vault.match(url).context;
       if (parsed && startupContext && this.#startupExhausted.has(startupContext.representation)) {
@@ -4804,15 +4890,40 @@
           streamKey: null,
           sourceHost: null
         };
+      const eligible = audioRange && timingBasis2 === "xhr-terminal" && Number.isSafeInteger(requestBytes) && requestBytes > 0 && this.#isTrustedAudioResource(parsed, startupContext);
       if (this.isCatalogOnly() && (trustedPlayurl || this.isBilibiliMedia(url))) {
-        return this.#applyCatalogOnly(url, parsed, kindHint, demand, requestBytes, timingBasis2);
+        return this.#applyCatalogOnly(
+          url,
+          parsed,
+          kindHint,
+          demand,
+          requestBytes,
+          timingBasis2,
+          eligible
+        );
       }
       const streamKey = mediaIdentity(url);
       const source = classifyRequestSource({ kind: parsed.kind });
       if (source.type === "opaque") return this.#applyOpaque(url, parsed, kindHint, streamKey);
       if (source.type === "unreplaceable")
         return this.#applyUnreplaceable(url, parsed, kindHint, streamKey, source.reason);
-      return this.#applyNormal(url, parsed, kindHint, streamKey, demand, requestBytes, timingBasis2);
+      return this.#applyNormal(
+        url,
+        parsed,
+        kindHint,
+        streamKey,
+        demand,
+        requestBytes,
+        timingBasis2,
+        eligible
+      );
+    }
+    #isTrustedAudioResource(parsed, context) {
+      if (context?.kind !== "audio" || parsed.kind !== "normal" || this.settings.get().disabled || this.session.get().disabled || this.vault.source(context.representation) !== "trusted-api" || !this.vault.isCurrentIdentity(context))
+        return false;
+      return this.vault.sourceURLs(context.representation).some(
+        (source) => source === parsed.url.href || parsed.replaceable && isCatalogHost(parsed.host) && replaceUrlHost(source, parsed.host) === parsed.url.href
+      );
     }
     #applyOpaque(url, parsed, kindHint, streamKey) {
       const match = this.vault.match(url), context = match.source === "exact" ? match.context : null;
@@ -4832,6 +4943,12 @@
         match,
         outputRole
       );
+    }
+    #audioRangeResult(result, eligible) {
+      if (!eligible || !result.url || !result.context || result.decision.action === "block")
+        return result;
+      const target = parseMediaUrl(result.url);
+      return target && target.host === result.decision.host && this.#isTrustedAudioResource(target, result.context) ? { ...result, audioRangeEligible: true } : result;
     }
     #applyUnreplaceable(url, parsed, kindHint, streamKey, reason) {
       const restriction = this.#hardRestriction(parsed.host, kindHint);
@@ -4854,7 +4971,7 @@
     #reuseObservedAffinity(context, outputRole) {
       return context?.kind === "video" && !this.#requestedRepresentations.has(context.representation) && !!this.session.get().affinity && outputRole?.role !== "backup" && !this.settings.get().fixedHost;
     }
-    #applyNormal(url, parsed, kindHint, streamKey, demand, requestBytes = null, timingBasis2) {
+    #applyNormal(url, parsed, kindHint, streamKey, demand, requestBytes = null, timingBasis2, audioRange = false) {
       const match = this.vault.match(url);
       const context = match.status === "matched" ? match.context : null;
       const kind = context?.kind ?? kindHint ?? null;
@@ -4892,7 +5009,8 @@
           url,
           decision,
           requestBytes,
-          timingBasis2
+          timingBasis2,
+          { audioRange }
         );
       }
       if (!decision || decision.action === "block" || !this.#decisionAllowed(decision, context, kind)) {
@@ -4905,7 +5023,8 @@
             url,
             void 0,
             requestBytes,
-            timingBasis2
+            timingBasis2,
+            { audioRange }
           );
         else if (!this.settings.get().fixedHost && !this.#hardRestriction(parsed.host, kind)) {
           decision = this.#pass("unattributed-original-no-preflight", parsed.host, kind ?? "video");
@@ -4926,7 +5045,16 @@
       this.#saveAppliedPlan(decision, context, streamKey);
       const sourceHost = context ? parseMediaUrl(this.vault.rootUrl(context.representation) ?? url)?.host ?? parsed.host : parsed.host;
       if (applied && context) this.vault.registerAlias(context.representation, applied);
-      return appliedRoute(decision, applied, context, streamKey, sourceHost, match, outputRole);
+      const result = appliedRoute(
+        decision,
+        applied,
+        context,
+        streamKey,
+        sourceHost,
+        match,
+        outputRole
+      );
+      return this.#audioRangeResult(result, audioRange);
     }
     #applyHostLocked(url, parsed, context, streamKey, kind, demand) {
       const original = context ? this.vault.rootUrl(context.representation) ?? url : url;
@@ -4950,7 +5078,7 @@
       this.#remember(decision.id);
       return { decision, url: hard ? null : original, context, streamKey, sourceHost: originalHost };
     }
-    #applyCatalogOnly(url, parsed, kindHint, demand, requestBytes = null, timingBasis2) {
+    #applyCatalogOnly(url, parsed, kindHint, demand, requestBytes = null, timingBasis2, audioRange = false) {
       const match = this.vault.match(url), context = match.status === "matched" ? match.context : null;
       const root = context ? this.#catalogSource(context, url) : null;
       const sourceHost = parseMediaUrl(root ?? url)?.host ?? parsed.host;
@@ -4999,7 +5127,8 @@
           url,
           decision,
           requestBytes,
-          timingBasis2
+          timingBasis2,
+          { audioRange }
         );
       if (!allowed(decision)) {
         decision = context ? this.#choose(
@@ -5010,7 +5139,8 @@
           url,
           void 0,
           requestBytes,
-          timingBasis2
+          timingBasis2,
+          { audioRange }
         ) : this.#catalogOnly(playbackDemand, parsed.host, kind, url);
       }
       if (!decision || decision.action !== "rewrite" || !allowed(decision)) {
@@ -5022,7 +5152,8 @@
         return blocked("catalog-unavailable");
       this.#saveAppliedPlan(decision, context, streamKey);
       if (context) this.vault.registerAlias(context.representation, target);
-      return appliedRoute(decision, target, context, streamKey, sourceHost, match, outputRole);
+      const result = appliedRoute(decision, target, context, streamKey, sourceHost, match, outputRole);
+      return this.#audioRangeResult(result, audioRange);
     }
     previewCatalogOutput(urls, kind) {
       const fixed = this.settings.get().fixedHost;
@@ -5603,7 +5734,7 @@
         action: { action: "route-fallback", id: actionId, kind, identity, decision }
       });
     }
-    #choose(context, demand, boundary, failedHost, sourceUrl, reuse, requestBytes = null, timingBasis2, preview = false) {
+    #choose(context, demand, boundary, failedHost, sourceUrl, reuse, requestBytes = null, timingBasis2, { preview = false, audioRange = false } = {}) {
       const settings = this.settings.get();
       const { disabledCatalogHosts, defaultUnavailableHosts } = catalogRestrictions(
         settings.catalogOverrides
@@ -5651,11 +5782,11 @@
       };
       const ranking = rankRoutes(input, this.clock.now());
       const reusable = reuse && this.#decisionAllowed(reuse, context, demand.kind) && retainedRoute(input, ranking)?.candidate.host === reuse.host ? reuse : null;
-      const pending = sourceUrl && boundary === "request" && timingBasis2 === "xhr-terminal" && context.kind === "video" && this.#pendingXhrTimeouts.size ? this.#pendingXhrTimeoutHosts(context) : null;
+      const pending = audioRange && !settings.fixedHost ? this.#audioRanges.avoided(context, this.#circuitTick()) : sourceUrl && boundary === "request" && timingBasis2 === "xhr-terminal" && context.kind === "video" && this.#pendingXhrTimeouts.size ? this.#pendingXhrTimeoutHosts(context) : null;
       if (reusable && !pending?.has(reusable.host ?? "")) return reusable;
       const id2 = preview ? decisionId("output-preview") : this.#nextId();
       const ordinary = reusable ?? chooseRoute(input, this.clock, id2, ranking);
-      const decision = sourceUrl && ordinary.action !== "block" && ordinary.host && pending?.has(ordinary.host) ? this.#choosePendingXhrAlternative(
+      const decision = sourceUrl && ordinary.action !== "block" && ordinary.host && pending?.has(ordinary.host) ? this.#chooseXhrAlternative(
         context,
         sourceUrl,
         input,
@@ -5669,7 +5800,7 @@
       this.#emit({ type: "route-planned", at: this.clock.now(), decision });
       return decision;
     }
-    #choosePendingXhrAlternative(context, url, input, ranking, id2, reuse) {
+    #chooseXhrAlternative(context, url, input, ranking, id2, reuse) {
       let remaining = ranking;
       while (remaining.length) {
         const choice = chooseRoute(input, this.clock, id2, remaining);
@@ -9525,6 +9656,7 @@
       blocked: 0
     };
     #lastMedia = null;
+    #lastOversizedAudio = null;
     #lastBlocked = null;
     #lastPlayurl = null;
     #lastApiEndpoint = null;
@@ -9602,9 +9734,11 @@
       });
     }
     snapshot() {
+      const oversized = this.#lastOversizedAudio, state = this.session.get();
       return Object.freeze({
         ...this.#stats,
         lastMediaRequest: this.#lastMedia ? Object.freeze({ ...this.#lastMedia }) : null,
+        ...oversized && oversized.generation === state.generation && oversized.epoch === state.epoch && oversized.routePolicyRevision === this.routes.policyRevision() && !this.settings.get().disabled ? { lastOversizedAudio: true } : {},
         lastBlocked: this.#lastBlocked,
         lastPlayurl: this.#lastPlayurl,
         lastApiEndpoint: this.#lastApiEndpoint
@@ -9633,7 +9767,8 @@
           hostChanged: hostOf(originalUrl) !== hostOf(targetUrl),
           startedAt,
           expectedBytes: Number.isSafeInteger(expectedBytes) && (expectedBytes ?? 0) > 0 ? expectedBytes : null,
-          ...timingBasis2 ? { timingBasis: timingBasis2 } : {}
+          ...timingBasis2 ? { timingBasis: timingBasis2 } : {},
+          ...applied.audioRangeEligible ? { audioRangeEligible: true } : {}
         })
       );
       this.#lastMedia = {
@@ -9659,6 +9794,10 @@
         this.#lastMedia.responseObserved = true;
         this.#lastMedia.status = status;
       }
+    }
+    noteOversizedAudio(request) {
+      if ((this.#lastOversizedAudio?.dispatchSequence ?? 0) <= (request.dispatchSequence ?? 0))
+        this.#lastOversizedAudio = request;
     }
     // Evidence writes run independently of the website's transport, including failed writes.
     observeInBackground(task) {
@@ -10105,6 +10244,30 @@
   }
   __name(createXhrBodyConverter, "createXhrBodyConverter");
 
+  // src-v2/domain/audio-range.ts
+  function byteCount(value) {
+    if (typeof value !== "string" || !/^\d+$/.test(value.trim())) return null;
+    const count = Number(value);
+    return Number.isSafeInteger(count) ? count : null;
+  }
+  __name(byteCount, "byteCount");
+  function classifyAudioRange(requested, status, contentLength, contentRange) {
+    const length = byteCount(contentLength);
+    if (status === 200) {
+      if (length !== null && length > requested.length) return "oversized";
+      return requested.start === 0 && length !== null ? "ordinary" : "unverified-200";
+    }
+    const match = /^bytes (\d+-\d+)\/(\d+|\*)$/i.exec(contentRange?.trim() ?? "");
+    if (!match) return "ordinary";
+    const actual = closedByteRange(`bytes=${match[1]}`);
+    const total = byteCount(match[2]);
+    if (!actual || match[2] !== "*" && (total === null || actual.end >= total)) return "ordinary";
+    if (actual.start < requested.start || actual.end > requested.end) return "outside-range";
+    const expectedEnd = total === null ? requested.end : Math.min(requested.end, total - 1);
+    return actual.start === requested.start && actual.end === expectedEnd && length === actual.length ? "complete" : "ordinary";
+  }
+  __name(classifyAudioRange, "classifyAudioRange");
+
   // src-v2/adapters/transport/xhr-request.ts
   function createXhrRequestState(getMetadata) {
     const waiting = /* @__PURE__ */ __name((xhr, meta) => getMetadata(xhr) === meta && meta.phase === "waiting", "waiting");
@@ -10134,8 +10297,38 @@
     }
   }
   __name(resetXhrTransform, "resetXhrTransform");
-  function createXhrCompletion(xhr, meta, self, retry, current, accepted, responseUrlGetter) {
+  function createXhrCompletion(xhr, meta, self, retry, current, accepted, responseUrlGetter, audioRange, readers) {
     let nativeBytes = 0;
+    const rangeRequest = meta.request?.audioRangeEligible ? meta.request : null;
+    let rangeAtHeaders = null;
+    const readRange = /* @__PURE__ */ __name((event, terminal) => {
+      if (!audioRange || !rangeRequest || !readers || !event.isTrusted || event.target !== xhr || meta.phase !== "sent" || meta.settled || !current() || !accepted())
+        return null;
+      try {
+        const state = readers.readyState.call(xhr);
+        if (terminal ? state !== 4 : state !== 2 && state !== 3) return null;
+        const status = readers.status.call(xhr);
+        if (status !== 200 && status !== 206) return null;
+        const url = readers.responseUrl.call(xhr);
+        if (typeof url !== "string" || !sameUrl(url, meta.targetUrl)) return null;
+        const verdict = classifyAudioRange(
+          audioRange,
+          status,
+          readers.responseHeader.call(xhr, "Content-Length"),
+          status === 206 ? readers.responseHeader.call(xhr, "Content-Range") : null
+        );
+        return current() && !meta.settled ? verdict : null;
+      } catch {
+        return null;
+      }
+    }, "readRange");
+    const noteRangeHeaders = /* @__PURE__ */ __name((event) => {
+      if (rangeAtHeaders !== null || !audioRange || !rangeRequest) return;
+      rangeAtHeaders = readRange(event, false);
+      if (rangeAtHeaders !== "oversized") return;
+      self.routes.noteXhrAudioRange(rangeRequest, audioRange, "oversized");
+      self.noteOversizedAudio(rangeRequest);
+    }, "noteRangeHeaders");
     const timeoutTarget = meta.async && meta.method === "GET" && meta.request?.kind === "video" && meta.request.attributionStatus === "matched" ? meta.request.targetHost : null;
     let timeoutHeadersMatch;
     const timeoutSourceMatches = /* @__PURE__ */ __name(() => {
@@ -10168,6 +10361,13 @@
     }, "progress");
     const settle = /* @__PURE__ */ __name((outcome, failure, nativeTimeout = false, event) => {
       if (meta.settled || !current()) return;
+      if (audioRange && rangeRequest && readers && event) {
+        if (!event.isTrusted) return;
+        if (event.type === "load" && readers.readyState.call(xhr) !== 4) return;
+      }
+      const rangeVerdict = event && outcome === "success" ? rangeAtHeaders ?? readRange(event, true) : rangeAtHeaders;
+      if (rangeVerdict === "complete" && audioRange && rangeRequest && outcome === "success" && event?.type === "load" && event.isTrusted && event.target === xhr && accepted() && current())
+        self.routes.noteXhrAudioRange(rangeRequest, audioRange, "complete");
       meta.measurement = self.freezeMeasurement(meta.startedTick, meta.responseTick, "xhr-terminal");
       let payloadValid = false;
       try {
@@ -10224,12 +10424,13 @@
         self.routes.observe({
           circuitVerified: trustedTerminal && nativeBytes === meta.bytes && nativeBytes >= 65536,
           ...observation,
+          ...rangeVerdict && rangeVerdict !== "complete" && rangeVerdict !== "ordinary" ? { audioRangeIssue: rangeVerdict } : {},
           ...nativeXhrTimeout ? { nativeXhrTimeout: true } : {},
           ...verifiedBytes !== null ? { retryVerifiedBytes: verifiedBytes } : {}
         })
       );
     }, "settle");
-    return { noteHeaders, progress, settle };
+    return { noteHeaders, noteRangeHeaders, progress, settle };
   }
   __name(createXhrCompletion, "createXhrCompletion");
 
@@ -10680,6 +10881,13 @@
       ) || !readyStateDescriptor?.get || !readyStateDescriptor.configurable || !responseDescriptor?.get || !responseDescriptor.configurable || !responseTextDescriptor?.get || !responseTextDescriptor.configurable)
         return null;
       const nativeReadyState = readyStateDescriptor.get;
+      const nativeStatus = Object.getOwnPropertyDescriptor(proto, "status")?.get, nativeHeader = Object.getOwnPropertyDescriptor(proto, "getResponseHeader")?.value;
+      const rangeReaders = nativeStatus && responseUrlGetter && typeof nativeHeader === "function" ? {
+        readyState: nativeReadyState,
+        status: nativeStatus,
+        responseUrl: responseUrlGetter,
+        responseHeader: nativeHeader
+      } : null;
       const withRelay = /* @__PURE__ */ new WeakSet();
       const relayLifetime = new AbortController();
       const bodyValue = createXhrBodyConverter();
@@ -10694,19 +10902,27 @@
       const relayTimeout = /* @__PURE__ */ __name(function(event) {
         if (event.isTrusted) xhrMeta.get(this)?.onTimeout?.(event);
       }, "relayTimeout");
-      const ensureTimeoutRelay = /* @__PURE__ */ __name((xhr) => {
+      const relayRangeHeaders = /* @__PURE__ */ __name(function(event) {
+        if (event.isTrusted) xhrMeta.get(this)?.onRangeHeaders?.(event);
+      }, "relayRangeHeaders");
+      const ensureRelays = /* @__PURE__ */ __name((xhr) => {
         if (withRelay.has(xhr) || relayLifetime.signal.aborted) return;
         originalAdd.call(xhr, "timeout", relayTimeout, {
           capture: true,
           signal: relayLifetime.signal
         });
+        if (rangeReaders)
+          originalAdd.call(xhr, "readystatechange", relayRangeHeaders, {
+            capture: true,
+            signal: relayLifetime.signal
+          });
         withRelay.add(xhr);
-      }, "ensureTimeoutRelay");
+      }, "ensureRelays");
       const addEventListener2 = /* @__PURE__ */ __name(function(type, listener) {
-        if (listener != null && (type === "timeout" || typeof type !== "string")) {
+        if (listener != null && (type === "timeout" || type === "readystatechange" || typeof type !== "string")) {
           try {
             nativeReadyState.call(this);
-            ensureTimeoutRelay(this);
+            ensureRelays(this);
           } catch {
           }
         }
@@ -10715,7 +10931,7 @@
       const open = /* @__PURE__ */ __name(function(method, url, async, username, password) {
         nativeReadyState.call(this);
         try {
-          ensureTimeoutRelay(this);
+          ensureRelays(this);
         } catch {
         }
         retry.beforeOpen(this);
@@ -10797,6 +11013,10 @@
         if (meta.phase !== "opened" || this.readyState !== 1)
           throw new DOMException("send invalid state", "InvalidStateError");
         meta.phase = "waiting";
+        const range = closedByteRange(
+          meta.headers.filter(([key]) => key.toLowerCase() === "range").map(([, value]) => value).join(",")
+        );
+        const audioRange = rangeReaders && meta.async && meta.method === "GET" && !meta.headers.some(([key]) => key.toLowerCase() === "if-range") ? range : null;
         let nativeAccepted = false;
         const perform = /* @__PURE__ */ __name(() => {
           if (!waiting(this, meta)) return;
@@ -10832,10 +11052,9 @@
                   null,
                   void 0,
                   false,
-                  closedRangeLength(
-                    meta.headers.filter(([key]) => key.toLowerCase() === "range").map(([, value]) => value).join(",")
-                  ),
-                  "xhr-terminal"
+                  range?.length ?? null,
+                  "xhr-terminal",
+                  audioRange !== null
                 ) : self.routes.inspectOriginal(meta.originalUrl);
                 applied = retry.select(this, meta) ?? applied;
                 if (applied.url) targetUrl = applied.url;
@@ -10880,21 +11099,21 @@
               meta.targetUrl,
               meta.startedAt,
               meta.method,
-              closedRangeLength(
-                meta.headers.filter(([key]) => key.toLowerCase() === "range").map(([, value]) => value).join(",")
-              ),
+              range?.length ?? null,
               "xhr-terminal"
             );
             self.routes.requestStarted(meta.request);
           }
-          const { noteHeaders, progress, settle } = createXhrCompletion(
+          const { noteHeaders, noteRangeHeaders, progress, settle } = createXhrCompletion(
             this,
             meta,
             self,
             retry,
             () => xhrMeta.get(this) === meta,
             () => nativeAccepted,
-            responseUrlGetter
+            responseUrlGetter,
+            audioRange,
+            rangeReaders
           );
           const load = /* @__PURE__ */ __name((event) => {
             settle(
@@ -10913,10 +11132,12 @@
           this.addEventListener("load", load);
           this.addEventListener("error", error);
           meta.onTimeout = timeout;
+          if (audioRange && meta.request?.audioRangeEligible) meta.onRangeHeaders = noteRangeHeaders;
           originalAdd.call(this, "timeout", timeout, true);
           this.addEventListener("abort", abort2);
           meta.cleanup = () => {
             delete meta.onTimeout;
+            delete meta.onRangeHeaders;
             retry.cleanup(this, meta);
             this.removeEventListener("readystatechange", noteHeaders);
             this.removeEventListener("progress", progress);
@@ -10975,13 +11196,7 @@
               }
             }
           }, "release");
-          void self.measurement.prepareStartup(
-            meta.originalUrl,
-            null,
-            closedRangeLength(
-              meta.headers.filter(([key]) => key.toLowerCase() === "range").map(([, value]) => value).join(",")
-            )
-          ).then(release, release);
+          void self.measurement.prepareStartup(meta.originalUrl, null, range?.length ?? null).then(release, release);
           return;
         }
         if (!meta.playurl && self.routes.recognizesMedia(meta.originalUrl)) {
@@ -11784,6 +11999,7 @@ h2,h3,p{margin:0}h2{font-size:21px;font-weight:600}h3{font-size:15px;font-weight
       summary += "\n請求攔截未完整，無法確認影音只依內建 CDN 選路；請以 Chrome「網路」面板核對。";
     }
     const lastHook = hook.lastMediaRequest;
+    if (hook.lastOversizedAudio) summary += "\n音訊分段回應超量（HTTP 200）";
     if (lastHook)
       summary += `
 最近一筆影音請求：${plain(lastHook.kind, { video: "影片", audio: "音訊", unknown: "尚未分類" })}，送往 ${lastHook.targetHost ?? "未知"}｜${lastHook.nativeCalled ? "已交給瀏覽器" : "未交給瀏覽器"}｜${lastHook.responseObserved ? `收到回應${lastHook.status ? `（HTTP ${lastHook.status}）` : ""}` : "尚未看到回應"}`;
@@ -11846,8 +12062,13 @@ ${label}：${transfer.detail}`;
         continue;
       }
       const age = Math.max(0, Math.floor((now - Number(row.observedAt)) / 1e3));
+      const outcome = row.outcome === "success" && row.audioRangeIssue ? plain(row.audioRangeIssue, {
+        oversized: "音訊分段回應超量",
+        "unverified-200": "分段交付未確認",
+        "outside-range": "回應超出請求範圍"
+      }) : plain(row.outcome, { success: "成功", failure: "失敗", abort: "已取消" });
       summary += `
-${label}：送往 ${row.targetHost ?? "未知"} → ${row.responseHost ? `回應來自 ${row.responseHost}` : "尚未取得回應來源"}｜${age} 秒前｜${plain(row.outcome, { success: "成功", failure: "失敗", abort: "已取消" })}${row.status ? `（HTTP ${row.status}）` : ""}
+${label}：送往 ${row.targetHost ?? "未知"} → ${row.responseHost ? `回應來自 ${row.responseHost}` : "尚未取得回應來源"}｜${age} 秒前｜${outcome}${row.status ? `（HTTP ${row.status}）` : ""}
   腳本在送出前換 CDN：${row.hostChanged === true ? "有" : row.hostChanged === false ? "沒有" : "尚未確認"}｜提供播放器時換 CDN：${row.playurlHostChanged === true ? "有" : row.playurlHostChanged === false ? "沒有" : "尚未確認"}｜這筆請求：${attributionLabel(row.attributionStatus)}`;
       const output = row.playurlOutput;
       if (output)

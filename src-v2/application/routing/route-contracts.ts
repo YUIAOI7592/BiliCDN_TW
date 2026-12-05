@@ -20,7 +20,11 @@ import {
   type CircuitObservationSnapshot,
   type CircuitControlStamp,
 } from '../../domain/evidence-model.ts'
-import { type CompletionBudget, type PredictionReason } from '../../domain/route-completion.ts'
+import {
+  type ClosedByteRange,
+  type CompletionBudget,
+  type PredictionReason,
+} from '../../domain/route-completion.ts'
 import { type TimingBasis } from '../../domain/measurement-time.ts'
 import { type RoutePlaybackFacts, type PlaybackDemand } from '../../domain/playback-demand.ts'
 import {
@@ -43,6 +47,7 @@ export interface AppliedRouteDecision {
   readonly sourceHost: string | null
   readonly attributionStatus?: AttributionStatus
   readonly attributionSource?: AttributionSource
+  readonly audioRangeEligible?: true
   readonly playurlHostChanged?: boolean
   readonly playurlOutput?: PlayurlOutputSummary
 }
@@ -106,6 +111,7 @@ export interface RouteTransferSnapshot extends Partial<RequestContext> {
   readonly status: number
   readonly observedAt: number
   readonly attributionStatus: AttributionStatus
+  readonly audioRangeIssue?: TransportObservation['audioRangeIssue']
 }
 export type MediaRows<T> = Readonly<Partial<Record<MediaKind | 'unknown', T>>>
 export interface RoutePlanSummary {
@@ -200,6 +206,8 @@ export interface RouteVaultPort extends Pick<
   | 'registerOutput'
   | 'resolve'
   | 'rootUrl'
+  | 'source'
+  | 'sourceURLs'
   | 'wasPlayerOutput'
 > {}
 export interface RouteCoordinatorPort {
@@ -214,6 +222,11 @@ export interface RouteCoordinatorPort {
   ): { primary: string; backups: readonly string[] } | null
   prepareRequest(request: RequestContext): RequestContext
   requestStarted(request: RequestContext): void
+  noteXhrAudioRange(
+    request: RequestContext,
+    range: ClosedByteRange,
+    verdict: 'oversized' | 'complete',
+  ): void
   observePlaybackRate(rate: number): void
   playbackRate(): number
   firstMediaAt(kind?: MediaKind): number
@@ -295,6 +308,7 @@ export interface RouteCoordinatorPort {
     trustedPlayurl?: boolean,
     requestBytes?: number | null,
     timingBasis?: TimingBasis,
+    audioRange?: boolean,
   ): AppliedRouteDecision
   opaqueOutput(
     representation: RepresentationId,

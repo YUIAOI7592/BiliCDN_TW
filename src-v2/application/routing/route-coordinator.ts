@@ -1,8 +1,9 @@
 import { RetryEvidence } from './retry-evidence.ts'
 import { RequestOwnership } from './request-ownership.ts'
+import { AudioRangeHistory } from './audio-range-history.ts'
 import { RetryPermitState } from './retry-permit-state.ts'
 import { activePlanSummary, capacityNumbers, selectionSummary } from './route-projection.ts'
-import { type CompletionBudget } from '../../domain/route-completion.ts'
+import { type ClosedByteRange, type CompletionBudget } from '../../domain/route-completion.ts'
 import {
   controlPlaybackDemand,
   type RoutePlaybackFacts,
@@ -156,6 +157,7 @@ export class RouteCoordinator implements RouteCoordinatorPort {
   #retryEvidence = new RetryEvidence()
   #retryPermits = new RetryPermitState()
   #pendingXhrTimeouts = new Map<object, PendingXhrTimeout>()
+  #audioRanges = new AudioRangeHistory()
 
   constructor(
     private readonly clock: Clock,
@@ -173,6 +175,7 @@ export class RouteCoordinator implements RouteCoordinatorPort {
   }
 
   resetEpoch(): void {
+    this.#audioRanges.reset()
     this.#circuits.reset('content-changed')
     this.#retryEvidence.reset()
     this.#retryPermits.clear()
@@ -201,6 +204,7 @@ export class RouteCoordinator implements RouteCoordinatorPort {
     this.#fallbacks.clear()
   }
   invalidateForUserSetting(): void {
+    this.#audioRanges.reset()
     this.#circuits.invalidate('policy-changed')
     this.#playbackFacts = null
     this.#startupExhausted.clear()
@@ -280,6 +284,10 @@ export class RouteCoordinator implements RouteCoordinatorPort {
     if (request.kind === 'video' && !this.#firstVideoAt) this.#firstVideoAt = request.startedAt
     const key = request.kind ?? 'unknown'
     this.#requested.set(key, stamped)
+    if (stamped.kind === 'audio') {
+      const identity = stamped.representation ? this.vault.identity(stamped.representation) : null
+      this.#audioRanges.started(stamped, identity)
+    }
     this.#stepCircuits()
     if (stamped.kind)
       this.#circuits.capture(
@@ -314,6 +322,46 @@ export class RouteCoordinator implements RouteCoordinatorPort {
       status: request.attributionStatus,
       kind: request.kind,
     })
+  }
+
+  noteXhrAudioRange(
+    request: RequestContext,
+    range: ClosedByteRange,
+    verdict: 'oversized' | 'complete',
+  ): void {
+    const owner = this.#ownership.owner(request)
+    const state = this.session.get()
+    const settings = this.settings.get()
+    if (
+      !owner?.audioRangeEligible ||
+      !owner.representation ||
+      owner.kind !== 'audio' ||
+      owner.timingBasis !== 'xhr-terminal' ||
+      owner.attributionStatus !== 'matched' ||
+      owner.expectedBytes !== range.length ||
+      !Number.isSafeInteger(range.start) ||
+      !Number.isSafeInteger(range.end) ||
+      range.start < 0 ||
+      range.end < range.start ||
+      range.end - range.start + 1 !== range.length ||
+      state.disabled ||
+      settings.disabled ||
+      settings.fixedHost ||
+      owner.generation !== state.generation ||
+      owner.epoch !== state.epoch ||
+      owner.routePolicyRevision !== this.#policyRevision
+    )
+      return
+    const identity = this.vault.identity(owner.representation)
+    if (
+      !identity ||
+      !this.vault.isCurrentIdentity(identity) ||
+      identity.authorityRevision !== owner.authorityRevision ||
+      this.vault.isInvalid(owner.representation, owner.targetHost) ||
+      this.#hardRestriction(owner.targetHost, 'audio')
+    )
+      return
+    this.#audioRanges.note(identity, owner, range, verdict, this.#circuitTick())
   }
 
   earlyRetryRequestCurrent(request: RequestContext): boolean {
@@ -1089,7 +1137,7 @@ export class RouteCoordinator implements RouteCoordinatorPort {
       previous,
       requestBytes,
       timingBasis,
-      preview,
+      { preview },
     )
     if (!preview) this.#savePlan(representation, decision)
     return decision
@@ -1164,6 +1212,7 @@ export class RouteCoordinator implements RouteCoordinatorPort {
     trustedPlayurl = false,
     requestBytes: number | null = null,
     timingBasis?: TimingBasis,
+    audioRange = false,
   ): AppliedRouteDecision {
     const parsed = parseMediaUrl(url)
     const startupContext = this.vault.match(url).context
@@ -1203,15 +1252,63 @@ export class RouteCoordinator implements RouteCoordinatorPort {
         streamKey: null,
         sourceHost: null,
       }
+    const eligible =
+      audioRange &&
+      timingBasis === 'xhr-terminal' &&
+      Number.isSafeInteger(requestBytes) &&
+      requestBytes! > 0 &&
+      this.#isTrustedAudioResource(parsed, startupContext)
     if (this.isCatalogOnly() && (trustedPlayurl || this.isBilibiliMedia(url))) {
-      return this.#applyCatalogOnly(url, parsed, kindHint, demand, requestBytes, timingBasis)
+      return this.#applyCatalogOnly(
+        url,
+        parsed,
+        kindHint,
+        demand,
+        requestBytes,
+        timingBasis,
+        eligible,
+      )
     }
     const streamKey = mediaIdentity(url)
     const source = classifyRequestSource({ kind: parsed.kind })
     if (source.type === 'opaque') return this.#applyOpaque(url, parsed, kindHint, streamKey)
     if (source.type === 'unreplaceable')
       return this.#applyUnreplaceable(url, parsed, kindHint, streamKey, source.reason)
-    return this.#applyNormal(url, parsed, kindHint, streamKey, demand, requestBytes, timingBasis)
+    return this.#applyNormal(
+      url,
+      parsed,
+      kindHint,
+      streamKey,
+      demand,
+      requestBytes,
+      timingBasis,
+      eligible,
+    )
+  }
+
+  #isTrustedAudioResource(
+    parsed: NonNullable<ReturnType<typeof parseMediaUrl>>,
+    context: RouteIdentity | null,
+  ): boolean {
+    if (
+      context?.kind !== 'audio' ||
+      parsed.kind !== 'normal' ||
+      this.settings.get().disabled ||
+      this.session.get().disabled ||
+      this.vault.source(context.representation) !== 'trusted-api' ||
+      !this.vault.isCurrentIdentity(context)
+    )
+      return false
+    // An alias or a single matching pathname alone does not identify the requested asset.
+    return this.vault
+      .sourceURLs(context.representation)
+      .some(
+        (source) =>
+          source === parsed.url.href ||
+          (parsed.replaceable &&
+            isCatalogHost(parsed.host) &&
+            replaceUrlHost(source, parsed.host) === parsed.url.href),
+      )
   }
 
   #applyOpaque(
@@ -1240,6 +1337,17 @@ export class RouteCoordinator implements RouteCoordinatorPort {
       match,
       outputRole,
     )
+  }
+
+  #audioRangeResult(result: AppliedRouteDecision, eligible: boolean): AppliedRouteDecision {
+    if (!eligible || !result.url || !result.context || result.decision.action === 'block')
+      return result
+    const target = parseMediaUrl(result.url)
+    return target &&
+      target.host === result.decision.host &&
+      this.#isTrustedAudioResource(target, result.context)
+      ? { ...result, audioRangeEligible: true }
+      : result
   }
 
   #applyUnreplaceable(
@@ -1289,6 +1397,7 @@ export class RouteCoordinator implements RouteCoordinatorPort {
     demand?: PlaybackDemand,
     requestBytes: number | null = null,
     timingBasis?: TimingBasis,
+    audioRange = false,
   ): AppliedRouteDecision {
     const match = this.vault.match(url)
     const context = match.status === 'matched' ? match.context : null
@@ -1355,6 +1464,7 @@ export class RouteCoordinator implements RouteCoordinatorPort {
         decision,
         requestBytes,
         timingBasis,
+        { audioRange },
       )
     }
     if (
@@ -1372,6 +1482,7 @@ export class RouteCoordinator implements RouteCoordinatorPort {
           undefined,
           requestBytes,
           timingBasis,
+          { audioRange },
         )
       else if (!this.settings.get().fixedHost && !this.#hardRestriction(parsed.host, kind)) {
         decision = this.#pass('unattributed-original-no-preflight', parsed.host, kind ?? 'video')
@@ -1400,7 +1511,16 @@ export class RouteCoordinator implements RouteCoordinatorPort {
       ? (parseMediaUrl(this.vault.rootUrl(context.representation) ?? url)?.host ?? parsed.host)
       : parsed.host
     if (applied && context) this.vault.registerAlias(context.representation, applied)
-    return appliedRoute(decision, applied, context, streamKey, sourceHost, match, outputRole)
+    const result = appliedRoute(
+      decision,
+      applied,
+      context,
+      streamKey,
+      sourceHost,
+      match,
+      outputRole,
+    )
+    return this.#audioRangeResult(result, audioRange)
   }
 
   #applyHostLocked(
@@ -1447,6 +1567,7 @@ export class RouteCoordinator implements RouteCoordinatorPort {
     demand?: PlaybackDemand,
     requestBytes: number | null = null,
     timingBasis?: TimingBasis,
+    audioRange = false,
   ): AppliedRouteDecision {
     const match = this.vault.match(url),
       context = match.status === 'matched' ? match.context : null
@@ -1524,6 +1645,7 @@ export class RouteCoordinator implements RouteCoordinatorPort {
         decision!,
         requestBytes,
         timingBasis,
+        { audioRange },
       )
     if (!allowed(decision)) {
       decision = context
@@ -1536,6 +1658,7 @@ export class RouteCoordinator implements RouteCoordinatorPort {
             undefined,
             requestBytes,
             timingBasis,
+            { audioRange },
           )
         : this.#catalogOnly(playbackDemand, parsed.host, kind, url)
     }
@@ -1554,7 +1677,8 @@ export class RouteCoordinator implements RouteCoordinatorPort {
       return blocked('catalog-unavailable')
     this.#saveAppliedPlan(decision, context, streamKey)
     if (context) this.vault.registerAlias(context.representation, target)
-    return appliedRoute(decision, target, context, streamKey, sourceHost, match, outputRole)
+    const result = appliedRoute(decision, target, context, streamKey, sourceHost, match, outputRole)
+    return this.#audioRangeResult(result, audioRange)
   }
 
   previewCatalogOutput(urls: readonly string[], kind: MediaKind) {
@@ -2496,7 +2620,7 @@ export class RouteCoordinator implements RouteCoordinatorPort {
     reuse?: RouteDecision,
     requestBytes: number | null = null,
     timingBasis?: TimingBasis,
-    preview = false,
+    { preview = false, audioRange = false }: { preview?: boolean; audioRange?: boolean } = {},
   ): RouteDecision {
     const settings = this.settings.get()
     const { disabledCatalogHosts, defaultUnavailableHosts } = catalogRestrictions(
@@ -2561,19 +2685,21 @@ export class RouteCoordinator implements RouteCoordinatorPort {
         ? reuse
         : null
     const pending =
-      sourceUrl &&
-      boundary === 'request' &&
-      timingBasis === 'xhr-terminal' &&
-      context.kind === 'video' &&
-      this.#pendingXhrTimeouts.size
-        ? this.#pendingXhrTimeoutHosts(context)
-        : null
+      audioRange && !settings.fixedHost
+        ? this.#audioRanges.avoided(context, this.#circuitTick())
+        : sourceUrl &&
+            boundary === 'request' &&
+            timingBasis === 'xhr-terminal' &&
+            context.kind === 'video' &&
+            this.#pendingXhrTimeouts.size
+          ? this.#pendingXhrTimeoutHosts(context)
+          : null
     if (reusable && !pending?.has(reusable.host ?? '')) return reusable
     const id = preview ? decisionId('output-preview') : this.#nextId()
     const ordinary = reusable ?? chooseRoute(input, this.clock, id, ranking)
     const decision =
       sourceUrl && ordinary.action !== 'block' && ordinary.host && pending?.has(ordinary.host)
-        ? (this.#choosePendingXhrAlternative(
+        ? (this.#chooseXhrAlternative(
             context,
             sourceUrl,
             input,
@@ -2589,7 +2715,7 @@ export class RouteCoordinator implements RouteCoordinatorPort {
     return decision
   }
 
-  #choosePendingXhrAlternative(
+  #chooseXhrAlternative(
     context: RouteIdentity,
     url: string,
     input: RankRoutesInput,

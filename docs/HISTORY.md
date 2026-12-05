@@ -10,7 +10,8 @@
 
 ## 版本
 
-- [v2.2.27 八項功能修復與正式成品驗收（2026-12-03）](TEST_REPORT.md#驗收結論)。
+- [v2.2.28 音訊分段修復與成品驗收（2026-12-05）](TEST_REPORT.md#驗收結論)。
+- [v2.2.27 八項功能修復與正式成品驗收（2026-12-03）](../archive/retired/docs/TEST_REPORT_HISTORY.md#v2227-完整正文保存2026-12-05)。
 - [v2.2.26 影片 XHR 逾時備援（2026-11-22）](../archive/retired/docs/TEST_REPORT_HISTORY.md#v2226-完整正文保存2026-12-03)。
 - [v2.2.26 R1 安裝驗收與供片調查（2026-11-22）](../archive/retired/docs/TEST_REPORT_HISTORY.md#v2226-r1-安裝驗收與供片調查)。
 - [v2.2.25 起播測速與即時尋位（2026-11-22）](../archive/retired/docs/TEST_REPORT_HISTORY.md#v2225-完整正文保存2026-11-22)。
@@ -238,7 +239,8 @@
 
 - [起播探測回報缺檔後的備援重選，v2.2.24](../archive/retired/docs/TEST_REPORT_HISTORY.md#v2224-完整正文保存2026-11-22)
 - [尋位期間的首次派送與起播測速，v2.2.25](../archive/retired/docs/TEST_REPORT_HISTORY.md#v2225-完整正文保存2026-11-22)
-- [逾時重送、路線預覽與量測取消，v2.2.27](TEST_REPORT.md#自動驗證)
+- [音訊 Range 超量回應與合法備援，v2.2.28](TEST_REPORT.md#自動驗證)
+- [逾時重送、路線預覽與量測取消，v2.2.27](../archive/retired/docs/TEST_REPORT_HISTORY.md#v2227-完整正文保存2026-12-05)
 - [影片 XHR 逾時與證據提交前的備援，v2.2.26](../archive/retired/docs/TEST_REPORT_HISTORY.md#v2226-完整正文保存2026-12-03)
 - [自然逾時後的同資源改派時序，v2.2.26 R1](../archive/retired/docs/TEST_REPORT_HISTORY.md#v2226-r1-自然逾時改派)
 
@@ -440,7 +442,8 @@
 
 ## 日期
 
-- 2026-12-03：[v2.2.27 八項功能修復與正式成品驗收](TEST_REPORT.md#驗收結論)。
+- 2026-12-05：[v2.2.28 音訊分段修復與成品驗收](TEST_REPORT.md#驗收結論)。
+- 2026-12-03：[v2.2.27 八項功能修復與正式成品驗收](../archive/retired/docs/TEST_REPORT_HISTORY.md#v2227-完整正文保存2026-12-05)。
 - 2026-11-22：[v2.2.26 影片 XHR 逾時備援](../archive/retired/docs/TEST_REPORT_HISTORY.md#v2226-完整正文保存2026-12-03)、[v2.2.26 R1 安裝驗收](../archive/retired/docs/TEST_REPORT_HISTORY.md#v2226-r1-安裝驗收與供片調查)、[v2.2.25 起播尋位修復](../archive/retired/docs/TEST_REPORT_HISTORY.md#v2225-完整正文保存2026-11-22)。
 - 2026-11-20：[v2.2.24 起播缺檔修復與交付](../archive/retired/docs/TEST_REPORT_HISTORY.md#v2224-完整正文保存2026-11-22)。
 

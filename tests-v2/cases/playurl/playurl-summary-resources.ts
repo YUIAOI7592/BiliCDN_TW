@@ -52,6 +52,7 @@ function createSummaryHookPrimitives() {
       throw Error('Unexpected media inspection')
     },
     requestStarted() {},
+    noteXhrAudioRange() {},
     async observe() {},
   } satisfies TransportRoutes
   const settings = {

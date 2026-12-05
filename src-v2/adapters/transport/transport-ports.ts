@@ -12,6 +12,7 @@ export interface TransportRoutes extends Pick<
   | 'inspectOriginal'
   | 'prepareRequest'
   | 'requestStarted'
+  | 'noteXhrAudioRange'
   | 'observe'
 > {}
 export interface TransportSessionPort extends Pick<SessionPort, 'get' | 'isGeneration'> {}

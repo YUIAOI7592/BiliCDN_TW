@@ -89,7 +89,17 @@ async function fixture(
     get readyState() {
       return this.#state
     }
-    status = 0
+    #status = 0
+    get status() {
+      return this.#status
+    }
+    set status(value: number) {
+      this.#status = value
+    }
+    responseHeaders: Record<string, string> = {}
+    getResponseHeader(name: string) {
+      return this.responseHeaders[name.toLowerCase()] ?? null
+    }
     #responseURL = ''
     get responseURL() {
       return this.#responseURL
@@ -189,6 +199,7 @@ async function fixture(
       this.syncMode = !async
       this.status = 0
       this.responseURL = ''
+      this.responseHeaders = {}
       this.user = user
       this.password = password
       this.headers = []
@@ -248,10 +259,28 @@ async function fixture(
       this.dispatchEvent(new Event('load'))
       this.dispatchEvent(new Event('loadend'))
     }
-    receiveHeaders() {
+    receiveHeaders(
+      status = 200,
+      headers: Record<string, string> = {},
+      finalUrl = this.responseURL,
+    ) {
+      this.responseHeaders = headers
+      this.responseURL = finalUrl
       this.#state = 2
-      this.status = 200
+      this.status = status
       this.dispatchEvent(new NativeNetworkEvent('readystatechange'))
+    }
+    completeNative(bytes: number) {
+      const progress = new ProgressEvent('progress', { loaded: bytes })
+      Object.defineProperty(progress, 'isTrusted', { value: true })
+      this.#state = 3
+      this.dispatchEvent(progress)
+      this.#cancelNativeTimeout?.()
+      this.#state = 4
+      this.sendInvoked = false
+      this.dispatchEvent(new NativeNetworkEvent('readystatechange'))
+      this.dispatchEvent(new NativeNetworkEvent('load'))
+      this.dispatchEvent(new NativeNetworkEvent('loadend'))
     }
     get response(): unknown {
       return this.responseType === 'json' ? JSON.parse(this.raw) : this.raw
@@ -642,6 +671,111 @@ for (const terminal of ['synthetic timeout', 'redirected native timeout'] as con
     assert.equal(new URL(retry.sentUrls[0]!).hostname, f.first)
     assert.deepEqual(retry.sentTimeouts, [16_000])
     assert.equal(f.evidence.get(f.first, 'video'), null)
+  })
+}
+
+async function audioRangeFixture(t: TestContext, first = 'upos-hz-mirrorakam.akamaized.net') {
+  const alternative = 'upos-hz-mirrorakamb.akamaized.net',
+    source = `https://${first}/upgcxcode/11/22/1000/1000-1-30280.m4s?test=synthetic`,
+    backup = source.replace(first, alternative)
+  const f = await fixture(t, {
+    native: true,
+    sourceUrl: originalUrl,
+    alternative,
+    storage: new SharedEvidenceStorage(),
+  })
+  await f.settings.update({
+    catalogOverrides: Object.fromEntries(TRUSTED_CATALOG.map((host) => [host, false])),
+  })
+  const body = {
+    code: 0,
+    data: {
+      dash: {
+        video: payload().data.dash.video,
+        audio: [{ id: 30280, bandwidth: 128000, base_url: source, backup_url: [backup] }],
+      },
+    },
+  }
+  assert.equal(f.playurl.transform(body, 'trusted-api').accepted, true)
+  const context = f.vault.match(source).context
+  assert.ok(context)
+  assert.ok(
+    f.vault
+      .candidates(context.representation, new Set())
+      .native.some((row) => row.host === alternative),
+  )
+  const open = (xhr: InstanceType<typeof f.NativeXhr>, range: string) => {
+    xhr.open('GET', source)
+    xhr.timeout = 16000
+    xhr.setRequestHeader('Range', range)
+  }
+  return { ...f, first, alternative, open }
+}
+
+test('V2228 audio Range: trusted headers reroute a website retry before the original body', async (t) => {
+  const f = await audioRangeFixture(t)
+  const first = new f.NativeXhr(),
+    retry = new f.NativeXhr(),
+    range = 'bytes=500000-545436'
+  first.addEventListener(
+    'readystatechange',
+    (event) => {
+      if (!event.isTrusted || first.readyState !== 2) return
+      f.open(retry, range)
+      retry.send()
+    },
+    { capture: true },
+  )
+  f.open(first, range)
+  first.send()
+  assert.equal(new URL(first.sentUrls[0]!).hostname, f.first)
+  assert.equal(f.routes.latestRequested('audio')?.attributionStatus, 'matched')
+  first.receiveHeaders(200, { 'content-length': '13449406' }, first.url)
+  assert.equal(first.readyState, 2)
+  assert.equal(first.nativeSends, 1)
+  assert.equal(retry.nativeSends, 1)
+  assert.equal(new URL(retry.sentUrls[0]!).hostname, f.alternative)
+  assert.deepEqual(retry.headers, [['Range', range]])
+  assert.deepEqual(retry.sentTimeouts, [16000])
+})
+
+test('V2228 audio Range: the oversized response indicator exposes no endpoint address', async (t) => {
+  const f = await audioRangeFixture(t, '[2001:db8::7]'),
+    xhr = new f.NativeXhr()
+  f.open(xhr, 'bytes=500000-545436')
+  xhr.send()
+  assert.equal(new URL(xhr.sentUrls[0]!).hostname, f.first)
+  xhr.receiveHeaders(200, { 'content-length': '13449406' }, xhr.url)
+  const snapshot = f.transport.snapshot()
+  assert.equal('lastOversizedAudioHost' in snapshot, false)
+  assert.equal(snapshot.lastOversizedAudio, true)
+})
+
+for (const row of [
+  { status: 200, end: 545436, bytes: 13449406, contentRange: null },
+  { status: 206, end: 579999, bytes: 80000, contentRange: 'bytes 500001-580000/13449406' },
+]) {
+  test(`V2228 audio Range: incompatible ${row.status} does not write successful health evidence`, async (t) => {
+    const f = await audioRangeFixture(t),
+      xhr = new f.NativeXhr()
+    f.open(xhr, `bytes=500000-${row.end}`)
+    xhr.send()
+    assert.equal(new URL(xhr.sentUrls[0]!).hostname, f.first)
+    assert.equal(f.routes.latestRequested('audio')?.attributionStatus, 'matched')
+    f.clock!.advance(100)
+    xhr.receiveHeaders(
+      row.status,
+      {
+        'content-length': String(row.bytes),
+        ...(row.contentRange ? { 'content-range': row.contentRange } : {}),
+      },
+      xhr.url,
+    )
+    f.clock!.advance(4350)
+    xhr.completeNative(row.bytes)
+    await new Promise<void>((resolve) => setImmediate(resolve))
+    assert.equal(f.evidence.get(f.first, 'audio')?.samples.length ?? 0, 0)
+    assert.equal(xhr.status, row.status)
   })
 }
 

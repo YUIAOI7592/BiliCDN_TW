@@ -1,12 +1,12 @@
 # 目前工作
 
-現行版本 **v2.2.27**。本頁只維護工作狀態、未完成項目及停止邊界；驗收結果見 [TEST_REPORT](TEST_REPORT.md)，歷史證據由 [HISTORY](HISTORY.md) 追溯。
+現行版本 **v2.2.28**。本頁只維護工作狀態、未完成項目及停止邊界；驗收結果見 [TEST_REPORT](TEST_REPORT.md)，歷史證據由 [HISTORY](HISTORY.md) 追溯。
 
 <a name="另案處理的產品契約"></a>
 
 ## 目前狀態
 
-v2.2.27 八項修復已公開交付。成品、原生 XHR 與更新後的 Tampermonkey 抽驗均已完成，涵蓋執行本體、接線、控制中心及指定樣片的一次 1×／60 秒播放窗口。[本版安裝紀錄](TEST_REPORT.md#v2227-更新後安裝抽驗) · [前版 R1 紀錄](../archive/retired/docs/TEST_REPORT_HISTORY.md#v2226-r1-安裝驗收與供片調查)
+音訊分段修復已接入 v2.2.28，正式交付依本版驗收紀錄。v2.2.27 的成品、原生 XHR 與安裝結果見 [前版完整報告](../archive/retired/docs/TEST_REPORT_HISTORY.md#v2227-完整正文保存2026-12-05)。
 
 下一案優先調查 Auto 選到 2160p／60 fps 後的 2× 畫格掉落。先區分解碼、呈現與背景排程；當次 CDN 供片及判斷依據見 [R1 報告](TEST_REPORT.md#v2226-r1-安裝驗收與供片調查)。
 

@@ -38,6 +38,7 @@ async function createFetchRequestResources() {
       return 0
     },
     requestStarted(): void {},
+    noteXhrAudioRange(): void {},
     isCatalogOnly(): boolean {
       return false
     },

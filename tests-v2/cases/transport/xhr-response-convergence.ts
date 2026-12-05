@@ -119,6 +119,7 @@ function fixture(t: TestContext) {
       throw new Error('No media request in this response contract')
     },
     requestStarted: () => undefined,
+    noteXhrAudioRange: () => undefined,
     observe: async () => undefined,
   } satisfies TransportRoutes
   const playurl = {

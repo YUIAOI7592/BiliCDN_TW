@@ -35,6 +35,13 @@ export interface ModelXhr extends PageNode {
   responseText: string
   responseURL: string
   responseType: string
+  getResponseHeader(key: string): string | null
+  receiveHeaders(
+    status: number,
+    headers?: Headers | Record<string, string>,
+    finalUrl?: string,
+  ): void
+  finish(body: string): void
   expire(): void
   fail(): void
   complete(body?: string, status?: number): void
@@ -51,7 +58,7 @@ function xhrConstructor(page: ArtifactPage) {
     #headers = new Headers()
     #responseHeaders = new Headers()
     #sendSequence = 0
-    status = 0
+    #status = 0
     responseType = ''
     withCredentials = false
     constructor() {
@@ -82,6 +89,9 @@ function xhrConstructor(page: ArtifactPage) {
     }
     get readyState() {
       return this.#state
+    }
+    get status() {
+      return this.#status
     }
     get responseURL() {
       return this.#responseURL
@@ -115,7 +125,7 @@ function xhrConstructor(page: ArtifactPage) {
       this.#responseHeaders = new Headers()
       this.#body = ''
       this.#responseURL = ''
-      this.status = 0
+      this.#status = 0
       const changed = this.#state !== 1
       this.#state = 1
       if (changed) this.#event('readystatechange')
@@ -138,37 +148,50 @@ function xhrConstructor(page: ArtifactPage) {
         timeout: this.#timeout,
       })
       if (page.manualXhr) return
-      void page.fetch(this.#url, { method: this.#method, headers: this.#headers }).then(
-        async (response) => {
+      void page
+        .fetch(this.#url, { method: this.#method, headers: this.#headers })
+        .then(async (response) => {
+          if (sequence !== this.#sendSequence) return
+          this.receiveHeaders(response.status, response.headers, response.url || this.#url)
+          if (sequence !== this.#sendSequence) return
           const body = await response.text()
-          if (sequence !== this.#sendSequence) return
-          this.#responseHeaders = response.headers
-          this.complete(body, response.status)
-        },
-        () => {
-          if (sequence !== this.#sendSequence) return
-          this.#state = 4
-          this.#event('error')
-          this.#event('loadend')
-        },
-      )
+          if (sequence === this.#sendSequence) this.finish(body)
+        })
+        .catch(() => {
+          if (sequence === this.#sendSequence) this.fail()
+        })
     }
-    complete(body = '', status = 206) {
-      const sequence = this.#sendSequence
-      this.status = status
-      this.#body = body
-      this.#responseURL = this.#url
+    receiveHeaders(
+      status: number,
+      headers: Headers | Record<string, string> = {},
+      finalUrl = this.#url,
+    ) {
+      assert.equal(this.#state, 1)
+      this.#status = status
+      this.#responseHeaders = new Headers(headers)
+      this.#responseURL = finalUrl
       this.#state = 2
       this.#event('readystatechange')
-      if (sequence !== this.#sendSequence) return
+    }
+    finish(body: string) {
+      assert.equal(this.#state, 2)
+      const sequence = this.#sendSequence
+      this.#body = body
       this.#event('progress', Buffer.byteLength(body))
+      if (sequence !== this.#sendSequence) return
       this.#state = 4
       this.#event('readystatechange')
+      if (sequence !== this.#sendSequence) return
       this.#event('load')
       this.#event('loadend')
     }
+    complete(body = '', status = 206) {
+      const sequence = this.#sendSequence
+      this.receiveHeaders(status)
+      if (sequence === this.#sendSequence) this.finish(body)
+    }
     #end(type: string) {
-      this.status = 0
+      this.#status = 0
       this.#responseURL = ''
       this.#state = 4
       this.#event('readystatechange')

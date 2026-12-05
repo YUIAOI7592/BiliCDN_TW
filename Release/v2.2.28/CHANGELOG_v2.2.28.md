@@ -2,11 +2,15 @@
 
 各節記錄標示版本或維護日期的變更與當時驗證範圍；後續安裝結果及更正請沿該版報告查閱。「未執行瀏覽器驗收」不代表往後從未驗收。舊版診斷、分頁原線對照及掉幀用途不構成現行功能或規則；現行契約見 [ARCHITECTURE](https://github.com/YUIAOI7592/BiliCDN_TW/blob/main/docs/ARCHITECTURE.md)。
 
+## v2.2.28
+
+- 音訊分段請求收到超量 `HTTP 200` 時，Auto 可從下一筆網站請求起派送到同資源的合法備援。控制中心顯示超量回應，健康紀錄排除整檔超量與可證實錯位的分段。[本版驗收](https://github.com/YUIAOI7592/BiliCDN_TW/blob/main/docs/TEST_REPORT.md)
+
 ## v2.2.27
 
 - 網站在 XHR 逾時回呼立即重送時，可在失敗證據仍待保存時選擇合法備援。攔截安裝核對必要的原生 getter，背景保存失敗時保留網站所見的回應或例外。
 - 播放器 MPD 只讀前四個原始網址位置。可信純音訊取得起播測速優先權，同片舊播放回應保留較新回應的主備角色。
-- 健康探測在取得鎖與送出 Range 時重查可見性。變更原生來源設定後，控制中心分別說明起播測速取消、額度已用及沒有合法候選。[本版驗收](https://github.com/YUIAOI7592/BiliCDN_TW/blob/main/docs/TEST_REPORT.md)
+- 健康探測在取得鎖與送出 Range 時重查可見性。變更原生來源設定後，控制中心分別說明起播測速取消、額度已用及沒有合法候選。[本版驗收](https://github.com/YUIAOI7592/BiliCDN_TW/blob/main/archive/retired/docs/TEST_REPORT_HISTORY.md#v2227-完整正文保存2026-12-05)
 
 ## v2.2.26
 

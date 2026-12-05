@@ -28,6 +28,7 @@ export function transportSnapshot(observation: TransportObservation): RouteTrans
     responseHost: observation.finalHost,
     outcome: observation.outcome,
     status: observation.status,
+    ...(observation.audioRangeIssue ? { audioRangeIssue: observation.audioRangeIssue } : {}),
     observedAt: observation.completedAt,
     attributionStatus:
       request?.attributionStatus ?? (observation.representation ? 'matched' : 'waiting-data'),
@@ -117,6 +118,7 @@ export function classifyTransportResult(observation: TransportObservation): Tran
     request?.requestId ??
     `${Number(observation.generation)}:${Number(observation.epoch)}:${observation.completedAt}:${observation.targetHost}`
   if (observation.outcome === 'success') {
+    if (observation.audioRangeIssue) return { type: 'ignore' }
     if (!observation.finalHost) return { type: 'ignore' }
     return {
       type: 'success',

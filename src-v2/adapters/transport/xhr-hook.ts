@@ -1,5 +1,5 @@
 import { createXhrPreparation } from './xhr-dispatch.ts'
-import { closedRangeLength } from '../../domain/route-completion.ts'
+import { closedByteRange } from '../../domain/route-completion.ts'
 import {
   responseFailure,
   type TransportContext,
@@ -17,6 +17,7 @@ import {
   createXhrRequestState,
   resetXhrTransform,
   createXhrCompletion,
+  type NativeRangeReaders,
   type XhrMeta,
 } from './xhr-request.ts'
 import { transformXhrJson, transformXhrText } from './xhr-response.ts'
@@ -75,6 +76,17 @@ export class XhrHookAdapter {
     )
       return null
     const nativeReadyState = readyStateDescriptor.get
+    const nativeStatus = Object.getOwnPropertyDescriptor(proto, 'status')?.get,
+      nativeHeader: unknown = Object.getOwnPropertyDescriptor(proto, 'getResponseHeader')?.value
+    const rangeReaders: NativeRangeReaders | null =
+      nativeStatus && responseUrlGetter && typeof nativeHeader === 'function'
+        ? {
+            readyState: nativeReadyState,
+            status: nativeStatus,
+            responseUrl: responseUrlGetter,
+            responseHeader: nativeHeader as XMLHttpRequest['getResponseHeader'],
+          }
+        : null
     const withRelay = new WeakSet<XMLHttpRequest>()
     const relayLifetime = new AbortController()
     const bodyValue = createXhrBodyConverter()
@@ -93,12 +105,20 @@ export class XhrHookAdapter {
     const relayTimeout = function (this: XMLHttpRequest, event: Event): void {
       if (event.isTrusted) xhrMeta.get(this)?.onTimeout?.(event)
     }
-    const ensureTimeoutRelay = (xhr: XMLHttpRequest): void => {
+    const relayRangeHeaders = function (this: XMLHttpRequest, event: Event): void {
+      if (event.isTrusted) xhrMeta.get(this)?.onRangeHeaders?.(event)
+    }
+    const ensureRelays = (xhr: XMLHttpRequest): void => {
       if (withRelay.has(xhr) || relayLifetime.signal.aborted) return
       originalAdd.call(xhr, 'timeout', relayTimeout, {
         capture: true,
         signal: relayLifetime.signal,
       })
+      if (rangeReaders)
+        originalAdd.call(xhr, 'readystatechange', relayRangeHeaders, {
+          capture: true,
+          signal: relayLifetime.signal,
+        })
       withRelay.add(xhr)
     }
     const addEventListener = function (
@@ -106,10 +126,13 @@ export class XhrHookAdapter {
       type: string,
       listener: unknown,
     ): void {
-      if (listener != null && (type === 'timeout' || typeof type !== 'string')) {
+      if (
+        listener != null &&
+        (type === 'timeout' || type === 'readystatechange' || typeof type !== 'string')
+      ) {
         try {
           nativeReadyState.call(this)
-          ensureTimeoutRelay(this)
+          ensureRelays(this)
         } catch {
           // The standard method can also be borrowed by other EventTargets.
         }
@@ -129,7 +152,7 @@ export class XhrHookAdapter {
       // owns method/URL/options validation and its original exception.
       nativeReadyState.call(this)
       try {
-        ensureTimeoutRelay(this)
+        ensureRelays(this)
       } catch {
         // A nonstandard event surface can refuse an optional early observer.
         // The request still installs its own per-send terminal observation.
@@ -230,6 +253,19 @@ export class XhrHookAdapter {
       if (meta.phase !== 'opened' || this.readyState !== 1)
         throw new DOMException('send invalid state', 'InvalidStateError')
       meta.phase = 'waiting'
+      const range = closedByteRange(
+        meta.headers
+          .filter(([key]) => key.toLowerCase() === 'range')
+          .map(([, value]) => value)
+          .join(','),
+      )
+      const audioRange =
+        rangeReaders &&
+        meta.async &&
+        meta.method === 'GET' &&
+        !meta.headers.some(([key]) => key.toLowerCase() === 'if-range')
+          ? range
+          : null
       let nativeAccepted = false
       const perform = (): void => {
         if (!waiting(this, meta)) return
@@ -284,13 +320,9 @@ export class XhrHookAdapter {
                       null,
                       undefined,
                       false,
-                      closedRangeLength(
-                        meta.headers
-                          .filter(([key]) => key.toLowerCase() === 'range')
-                          .map(([, value]) => value)
-                          .join(','),
-                      ),
+                      range?.length ?? null,
                       'xhr-terminal',
+                      audioRange !== null,
                     )
                   : self.routes.inspectOriginal(meta.originalUrl)
               applied = retry.select(this, meta) ?? applied
@@ -336,17 +368,12 @@ export class XhrHookAdapter {
             meta.targetUrl,
             meta.startedAt,
             meta.method,
-            closedRangeLength(
-              meta.headers
-                .filter(([key]) => key.toLowerCase() === 'range')
-                .map(([, value]) => value)
-                .join(','),
-            ),
+            range?.length ?? null,
             'xhr-terminal',
           )
           self.routes.requestStarted(meta.request)
         }
-        const { noteHeaders, progress, settle } = createXhrCompletion(
+        const { noteHeaders, noteRangeHeaders, progress, settle } = createXhrCompletion(
           this,
           meta,
           self,
@@ -354,6 +381,8 @@ export class XhrHookAdapter {
           () => xhrMeta.get(this) === meta,
           () => nativeAccepted,
           responseUrlGetter,
+          audioRange,
+          rangeReaders,
         )
         const load = (event: Event): void => {
           settle(
@@ -375,10 +404,12 @@ export class XhrHookAdapter {
         this.addEventListener('load', load)
         this.addEventListener('error', error)
         meta.onTimeout = timeout
+        if (audioRange && meta.request?.audioRangeEligible) meta.onRangeHeaders = noteRangeHeaders
         originalAdd.call(this, 'timeout', timeout, true)
         this.addEventListener('abort', abort)
         meta.cleanup = () => {
           delete meta.onTimeout
+          delete meta.onRangeHeaders
           retry.cleanup(this, meta)
           this.removeEventListener('readystatechange', noteHeaders)
           this.removeEventListener('progress', progress)
@@ -455,16 +486,7 @@ export class XhrHookAdapter {
           }
         }
         void self.measurement
-          .prepareStartup(
-            meta.originalUrl,
-            null,
-            closedRangeLength(
-              meta.headers
-                .filter(([key]) => key.toLowerCase() === 'range')
-                .map(([, value]) => value)
-                .join(','),
-            ),
-          )
+          .prepareStartup(meta.originalUrl, null, range?.length ?? null)
           .then(release, release)
         return
       }
