@@ -6,7 +6,7 @@
 
 ## 目前狀態
 
-v2.2.28 音訊分段修復已公開交付，成品與雙主機原生 XHR 通過。指定影片的安裝抽驗須等 Tampermonkey 完成更新。[更新查證](TEST_REPORT.md#v2228-更新後安裝抽驗) · [前版完整報告](../archive/retired/docs/TEST_REPORT_HISTORY.md#v2227-完整正文保存2026-12-05)
+v2.2.28 音訊分段修復已公開交付，成品、雙主機原生 XHR、實際載入本體與指定影片的 2× 播放抽驗均通過。[更新查證](TEST_REPORT.md#v2228-更新後安裝抽驗) · [前版完整報告](../archive/retired/docs/TEST_REPORT_HISTORY.md#v2227-完整正文保存2026-12-05)
 
 下一案優先調查 Auto 選到 2160p／60 fps 後的 2× 畫格掉落。先區分解碼、呈現與背景排程；當次 CDN 供片及判斷依據見 [R1 報告](TEST_REPORT.md#v2226-r1-安裝驗收與供片調查)。
 
