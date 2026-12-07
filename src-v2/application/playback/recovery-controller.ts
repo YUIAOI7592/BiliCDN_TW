@@ -1,9 +1,4 @@
-import {
-  restoreTransition,
-  restorePositionMatches,
-  restorePositionMismatch,
-  restoreProgressMatches,
-} from '../../domain/restore-policy.ts'
+import { restoreProgressMatches } from '../../domain/restore-policy.ts'
 import { type VideoSnapshot, type PlayerControlSnapshot } from './player-contracts.ts'
 import {
   comparePlaybackControls,
@@ -15,11 +10,16 @@ import {
   type RecoveryPlayerPort,
   type ResumePositionCapture,
   type RestoreAttempt,
-  type RestoreReadback,
   type StallRecoveryIntent,
   type RecoverySnapshot,
   type RecoverySource,
 } from './recovery-contracts.ts'
+import {
+  advanceRestore,
+  advanceRestoreCommands,
+  type RestorePlan,
+  type RestoreProgressStep,
+} from './recovery-restore.ts'
 type ReloadState =
   | { readonly phase: 'waiting'; readonly revision: null }
   | { readonly phase: 'prepared'; readonly revision: number | null }
@@ -42,38 +42,6 @@ interface ResumeToken {
   firstProgressAt: number | null
   readonly initiallyPaused: boolean
   restore: RestorePlan | null
-}
-
-interface RestoreCommandStep {
-  phase: 'position' | 'rate'
-  attempt: RestoreAttempt | null
-  positionAttempt: RestoreAttempt | null
-  positionBaseline: { positionSec: number; at: number; rate: number; paused: boolean } | null
-  issuedAt: number
-}
-interface RestorePlayStep {
-  readonly phase: 'play'
-  readonly attempt: RestoreAttempt
-  readonly issuedAt: number
-}
-interface RestoreProgressStep {
-  readonly phase: 'progress'
-  readonly attempt: RestoreAttempt
-  readonly issuedAt: number
-  readonly progress: {
-    readonly positionSec: number
-    readonly at: number
-    readonly restoredAt: number
-  }
-}
-type RestoreStep = RestoreCommandStep | RestorePlayStep | RestoreProgressStep
-
-interface RestorePlan {
-  readonly targetSec: number
-  step: RestoreStep
-  nativeUsed: Record<'position' | 'rate', boolean>
-  channel: RestoreReadback['channel']
-  result: NonNullable<RecoverySnapshot['restoration']>['result']
 }
 
 function restored(
@@ -729,18 +697,6 @@ export class RecoveryController implements RecoveryPort {
     return true
   }
 
-  #advanceRestore(plan: RestorePlan, next: RestoreStep): boolean {
-    const transition = restoreTransition(plan.step.phase, 'verified')
-    if (transition.reason !== 'accepted' || transition.next !== next.phase) return false
-    plan.step = next
-    return true
-  }
-
-  #positionMatches(reading: RestoreReadback, plan?: RestorePlan): boolean {
-    const anchor = plan?.step.phase === 'rate' ? plan.step.positionBaseline : null
-    return restorePositionMatches(reading, anchor, () => this.now())
-  }
-
   #restore(token: ResumeToken, snapshot: VideoSnapshot): void {
     if (!this.#restoreReady(token)) return
     token.restore ??= {
@@ -767,111 +723,14 @@ export class RecoveryController implements RecoveryPort {
       this.now() - token.reload.at < 15000 &&
       this.#owns(token, this.player.controls())
     try {
-      for (let step = 0; step < 2; step++) {
-        if (!this.#restoreReady(token)) return
-        if (plan.step.phase !== 'position' && plan.step.phase !== 'rate') return
-        if (!token.restorePosition && plan.step.phase === 'position') {
-          if (!this.#advanceRestore(plan, { ...plan.step, phase: 'rate', attempt: null })) return
-        }
-        if (!plan.step.attempt) {
-          if (plan.step.phase === 'rate' && plan.step.positionAttempt) {
-            const beforeRate = this.player.readRestore(plan.step.positionAttempt)
-            if (
-              !beforeRate.owned ||
-              !this.#positionMatches(beforeRate, plan) ||
-              !this.#restoreReady(token) ||
-              beforeRate.positionSec === null ||
-              beforeRate.rate === null ||
-              beforeRate.paused === null
-            )
-              return
-            plan.step.positionBaseline = {
-              positionSec: beforeRate.positionSec,
-              at: this.now(),
-              rate: beforeRate.rate,
-              paused: beforeRate.paused,
-            }
-          }
-          plan.step.issuedAt = this.now()
-          plan.step.attempt = this.player.performRestore(
-            {
-              kind: plan.step.phase,
-              value: plan.step.phase === 'position' ? plan.targetSec : token.savedRate,
-              at: plan.step.issuedAt,
-            },
-            { reloadRevision: token.reload.revision ?? -1, valid, now: this.now },
-          )
-          if (plan.step.phase === 'position') plan.step.positionAttempt = plan.step.attempt
-        }
-        if (!this.#restoreReady(token)) return
-        let reading = this.player.readRestore(plan.step.attempt)
-        plan.channel = reading.channel
-        plan.result = reading.status === 'pending' ? 'pending' : 'unknown'
-        if (!reading.owned || !this.#restoreReady(token)) return
-        const correct = () =>
-          plan.step.phase === 'position'
-            ? this.#positionMatches(reading)
-            : reading.rate === token.savedRate &&
-              reading.seeking === false &&
-              reading.positionSec !== null
-        if (!correct()) {
-          if (reading.positionSec !== null && reading.rate !== null && reading.status !== 'pending')
-            plan.result = 'mismatch'
-          if (reading.channel === 'native') {
-            plan.nativeUsed[plan.step.phase] = true
-          }
-          const used = plan.nativeUsed[plan.step.phase]
-          const known =
-            plan.step.phase === 'position'
-              ? restorePositionMismatch(reading, plan.targetSec, () => this.now())
-              : reading.rate !== null && reading.rate !== token.savedRate
-          if (
-            !used &&
-            known &&
-            (plan.step.phase === 'position' || this.#positionMatches(reading, plan)) &&
-            reading.status !== 'pending' &&
-            reading.seeking === false &&
-            reading.readyState !== null &&
-            reading.readyState >= 1 &&
-            this.now() - plan.step.issuedAt >= 1000
-          ) {
-            plan.nativeUsed[plan.step.phase] = true
-            if (!this.#restoreReady(token)) return
-            this.player.correctRestore(plan.step.attempt)
-            if (!this.#restoreReady(token)) return
-            reading = this.player.readRestore(plan.step.attempt)
-            plan.channel = reading.channel
-          }
-          if (!reading.owned || !correct()) return
-        }
-        plan.result = 'verified'
-        if (plan.step.phase === 'position') {
-          if (reading.positionSec === null || reading.rate === null || reading.paused === null)
-            return
-          plan.step.positionBaseline = {
-            positionSec: reading.positionSec,
-            at: this.now(),
-            rate: reading.rate,
-            paused: reading.paused,
-          }
-          if (!this.#advanceRestore(plan, { ...plan.step, phase: 'rate', attempt: null })) return
-          continue
-        }
-        if (
-          plan.step.positionAttempt &&
-          !this.#positionMatches(this.player.readRestore(plan.step.positionAttempt), plan)
-        )
-          return
-        if (reading.positionSec === null || reading.rate === null || reading.paused === null) return
-        plan.step.positionBaseline = {
-          positionSec: reading.positionSec,
-          at: this.now(),
-          rate: reading.rate,
-          paused: reading.paused,
-        }
-        this.#resumeVerified(token, plan.step.attempt)
-        return
-      }
+      const attempt = advanceRestoreCommands(plan, this.player, {
+        ready: () => this.#restoreReady(token),
+        restorePosition: () => token.restorePosition,
+        guard: () => ({ reloadRevision: token.reload.revision ?? -1, valid, now: this.now }),
+        now: () => this.now(),
+        savedRate: token.savedRate,
+      })
+      if (attempt) this.#resumeVerified(token, attempt)
     } catch {
       if (this.#token === token) this.#finish('failed', 'restore-threw')
     }
@@ -891,7 +750,7 @@ export class RecoveryController implements RecoveryPort {
       return
     const beforePosition = beforePlay.positionSec
     if (
-      !this.#advanceRestore(token.restore!, {
+      !advanceRestore(token.restore!, {
         phase: 'play',
         attempt: rateAttempt,
         issuedAt: token.restore!.step.issuedAt,
@@ -940,7 +799,7 @@ export class RecoveryController implements RecoveryPort {
       if (!playCurrent()) return
       const restoredAt = this.now()
       if (
-        !this.#advanceRestore(token.restore!, {
+        !advanceRestore(token.restore!, {
           phase: 'progress',
           attempt: rateAttempt,
           issuedAt: token.restore!.step.issuedAt,
