@@ -6,7 +6,7 @@
 
 ## 目前狀態
 
-v2.3.0 四批程式重構已完成，正在依發布門檻核對封裝及安全差異。[本版驗收](TEST_REPORT.md#驗收結論) · [v2.2.28 完整報告](../archive/retired/docs/TEST_REPORT_HISTORY.md#v2228-完整正文保存2026-12-07)
+v2.3.0 四批程式重構已正式發布。IAB 仍載入 v2.2.28，v2.3.0 的播放及操作抽驗未執行。[本版驗收](TEST_REPORT.md#來源隔離與實際安裝) · [v2.2.28 完整報告](../archive/retired/docs/TEST_REPORT_HISTORY.md#v2228-完整正文保存2026-12-07)
 
 下一案優先調查 Auto 選到 2160p／60 fps 後的 2× 畫格掉落。先區分解碼、呈現與背景排程；當次 CDN 供片及判斷依據見 [R1 報告](TEST_REPORT.md#v2226-r1-安裝驗收與供片調查)。
 
