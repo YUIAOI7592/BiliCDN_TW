@@ -1,6 +1,7 @@
 import { RetryEvidence } from './retry-evidence.ts'
 import { RequestOwnership } from './request-ownership.ts'
 import { AudioRangeHistory } from './audio-range-history.ts'
+import { PendingXhrTimeouts } from './pending-xhr-timeouts.ts'
 import { RetryPermitState } from './retry-permit-state.ts'
 import { activePlanSummary, capacityNumbers, selectionSummary } from './route-projection.ts'
 import { type ClosedByteRange, type CompletionBudget } from '../../domain/route-completion.ts'
@@ -106,17 +107,6 @@ import {
 } from './transport-result.ts'
 import { type RuntimeIdPort } from '../../platform/runtime-id-port.ts'
 
-const PENDING_XHR_TIMEOUT_MS = 3000
-const MAX_PENDING_XHR_TIMEOUTS = 32
-
-interface PendingXhrTimeout {
-  readonly identity: RouteIdentity
-  readonly host: string
-  readonly selectionRevision: number
-  readonly policyRevision: number
-  readonly startedTick: number
-}
-
 export class RouteCoordinator implements RouteCoordinatorPort {
   #circuits = new CircuitObservations()
   #ownership = new RequestOwnership()
@@ -156,7 +146,7 @@ export class RouteCoordinator implements RouteCoordinatorPort {
   #fallbacks = new Map<MediaKind, FallbackProgress>()
   #retryEvidence = new RetryEvidence()
   #retryPermits = new RetryPermitState()
-  #pendingXhrTimeouts = new Map<object, PendingXhrTimeout>()
+  #pendingXhrTimeouts = new PendingXhrTimeouts()
   #audioRanges = new AudioRangeHistory()
 
   constructor(
@@ -1063,12 +1053,7 @@ export class RouteCoordinator implements RouteCoordinatorPort {
     if (this.isCatalogOnly() && candidate.type !== 'catalog-generated') return
     const context = candidate.context
     const valid = (): boolean =>
-      workCurrent() &&
-      context.generation === this.session.get().generation &&
-      context.epoch === this.session.get().epoch &&
-      !this.session.get().disabled &&
-      this.vault.isCurrentIdentity(context) &&
-      (!this.isCatalogOnly() || candidate.type === 'catalog-generated')
+      this.#measurementCurrent(context, workCurrent, () => candidate.type === 'catalog-generated')
     if (!valid()) return
     await this.evidence.record(
       candidate.host,
@@ -2015,12 +2000,11 @@ export class RouteCoordinator implements RouteCoordinatorPort {
     if (!context || applied.decision.action !== 'rewrite') return false
     if (this.isCatalogOnly() && applied.decision.routeType !== 'catalog-generated') return false
     const valid = (): boolean =>
-      workCurrent() &&
-      context.generation === this.session.get().generation &&
-      context.epoch === this.session.get().epoch &&
-      !this.session.get().disabled &&
-      this.vault.isCurrentIdentity(context) &&
-      (!this.isCatalogOnly() || applied.decision.routeType === 'catalog-generated')
+      this.#measurementCurrent(
+        context,
+        workCurrent,
+        () => applied.decision.routeType === 'catalog-generated',
+      )
     if (!valid()) return false
     if (failureKind === 'native-invalid' && applied.decision.routeType === 'native-signed') {
       this.vault.invalidate(context.representation, applied.decision.host)
@@ -2064,6 +2048,21 @@ export class RouteCoordinator implements RouteCoordinatorPort {
         source: 'current-probe',
       }
     return true
+  }
+
+  #measurementCurrent(
+    context: RouteIdentity,
+    workCurrent: () => boolean,
+    isCatalogSource: () => boolean,
+  ): boolean {
+    return (
+      workCurrent() &&
+      context.generation === this.session.get().generation &&
+      context.epoch === this.session.get().epoch &&
+      !this.session.get().disabled &&
+      this.vault.isCurrentIdentity(context) &&
+      (!this.isCatalogOnly() || isCatalogSource())
+    )
   }
 
   async observe(observation: TransportObservation): Promise<void> {
@@ -2296,33 +2295,24 @@ export class RouteCoordinator implements RouteCoordinatorPort {
       this.#ownership.selection?.revision !== owner.selectionRevision
     )
       return
-    this.#pendingXhrTimeouts.set(receipt, {
+    this.#pendingXhrTimeouts.note(receipt, {
       identity,
       host,
       selectionRevision: owner.selectionRevision,
       policyRevision: owner.routePolicyRevision,
       startedTick,
     })
-    if (this.#pendingXhrTimeouts.size > MAX_PENDING_XHR_TIMEOUTS)
-      this.#pendingXhrTimeouts.delete(this.#pendingXhrTimeouts.keys().next().value!)
   }
 
   #pendingXhrTimeoutHosts(context: RouteIdentity): ReadonlySet<string> {
-    const hosts = new Set<string>()
-    const tick = this.#circuitTick()
-    for (const [receipt, pending] of this.#pendingXhrTimeouts) {
-      if (
-        tick === null ||
-        tick < pending.startedTick ||
-        tick - pending.startedTick >= PENDING_XHR_TIMEOUT_MS ||
-        pending.policyRevision !== this.#policyRevision ||
-        pending.selectionRevision !== this.#ownership.selection?.revision ||
-        !this.vault.isCurrentIdentity(pending.identity)
-      )
-        this.#pendingXhrTimeouts.delete(receipt)
-      else if (pending.identity === context) hosts.add(pending.host)
-    }
-    return hosts
+    return this.#pendingXhrTimeouts.avoided(
+      context,
+      this.#circuitTick(),
+      (pending) =>
+        pending.policyRevision === this.#policyRevision &&
+        pending.selectionRevision === this.#ownership.selection?.revision &&
+        this.vault.isCurrentIdentity(pending.identity),
+    )
   }
 
   #circuitTick(): number | null {

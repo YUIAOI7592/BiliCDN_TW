@@ -4,6 +4,7 @@ import {
   evaluatedProbeResult,
   rankStartupResults,
   classifyProbeOutcome,
+  STARTUP_CACHED_REACHABILITY_BYTES,
   type ProbeResult,
 } from './startup-evaluation.ts'
 import { startupTransition } from '../../domain/startup-policy.ts'
@@ -34,6 +35,10 @@ import {
 import { type SchedulerPort } from '../scheduler-contracts.ts'
 const COOLDOWN_MS = 10 * 60_000
 const TIMEOUT_MS = 3000
+const healthProbeLimit = (demand: PlaybackDemand): number =>
+  demand.highDemand ? 768 * 1024 : 384 * 1024
+const startupDemandRatio = (safeMbps: number, demand: PlaybackDemand | null): number =>
+  safeMbps / (demand?.requiredMbps ?? Infinity)
 const nextCursor = (cursor: number): number =>
   Number.isSafeInteger(cursor) && cursor >= 0 && cursor < Number.MAX_SAFE_INTEGER ? cursor + 1 : 0
 const cancellationReason = (signal: AbortSignal): unknown =>
@@ -373,8 +378,7 @@ export class MeasurementController implements MeasurementPort {
           })
           if (
             result.valid &&
-            (result.safeMbps ?? 0) /
-              (this.routes.startupDemand(candidate)?.requiredMbps ?? Infinity) >=
+            startupDemandRatio(result.safeMbps ?? 0, this.routes.startupDemand(candidate)) >=
               ROUTE_HEADROOM &&
             accepting()
           )
@@ -415,8 +419,7 @@ export class MeasurementController implements MeasurementPort {
     )
     const qualified = valid.filter(
       (result) =>
-        (result.safeMbps ?? 0) /
-          (this.routes.startupDemand(result.candidate)?.requiredMbps ?? Infinity) >=
+        startupDemandRatio(result.safeMbps ?? 0, this.routes.startupDemand(result.candidate)) >=
         ROUTE_HEADROOM,
     )
     const budget = options.candidates[0]
@@ -435,8 +438,7 @@ export class MeasurementController implements MeasurementPort {
         demandRatio:
           result.safeMbps === null
             ? null
-            : result.safeMbps /
-              (this.routes.startupDemand(result.candidate)?.requiredMbps ?? Infinity),
+            : startupDemandRatio(result.safeMbps, this.routes.startupDemand(result.candidate)),
         safePayloadMbps: result.safePayloadMbps,
         predictionTtfbMs: result.predictionTtfbMs,
       })),
@@ -517,7 +519,11 @@ export class MeasurementController implements MeasurementPort {
     signal: AbortSignal,
   ): Promise<ProbeResult> {
     const limit =
-      candidate.cachedSafeMbps !== null ? 16 * 1024 : demand.highDemand ? 512 * 1024 : 256 * 1024
+      candidate.cachedSafeMbps !== null
+        ? STARTUP_CACHED_REACHABILITY_BYTES
+        : demand.highDemand
+          ? 512 * 1024
+          : 256 * 1024
     const result = await this.probe.read({
       url: candidate.url,
       host: candidate.host,
@@ -753,7 +759,7 @@ export class MeasurementController implements MeasurementPort {
             sizeKnown: totalBytes !== null,
             startByte: probeStartByte(
               totalBytes,
-              status.demand!.highDemand ? 768 * 1024 : 384 * 1024,
+              healthProbeLimit(status.demand!),
               totalBytes === null ? 0 : this.random(),
             ),
           }
@@ -840,7 +846,7 @@ export class MeasurementController implements MeasurementPort {
   ): Promise<void> {
     // Retain the injected clock evaluation before demand and probe setup.
     this.now()
-    const limit = demand.highDemand ? 768 * 1024 : 384 * 1024
+    const limit = healthProbeLimit(demand)
     const controller = new AbortController()
     const cancel = (): void => controller.abort(round.signal.reason)
     round.signal.addEventListener('abort', cancel, { once: true })

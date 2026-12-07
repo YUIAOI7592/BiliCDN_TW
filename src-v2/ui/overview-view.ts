@@ -6,7 +6,13 @@ import {
 } from './control-contracts.ts'
 import { createButton } from './elements.ts'
 import { describeStatus } from './status-summary.ts'
-import { monitorPlaybackLabel, measurementLabel, startupLabel, plain } from './labels.ts'
+import {
+  monitorPlaybackLabel,
+  measurementLabel,
+  startupLabel,
+  plain,
+  earlyRetryLabels,
+} from './labels.ts'
 import { overviewPresentation } from './overview-presentation.ts'
 function text(tag: string, className: string, value = ''): HTMLElement {
   const node = document.createElement(tag)
@@ -120,14 +126,8 @@ export function renderOverview(
         ? '關閉'
         : model.earlyRetry
           ? plain(model.earlyRetry.state, {
+              ...earlyRetryLabels,
               idle: '等待資格',
-              waiting: '觀察中',
-              armed: '已要求原生逾時',
-              timedout: '已觀察原生逾時',
-              claimed: '網站重試已配對',
-              dispatched: '網站已重試',
-              complete: '重試成功',
-              cancelled: '已撤銷',
               suspended: '本分頁已停止',
             }) +
             ' · ' +

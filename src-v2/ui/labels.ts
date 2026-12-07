@@ -8,6 +8,16 @@ export const plain = (
   return Object.hasOwn(labels, key) ? (labels[key] ?? fallback) : fallback
 }
 
+export const earlyRetryLabels = Object.freeze({
+  waiting: '觀察中',
+  armed: '已要求原生逾時',
+  timedout: '已觀察原生逾時',
+  claimed: '網站重試已配對',
+  dispatched: '網站已重試',
+  complete: '重試成功',
+  cancelled: '已撤銷',
+})
+
 export const routeLabel = (type: unknown): string =>
   plain(type, {
     'catalog-generated': '腳本挑選的 CDN',

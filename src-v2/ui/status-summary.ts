@@ -4,6 +4,7 @@ import { overviewPresentation } from './overview-presentation.ts'
 import { circuitPresentation } from './circuit-presentation.ts'
 import {
   plain,
+  earlyRetryLabels,
   routeLabel,
   monitorPlaybackLabel,
   recoveryLabel,
@@ -57,7 +58,7 @@ export function describeStatus(model: ControlCenterSnapshot, now: number): strin
   const hook = model.interception
   const retry = model.earlyRetry
   if (retry)
-    summary += `\n慢請求提前重試：${settings.earlyRetryEnabled ? '開啟' : '關閉'}｜${plain(retry.state, { idle: '尚未開始', waiting: '觀察中', armed: '已要求原生逾時', timedout: '已觀察原生逾時', claimed: '網站重試已配對', dispatched: '網站已重試', complete: '重試成功', cancelled: '已撤銷', suspended: '本分頁已停止提前重試' })}｜本分頁已嘗試 ${retry.attempts} 次`
+    summary += `\n慢請求提前重試：${settings.earlyRetryEnabled ? '開啟' : '關閉'}｜${plain(retry.state, { ...earlyRetryLabels, idle: '尚未開始', suspended: '本分頁已停止提前重試' })}｜本分頁已嘗試 ${retry.attempts} 次`
   if (hook.lastApiEndpoint)
     summary += `\n播放入口：${plain(hook.lastApiEndpoint.kind, { playurl: '一般播放資料', 'ogv-playview': 'OGV 正片', 'ogv-precheck': 'OGV 片頭檢查（原文傳遞）' })}`
   summary += `\n請求攔截：${plain(hook.hookState, { installed: '運作中', degraded: '部分失效', failed: '無法啟用', 'not-installed': '未啟用' })}｜腳本看到 ${Number(hook.enteredFetch) + Number(hook.enteredXhr)} 筆請求，其中 ${hook.mediaRecognized} 筆像是影音請求；交給瀏覽器 ${hook.nativeCalled} 筆，看到回應 ${hook.responseObserved} 筆`

@@ -8,6 +8,9 @@ import { orderCapacityRows, type ComparedCapacity } from '../../domain/route-cap
 import type { CompletionBudget } from '../../domain/route-completion.ts'
 import type { AppliedRouteDecision, StartupCandidate } from '../routing/route-contracts.ts'
 import type { RangeProbeResult } from './measurement-contracts.ts'
+
+export const STARTUP_CACHED_REACHABILITY_BYTES = 16 * 1024
+
 export interface ProbeResult {
   readonly timingBasis?: TimingBasis
   readonly speedEligible?: boolean
@@ -32,7 +35,9 @@ export function probeResultUsable(candidate: StartupCandidate, result: RangeProb
     (candidate.cachedSafeMbps !== null ||
       (result.elapsedMs > 0 && result.speedEligible !== false)) &&
     result.payloadValid !== false &&
-    (candidate.cachedSafeMbps !== null ? result.bytes >= 16 * 1024 : result.bytes >= 64 * 1024)
+    (candidate.cachedSafeMbps !== null
+      ? result.bytes >= STARTUP_CACHED_REACHABILITY_BYTES
+      : result.bytes >= 64 * 1024)
   )
 }
 export function evaluatedProbeResult(

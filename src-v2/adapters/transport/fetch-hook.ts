@@ -9,8 +9,65 @@ import {
 import { classifyPlayurlApi } from '../../domain/catalog.ts'
 import { isHttpDnsUrl } from '../../domain/url-policy.ts'
 import { type FailureKind } from '../../domain/evidence-model.ts'
+import { type GenerationId } from '../../domain/model.ts'
+import { type PlayurlEndpointKind, type PlayurlRequestContext } from '../../domain/playurl-model.ts'
 import { type RequestContext } from '../../domain/transport-model.ts'
 import { type HookInstallation } from './transport-ports.ts'
+
+function rebuildResponse(response: Response, body: BodyInit): Response {
+  return copyResponseSurface(
+    new Response(body, {
+      status: response.status,
+      statusText: response.statusText,
+      headers: response.headers,
+    }),
+    response,
+  )
+}
+
+function rewritePlayurlBody(
+  context: TransportContext,
+  response: Response,
+  text: string,
+  request: {
+    readonly endpoint: PlayurlEndpointKind
+    readonly generation: GenerationId
+    readonly responseKey: string
+    readonly requestContext: PlayurlRequestContext
+  },
+  catalogOnly: () => boolean,
+  blocked: () => Response,
+): Response {
+  if (context.settings.get().disabled) {
+    context.notePlayurl('fetch', response.status, rejectedPlayurl('inactive'), request.endpoint)
+    return rebuildResponse(response, text)
+  }
+  try {
+    const payload: unknown = JSON.parse(text)
+    const result =
+      context.session.isGeneration(request.generation) && !context.settings.get().disabled
+        ? context.playurl.transform(
+            payload,
+            'trusted-api',
+            request.responseKey,
+            request.requestContext,
+          )
+        : rejectedPlayurl('inactive')
+    context.notePlayurl('fetch', response.status, result, request.endpoint)
+    if (catalogOnly() && !result.accepted) return blocked()
+    text = JSON.stringify(payload)
+  } catch {
+    context.notePlayurl(
+      'fetch',
+      response.status,
+      rejectedPlayurl('malformed-payload'),
+      request.endpoint,
+    )
+    if (catalogOnly()) return blocked()
+  }
+  return rebuildResponse(response, text)
+}
+
 export class FetchHookAdapter {
   constructor(private readonly context: TransportContext) {}
   install(): HookInstallation | null {
@@ -86,37 +143,13 @@ export class FetchHookAdapter {
         } catch {
           return unreadable()
         }
-        if (self.settings.get().disabled) {
-          self.notePlayurl('fetch', response.status, rejectedPlayurl('inactive'), endpoint)
-          return copyResponseSurface(
-            new Response(text, {
-              status: response.status,
-              statusText: response.statusText,
-              headers: response.headers,
-            }),
-            response,
-          )
-        }
-        try {
-          const payload: unknown = JSON.parse(text)
-          const result =
-            self.session.isGeneration(generation) && !self.settings.get().disabled
-              ? self.playurl.transform(payload, 'trusted-api', responseKey, requestContext)
-              : rejectedPlayurl('inactive')
-          self.notePlayurl('fetch', response.status, result, endpoint)
-          if (catalogOnly() && !result.accepted) return blocked()
-          text = JSON.stringify(payload)
-        } catch {
-          self.notePlayurl('fetch', response.status, rejectedPlayurl('malformed-payload'), endpoint)
-          if (catalogOnly()) return blocked()
-        }
-        return copyResponseSurface(
-          new Response(text, {
-            status: response.status,
-            statusText: response.statusText,
-            headers: response.headers,
-          }),
+        return rewritePlayurlBody(
+          self,
           response,
+          text,
+          { endpoint, generation, responseKey, requestContext },
+          catalogOnly,
+          blocked,
         )
       }
       const method = sourceRequest.method.toUpperCase()
@@ -266,14 +299,7 @@ export class FetchHookAdapter {
           await reader.cancel(reason)
         },
       })
-      return copyResponseSurface(
-        new Response(body, {
-          status: response.status,
-          statusText: response.statusText,
-          headers: response.headers,
-        }),
-        response,
-      )
+      return rebuildResponse(response, body)
     }
     try {
       unsafeWindow.fetch = wrapped
