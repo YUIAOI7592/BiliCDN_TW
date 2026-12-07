@@ -1,7 +1,7 @@
 import { existsSync, lstatSync, readFileSync, readdirSync, realpathSync } from 'node:fs'
 import { dirname, isAbsolute, relative, resolve, sep } from 'node:path'
-import { createHash } from 'node:crypto'
 import { execFileSync } from 'node:child_process'
+import { sha256 as digest } from '../lib/lib.mts'
 import { reportRuntimeInfo } from '../lib/toolchain.mts'
 import { ArchiveStorage, parseArchiveBundles, readArchivePax } from '../lib/archive-storage.mts'
 import type { ArchiveBundle } from '../lib/archive-storage.mts'
@@ -87,7 +87,6 @@ const rebuildableOutputs = new Set([
   'dist/build-manifest.json',
 ])
 const normalize = (value: string) => value.replaceAll('\r\n', '\n')
-const digest = (value: Uint8Array | string) => createHash('sha256').update(value).digest('hex')
 const message = (error: unknown) => (error instanceof Error ? error.message : String(error))
 function object(value: unknown): Record<string, unknown> {
   if (!value || typeof value !== 'object' || Array.isArray(value)) throw Error('Expected object')

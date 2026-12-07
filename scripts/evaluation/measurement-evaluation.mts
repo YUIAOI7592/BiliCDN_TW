@@ -1,5 +1,5 @@
-import { createHash } from 'node:crypto'
 import { build } from 'esbuild'
+import { sha256 } from '../lib/lib.mts'
 
 /** Reviewed synthetic numbers only: no browser capture, private file or remote input. */
 export async function evaluateMeasurement() {
@@ -112,7 +112,7 @@ export async function evaluateMeasurement() {
   })
   return {
     baselineRevision: '304c63196a2110943387848765cf5156a01af066',
-    inputSha256: createHash('sha256').update(JSON.stringify(inputs)).digest('hex'),
+    inputSha256: sha256(JSON.stringify(inputs)),
     scope:
       'Measurement arithmetic only; synthetic supplied service is not calibrated CDN capacity, Auto, decode throughput or causal switching benefit. No recovery or probe execution is simulated.',
     scenarios,

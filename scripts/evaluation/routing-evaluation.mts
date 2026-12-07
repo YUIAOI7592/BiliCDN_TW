@@ -1,6 +1,6 @@
 import { execFileSync } from 'node:child_process'
 import { reportRuntimeInfo } from '../lib/toolchain.mts'
-import { createHash } from 'node:crypto'
+import { sha256 } from '../lib/lib.mts'
 import { posix, resolve } from 'node:path'
 import { build } from 'esbuild'
 import { evaluateMeasurement } from './measurement-evaluation.mts'
@@ -232,7 +232,7 @@ export async function evaluateRouting() {
   })
   return {
     baselineRevision,
-    inputSha256: createHash('sha256').update(JSON.stringify(inputs)).digest('hex'),
+    inputSha256: sha256(JSON.stringify(inputs)),
     scope:
       'Frozen route/first-segment model; probe accounting uses the same worst-case caps. No recovery-controller or browser simulation; reloads are zero by construction. Unselected delivery is never treated as failure.',
     scenarios,

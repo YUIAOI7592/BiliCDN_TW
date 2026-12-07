@@ -1,5 +1,5 @@
-import { createHash } from 'node:crypto'
 import { FakeClock } from '../../../tests-v2/support/clock.ts'
+import { sha256 } from '../../lib/lib.mts'
 
 export type Version = '1.3.4' | '2.1.27'
 export type Rate = 1 | 2
@@ -56,8 +56,7 @@ export interface CaseResult {
   readonly calibration: readonly string[]
   readonly metrics: ReturnType<typeof comparisonMetrics>
 }
-export const sha256 = (data: string | Uint8Array): string =>
-  createHash('sha256').update(data).digest('hex')
+export { sha256 }
 export function checkSource(data: Uint8Array, bytes: number, hash: string): void {
   if (data.byteLength !== bytes || sha256(data) !== hash)
     throw Error('Immutable comparison input mismatch')

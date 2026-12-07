@@ -1,8 +1,7 @@
 import * as esbuild from 'esbuild'
-import { createHash } from 'node:crypto'
 import { mkdirSync, readFileSync, writeFileSync } from 'node:fs'
 import { resolve } from 'node:path'
-import { readRelease, readJson, isRecord } from './lib/lib.mts'
+import { readRelease, readJson, isRecord, sha256 } from './lib/lib.mts'
 import { reportRuntimeInfo } from './lib/toolchain.mts'
 
 const buildOptions = Object.freeze({
@@ -20,8 +19,6 @@ const buildOptions = Object.freeze({
   write: false,
 } satisfies esbuild.BuildOptions)
 
-const hash = (value: Parameters<ReturnType<typeof createHash>['update']>[0]) =>
-  createHash('sha256').update(value).digest('hex')
 export interface BuildOptions {
   write?: boolean
 }
@@ -84,8 +81,8 @@ export async function build({ write = true }: BuildOptions = {}) {
       esbuild: esbuild.version,
     },
     options: buildOptions,
-    sources: Object.fromEntries(inputs.map((path) => [path, hash(readFileSync(path))])),
-    userscriptSha256: hash(output),
+    sources: Object.fromEntries(inputs.map((path) => [path, sha256(readFileSync(path))])),
+    userscriptSha256: sha256(output),
   }
   if (write) {
     mkdirSync('dist', { recursive: true })

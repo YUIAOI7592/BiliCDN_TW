@@ -1,9 +1,14 @@
 import { findSourceMap } from 'node:module'
 import type { EventData } from 'node:test'
 import type { TestEvent } from 'node:test/reporters'
-import { type CaseRecord, type FailureRecord, type ReportLocation } from '../test.mts'
+import {
+  TEST_REPORT_VERSION,
+  type CaseRecord,
+  type FailureRecord,
+  type ReportLocation,
+} from './test-report.mts'
 import { isRecord } from '../lib/lib.mts'
-const REPORT_VERSION = 1
+
 function position(data: EventData.TestPass | EventData.TestFail): ReportLocation {
   const mapped =
     data.file && data.line
@@ -66,7 +71,7 @@ export default async function* report(events: AsyncIterable<TestEvent>): AsyncGe
   }
   if (!summary) throw Error('Missing final test:summary event')
   yield JSON.stringify({
-    version: REPORT_VERSION,
+    version: TEST_REPORT_VERSION,
     nodeVersion: process.versions.node,
     counts: summary.counts,
     durationMs: summary.duration_ms,

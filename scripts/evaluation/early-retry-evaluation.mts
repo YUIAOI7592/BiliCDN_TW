@@ -1,8 +1,8 @@
-import { createHash } from 'node:crypto'
 import { readFileSync } from 'node:fs'
 import { resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { build } from 'esbuild'
+import { sha256 } from '../lib/lib.mts'
 import { NODE_BUILD_TARGET, reportRuntimeInfo } from '../lib/toolchain.mts'
 
 interface EarlyRetryFacts {
@@ -136,7 +136,6 @@ export async function evaluateFrozenEarlyRetry() {
     normalCasesHaveNoUnnecessaryIntervention: normal.every((row) => !row.unnecessaryIntervention),
     noStallRegression: results.every((row) => row.candidateStallMs <= row.baselineStallMs),
   }
-  const sha256 = (value: string | Buffer) => createHash('sha256').update(value).digest('hex')
   return {
     schemaVersion: 1,
     evidence: 'offline-model-with-held-out-future-delivery',

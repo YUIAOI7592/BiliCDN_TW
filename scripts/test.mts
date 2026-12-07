@@ -9,46 +9,26 @@ import { selection, parseArgs, UsageError } from './testing/test-registry.mts'
 import { supervise } from './testing/test-process.mts'
 import { validateTestDefinitions } from './testing/test-contracts.mts'
 import { validateBusinessContracts } from './testing/business-contracts.mts'
-import { isRecord, errorMessage } from './lib/lib.mts'
+import { errorMessage } from './lib/lib.mts'
 import { type ProcessResult } from './testing/test-process.mts'
 import { type TestSuite } from './testing/test-registry.mts'
+import {
+  assertReportShape,
+  jsonTestReporterArgs,
+  testCaseStatuses,
+  type TestReport,
+} from './testing/test-report.mts'
 import { assertRuntimeCapabilities, NODE_BUILD_TARGET, NODE_TEST_FLAGS } from './lib/toolchain.mts'
-export type CaseStatus = 'passed' | 'failed' | 'cancelled' | 'skipped' | 'todo'
-export interface ReportLocation {
-  file: string | null
-  line: number | null
-  column: number | null
-}
-export interface CaseRecord extends ReportLocation {
-  name: string
-  status: CaseStatus
-  kind: 'test' | 'suite'
-  durationMs: number
-}
-export interface FailureRecord extends ReportLocation {
-  name: string
-  message: string
-  stack: string
-}
-export interface TestCounts {
-  tests: number
-  passed: number
-  failed: number
-  cancelled: number
-  skipped: number
-  todo: number
-  suites: number
-  topLevel: number
-}
-export interface TestReport {
-  version: number
-  nodeVersion: string
-  durationMs: number
-  success: boolean
-  counts: TestCounts
-  cases: CaseRecord[]
-  failures: FailureRecord[]
-}
+
+export type {
+  CaseStatus,
+  ReportLocation,
+  CaseRecord,
+  FailureRecord,
+  TestCounts,
+  TestReport,
+} from './testing/test-report.mts'
+
 export interface SuiteResult {
   suite: string
   phase: 'build' | 'execute' | 'report'
@@ -76,79 +56,20 @@ export interface ValidationOptions {
 }
 const require = createRequire(import.meta.url)
 
-const countKeys = [
-  'tests',
-  'passed',
-  'failed',
-  'cancelled',
-  'skipped',
-  'todo',
-  'suites',
-  'topLevel',
-] as const
-const statusKeys = ['passed', 'failed', 'cancelled', 'skipped', 'todo'] as const
-function validCounts(value: unknown): value is TestCounts {
-  return (
-    isRecord(value) &&
-    countKeys.every(
-      (key) =>
-        typeof value[key] === 'number' && Number.isSafeInteger(value[key]) && value[key] >= 0,
-    )
-  )
-}
-function validLocation(row: Record<string, unknown>): boolean {
-  return (
-    (typeof row.file === 'string' || row.file === null) &&
-    (row.line === null ||
-      (typeof row.line === 'number' && Number.isSafeInteger(row.line) && row.line > 0)) &&
-    (row.column === null ||
-      (typeof row.column === 'number' && Number.isSafeInteger(row.column) && row.column > 0))
-  )
-}
-function validCase(value: unknown): value is CaseRecord {
-  return (
-    isRecord(value) &&
-    typeof value.name === 'string' &&
-    (value.kind === 'test' || value.kind === 'suite') &&
-    statusKeys.some((status) => value.status === status) &&
-    validLocation(value) &&
-    typeof value.durationMs === 'number' &&
-    Number.isFinite(value.durationMs) &&
-    value.durationMs >= 0
-  )
-}
-function validFailure(value: unknown): value is FailureRecord {
-  return (
-    isRecord(value) &&
-    typeof value.name === 'string' &&
-    validLocation(value) &&
-    typeof value.message === 'string' &&
-    typeof value.stack === 'string'
-  )
-}
-function assertReportShape(report: unknown): asserts report is TestReport {
-  if (
-    !isRecord(report) ||
-    report.version !== 1 ||
-    report.nodeVersion !== process.versions.node ||
-    typeof report.success !== 'boolean' ||
-    typeof report.durationMs !== 'number' ||
-    !Number.isFinite(report.durationMs) ||
-    report.durationMs < 0 ||
-    !Array.isArray(report.cases) ||
-    !Array.isArray(report.failures)
-  )
-    throw Error('Invalid structured test summary')
-  if (!validCounts(report.counts)) throw Error('Invalid case counts')
-  if (!report.cases.every(validCase)) throw Error('Invalid case records')
-  if (!report.failures.every(validFailure)) throw Error('Invalid failure records')
-}
 export function validateReport(
   report: unknown,
   processResult: Pick<ProcessResult, 'code'>,
   { filtered = false, name }: ValidationOptions = {},
 ): number {
   assertReportShape(report)
+  return validateReportOutcome(report, processResult, { filtered, name })
+}
+
+function validateReportOutcome(
+  report: TestReport,
+  processResult: Pick<ProcessResult, 'code'>,
+  { filtered = false, name }: ValidationOptions,
+): number {
   const counts = report.counts
   if (
     counts.tests !==
@@ -156,7 +77,7 @@ export function validateReport(
   )
     throw Error('Inconsistent case counts')
   const cases = report.cases.filter((row) => row.kind !== 'suite')
-  for (const key of statusKeys) {
+  for (const key of testCaseStatuses) {
     if (cases.filter((row) => row.status === key).length !== counts[key])
       throw Error('Case records and summary disagree')
   }
@@ -249,8 +170,7 @@ export async function executeSuites(
           ...NODE_TEST_FLAGS,
           '--test-reporter=spec',
           '--test-reporter-destination=stdout',
-          `--test-reporter=${pathToFileURL(resolve('scripts/testing/test-reporter.mts')).href}`,
-          `--test-reporter-destination=${summaryFile}`,
+          ...jsonTestReporterArgs(summaryFile),
         ]
         if (name !== undefined) args.push(`--test-name-pattern=${name}`)
         args.push(outfile)
@@ -268,7 +188,7 @@ export async function executeSuites(
         const report: unknown = JSON.parse(readFileSync(summaryFile, 'utf8'))
         assertReportShape(report)
         result.report = report
-        result.executed = validateReport(result.report, result.process, {
+        result.executed = validateReportOutcome(result.report, result.process, {
           filtered: name !== undefined,
           name,
         })

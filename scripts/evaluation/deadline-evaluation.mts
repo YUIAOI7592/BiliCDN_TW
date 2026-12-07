@@ -1,7 +1,7 @@
 import { execFileSync } from 'node:child_process'
-import { createHash } from 'node:crypto'
 import { posix } from 'node:path'
 import { build } from 'esbuild'
+import { sha256 } from '../lib/lib.mts'
 
 const baselineRevision = '304c63196a2110943387848765cf5156a01af066',
   now = 2_000_000_000_000
@@ -351,7 +351,7 @@ export async function evaluateDeadlines() {
   }
   return {
     baselineRevision,
-    inputSha256: createHash('sha256').update(JSON.stringify({ definitions, facts })).digest('hex'),
+    inputSha256: sha256(JSON.stringify({ definitions, facts })),
     scope:
       'Synthetic service traces; predictions only use samples completed before dispatch. Auto is an exogenous representation assumption, not a reconstruction or closed-loop calibration of website ABR. Probe partial download uses linear delivery under equal 3x256KiB caps; recovery not simulated, reload=0 by construction. Unknown service is never failure. No real-world benefit or quantile guarantee.',
     summary: { baseline: summary('baseline'), current: summary('current') },

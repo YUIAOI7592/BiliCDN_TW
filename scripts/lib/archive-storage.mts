@@ -10,6 +10,7 @@ import { dirname, isAbsolute, relative, resolve, sep } from 'node:path'
 import { createHash } from 'node:crypto'
 import { createGunzip } from 'node:zlib'
 import { pipeline } from 'node:stream/promises'
+import { sha256 } from './lib.mts'
 
 export interface StoredProof {
   bytes: number
@@ -25,7 +26,6 @@ export interface ArchiveBundle extends StoredProof {
   files: PackedFile[]
 }
 const key = (path: string) => path.normalize('NFC').toLowerCase()
-const hash = (bytes: Uint8Array) => createHash('sha256').update(bytes).digest('hex')
 export function archivePath(value: unknown): string {
   if (
     typeof value !== 'string' ||
@@ -236,7 +236,7 @@ export class ArchiveStorage {
     const packed = this.#proofs.get(key(path))
     if (packed) return packed
     const bytes = this.read(path)
-    return { bytes: bytes.length, sha256: hash(bytes) }
+    return { bytes: bytes.length, sha256: sha256(bytes) }
   }
   async physicalProof(path: string): Promise<StoredProof> {
     const packed = this.#proofs.get(key(path))

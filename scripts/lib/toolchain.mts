@@ -2,8 +2,9 @@ import { mkdtempSync, readFileSync, writeFileSync, rmSync, lstatSync, realpathSy
 import { resolve, join, basename, sep } from 'node:path'
 import { tmpdir } from 'node:os'
 import { findSourceMap } from 'node:module'
-import { fileURLToPath, pathToFileURL } from 'node:url'
+import { fileURLToPath } from 'node:url'
 import { supervise } from '../testing/test-process.mts'
+import { jsonTestReporterArgs, TEST_REPORT_VERSION } from '../testing/test-report.mts'
 import { isRecord } from './lib.mts'
 
 /** A conservative output syntax target, not an accepted-runtime version policy. */
@@ -42,7 +43,7 @@ export function validateRuntimeProbe(value: unknown, source: string): void {
   }
   if (
     !isRecord(value) ||
-    value.version !== 1 ||
+    value.version !== TEST_REPORT_VERSION ||
     value.nodeVersion !== process.versions.node ||
     value.success !== true ||
     typeof value.durationMs !== 'number' ||
@@ -109,12 +110,7 @@ export async function probeRuntime(executable = process.execPath): Promise<Runti
     )
     const result = await supervise(
       executable,
-      [
-        ...NODE_TEST_FLAGS,
-        `--test-reporter=${pathToFileURL(resolve('scripts/testing/test-reporter.mts')).href}`,
-        `--test-reporter-destination=${summary}`,
-        source,
-      ],
+      [...NODE_TEST_FLAGS, ...jsonTestReporterArgs(summary), source],
       { timeoutMs: 5000, maxBytes: 1024 * 1024 },
     )
     if (result.code !== 0 || result.signal || result.reason || result.error)

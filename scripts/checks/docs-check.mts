@@ -1,7 +1,7 @@
 import { existsSync, readdirSync, statSync, lstatSync } from 'node:fs'
 import { dirname, isAbsolute, relative, resolve, sep } from 'node:path'
-import { createHash } from 'node:crypto'
 import { execFileSync } from 'node:child_process'
+import { sha256 as digest } from '../lib/lib.mts'
 import { reportRuntimeInfo } from '../lib/toolchain.mts'
 import { unified } from 'unified'
 import remarkParse from 'remark-parse'
@@ -94,7 +94,6 @@ const kinds = [
 ]
 const maintained = new Set(['guide', 'navigation', 'status', 'verification', 'changelog'])
 const normalize = (value: string) => value.replaceAll('\r\n', '\n')
-const digest = (value: string | Uint8Array) => createHash('sha256').update(value).digest('hex')
 
 function object(value: unknown): Record<string, unknown> {
   if (!value || typeof value !== 'object' || Array.isArray(value)) throw Error('Expected object')
