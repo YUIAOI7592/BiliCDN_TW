@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Bilibili CDN 台灣優化
 // @namespace    BiliCDN_TW
-// @version      2.2.28
+// @version      2.3.0
 // @description  台灣 CDN 與播放整合：自動選路、香港節點、起播與健康量測、慢請求重試及三頁控制中心
 // @author       jiyunshi <chocosensei214@gmail.com>
 // @license      MIT
@@ -3276,6 +3276,38 @@
     }
   };
 
+  // src-v2/application/routing/pending-xhr-timeouts.ts
+  var TTL_MS2 = 3e3;
+  var MAX_RECORDS2 = 32;
+  var PendingXhrTimeouts = class {
+    static {
+      __name(this, "PendingXhrTimeouts");
+    }
+    #rows = /* @__PURE__ */ new Map();
+    get size() {
+      return this.#rows.size;
+    }
+    note(receipt, pending) {
+      this.#rows.set(receipt, pending);
+      if (this.#rows.size > MAX_RECORDS2) this.#rows.delete(this.#rows.keys().next().value);
+    }
+    delete(receipt) {
+      this.#rows.delete(receipt);
+    }
+    clear() {
+      this.#rows.clear();
+    }
+    avoided(identity, tick, isCurrent) {
+      const hosts = /* @__PURE__ */ new Set();
+      for (const [receipt, pending] of this.#rows) {
+        if (tick === null || tick < pending.startedTick || tick - pending.startedTick >= TTL_MS2 || !isCurrent(pending))
+          this.#rows.delete(receipt);
+        else if (pending.identity === identity) hosts.add(pending.host);
+      }
+      return hosts;
+    }
+  };
+
   // src-v2/application/routing/retry-permit-state.ts
   var RetryPermitState = class {
     static {
@@ -4126,8 +4158,6 @@
   __name(classifyTransportResult, "classifyTransportResult");
 
   // src-v2/application/routing/route-coordinator.ts
-  var PENDING_XHR_TIMEOUT_MS = 3e3;
-  var MAX_PENDING_XHR_TIMEOUTS = 32;
   var RouteCoordinator = class {
     constructor(clock, session, settings, restrictions, evidence, vault, ids) {
       this.clock = clock;
@@ -4178,7 +4208,7 @@
     #fallbacks = /* @__PURE__ */ new Map();
     #retryEvidence = new RetryEvidence();
     #retryPermits = new RetryPermitState();
-    #pendingXhrTimeouts = /* @__PURE__ */ new Map();
+    #pendingXhrTimeouts = new PendingXhrTimeouts();
     #audioRanges = new AudioRangeHistory();
     subscribe(listener) {
       this.#listeners.add(listener);
@@ -4762,7 +4792,7 @@
       if (bytes < 64 * 1024 || elapsedMs <= 0 || measurement?.speedEligible === false) return;
       if (this.isCatalogOnly() && candidate.type !== "catalog-generated") return;
       const context = candidate.context;
-      const valid = /* @__PURE__ */ __name(() => workCurrent() && context.generation === this.session.get().generation && context.epoch === this.session.get().epoch && !this.session.get().disabled && this.vault.isCurrentIdentity(context) && (!this.isCatalogOnly() || candidate.type === "catalog-generated"), "valid");
+      const valid = /* @__PURE__ */ __name(() => this.#measurementCurrent(context, workCurrent, () => candidate.type === "catalog-generated"), "valid");
       if (!valid()) return;
       await this.evidence.record(
         candidate.host,
@@ -5350,7 +5380,11 @@
       const context = applied.context;
       if (!context || applied.decision.action !== "rewrite") return false;
       if (this.isCatalogOnly() && applied.decision.routeType !== "catalog-generated") return false;
-      const valid = /* @__PURE__ */ __name(() => workCurrent() && context.generation === this.session.get().generation && context.epoch === this.session.get().epoch && !this.session.get().disabled && this.vault.isCurrentIdentity(context) && (!this.isCatalogOnly() || applied.decision.routeType === "catalog-generated"), "valid");
+      const valid = /* @__PURE__ */ __name(() => this.#measurementCurrent(
+        context,
+        workCurrent,
+        () => applied.decision.routeType === "catalog-generated"
+      ), "valid");
       if (!valid()) return false;
       if (failureKind === "native-invalid" && applied.decision.routeType === "native-signed") {
         this.vault.invalidate(context.representation, applied.decision.host);
@@ -5384,6 +5418,9 @@
           source: "current-probe"
         };
       return true;
+    }
+    #measurementCurrent(context, workCurrent, isCatalogSource) {
+      return workCurrent() && context.generation === this.session.get().generation && context.epoch === this.session.get().epoch && !this.session.get().disabled && this.vault.isCurrentIdentity(context) && (!this.isCatalogOnly() || isCatalogSource());
     }
     async observe(observation) {
       const receipt = this.#ownership.beginObservation(observation);
@@ -5539,25 +5576,20 @@
       const identity = this.vault.identity(owner.representation);
       if (!identity || identity.authorityRevision !== owner.authorityRevision || owner.routePolicyRevision !== this.#policyRevision || this.#ownership.selection?.revision !== owner.selectionRevision)
         return;
-      this.#pendingXhrTimeouts.set(receipt, {
+      this.#pendingXhrTimeouts.note(receipt, {
         identity,
         host,
         selectionRevision: owner.selectionRevision,
         policyRevision: owner.routePolicyRevision,
         startedTick
       });
-      if (this.#pendingXhrTimeouts.size > MAX_PENDING_XHR_TIMEOUTS)
-        this.#pendingXhrTimeouts.delete(this.#pendingXhrTimeouts.keys().next().value);
     }
     #pendingXhrTimeoutHosts(context) {
-      const hosts = /* @__PURE__ */ new Set();
-      const tick = this.#circuitTick();
-      for (const [receipt, pending] of this.#pendingXhrTimeouts) {
-        if (tick === null || tick < pending.startedTick || tick - pending.startedTick >= PENDING_XHR_TIMEOUT_MS || pending.policyRevision !== this.#policyRevision || pending.selectionRevision !== this.#ownership.selection?.revision || !this.vault.isCurrentIdentity(pending.identity))
-          this.#pendingXhrTimeouts.delete(receipt);
-        else if (pending.identity === context) hosts.add(pending.host);
-      }
-      return hosts;
+      return this.#pendingXhrTimeouts.avoided(
+        context,
+        this.#circuitTick(),
+        (pending) => pending.policyRevision === this.#policyRevision && pending.selectionRevision === this.#ownership.selection?.revision && this.vault.isCurrentIdentity(pending.identity)
+      );
     }
     #circuitTick() {
       return readMonotonic(() => this.clock.monotonicNow?.() ?? null);
@@ -6000,8 +6032,9 @@
   };
 
   // src-v2/application/measurement/startup-evaluation.ts
+  var STARTUP_CACHED_REACHABILITY_BYTES = 16 * 1024;
   function probeResultUsable(candidate, result) {
-    return result.directRange && Number.isSafeInteger(result.bytes) && Number.isFinite(result.elapsedMs) && (candidate.cachedSafeMbps !== null || result.elapsedMs > 0 && result.speedEligible !== false) && result.payloadValid !== false && (candidate.cachedSafeMbps !== null ? result.bytes >= 16 * 1024 : result.bytes >= 64 * 1024);
+    return result.directRange && Number.isSafeInteger(result.bytes) && Number.isFinite(result.elapsedMs) && (candidate.cachedSafeMbps !== null || result.elapsedMs > 0 && result.speedEligible !== false) && result.payloadValid !== false && (candidate.cachedSafeMbps !== null ? result.bytes >= STARTUP_CACHED_REACHABILITY_BYTES : result.bytes >= 64 * 1024);
   }
   __name(probeResultUsable, "probeResultUsable");
   function evaluatedProbeResult(candidate, result, rangeValid, metrics) {
@@ -6036,6 +6069,8 @@
   // src-v2/application/measurement/measurement-controller.ts
   var COOLDOWN_MS = 10 * 6e4;
   var TIMEOUT_MS = 3e3;
+  var healthProbeLimit = /* @__PURE__ */ __name((demand) => demand.highDemand ? 768 * 1024 : 384 * 1024, "healthProbeLimit");
+  var startupDemandRatio = /* @__PURE__ */ __name((safeMbps, demand) => safeMbps / (demand?.requiredMbps ?? Infinity), "startupDemandRatio");
   var nextCursor = /* @__PURE__ */ __name((cursor) => Number.isSafeInteger(cursor) && cursor >= 0 && cursor < Number.MAX_SAFE_INTEGER ? cursor + 1 : 0, "nextCursor");
   var cancellationReason = /* @__PURE__ */ __name((signal) => "reason" in signal ? signal.reason : new DOMException("Aborted", "AbortError"), "cancellationReason");
   var MeasurementController = class {
@@ -6313,7 +6348,7 @@
             this.#startupState = Object.freeze({
               ...this.#startupState
             });
-            if (result2.valid && (result2.safeMbps ?? 0) / (this.routes.startupDemand(candidate)?.requiredMbps ?? Infinity) >= ROUTE_HEADROOM && accepting())
+            if (result2.valid && startupDemandRatio(result2.safeMbps ?? 0, this.routes.startupDemand(candidate)) >= ROUTE_HEADROOM && accepting())
               finish("qualified-early");
             else if (--remaining === 0) finish("complete");
           },
@@ -6347,7 +6382,7 @@
         (result2) => result2.valid && result2.safeMbps !== null && this.routes.startupDemand(result2.candidate) !== null
       );
       const qualified = valid.filter(
-        (result2) => (result2.safeMbps ?? 0) / (this.routes.startupDemand(result2.candidate)?.requiredMbps ?? Infinity) >= ROUTE_HEADROOM
+        (result2) => startupDemandRatio(result2.safeMbps ?? 0, this.routes.startupDemand(result2.candidate)) >= ROUTE_HEADROOM
       );
       const budget = options.candidates[0] ? this.routes.completionBudget(
         options.candidates[0].context.representation,
@@ -6360,7 +6395,7 @@
           candidateOrder: options.candidates.indexOf(result2.candidate),
           capacityConfidence: result2.capacityConfidence,
           safeThroughputMbps: result2.safeMbps,
-          demandRatio: result2.safeMbps === null ? null : result2.safeMbps / (this.routes.startupDemand(result2.candidate)?.requiredMbps ?? Infinity),
+          demandRatio: result2.safeMbps === null ? null : startupDemandRatio(result2.safeMbps, this.routes.startupDemand(result2.candidate)),
           safePayloadMbps: result2.safePayloadMbps,
           predictionTtfbMs: result2.predictionTtfbMs
         })),
@@ -6417,7 +6452,7 @@
         }
     }
     async #probeStartup(candidate, demand, signal) {
-      const limit = candidate.cachedSafeMbps !== null ? 16 * 1024 : demand.highDemand ? 512 * 1024 : 256 * 1024;
+      const limit = candidate.cachedSafeMbps !== null ? STARTUP_CACHED_REACHABILITY_BYTES : demand.highDemand ? 512 * 1024 : 256 * 1024;
       const result = await this.probe.read({
         url: candidate.url,
         host: candidate.host,
@@ -6588,7 +6623,7 @@
         sizeKnown: totalBytes !== null,
         startByte: probeStartByte(
           totalBytes,
-          status.demand.highDemand ? 768 * 1024 : 384 * 1024,
+          healthProbeLimit(status.demand),
           totalBytes === null ? 0 : this.random()
         )
       } : null;
@@ -6648,7 +6683,7 @@
     }
     async #runCandidate(applied, demand, round, marker, range) {
       this.now();
-      const limit = demand.highDemand ? 768 * 1024 : 384 * 1024;
+      const limit = healthProbeLimit(demand);
       const controller = new AbortController();
       const cancel = /* @__PURE__ */ __name(() => controller.abort(round.signal.reason), "cancel");
       round.signal.addEventListener("abort", cancel, { once: true });
@@ -6779,6 +6814,105 @@
     return { next: stage, effects: [], reason: "illegal-event" };
   }
   __name(restoreTransition, "restoreTransition");
+
+  // src-v2/application/playback/recovery-restore.ts
+  function advanceRestore(plan, next) {
+    const transition = restoreTransition(plan.step.phase, "verified");
+    if (transition.reason !== "accepted" || transition.next !== next.phase) return false;
+    plan.step = next;
+    return true;
+  }
+  __name(advanceRestore, "advanceRestore");
+  function positionMatches(reading, now, plan) {
+    const anchor = plan?.step.phase === "rate" ? plan.step.positionBaseline : null;
+    return restorePositionMatches(reading, anchor, now);
+  }
+  __name(positionMatches, "positionMatches");
+  function advanceRestoreCommands(plan, player, {
+    ready,
+    restorePosition,
+    guard,
+    now,
+    savedRate
+  }) {
+    for (let step = 0; step < 2; step++) {
+      if (!ready()) return;
+      if (plan.step.phase !== "position" && plan.step.phase !== "rate") return;
+      if (!restorePosition() && plan.step.phase === "position") {
+        if (!advanceRestore(plan, { ...plan.step, phase: "rate", attempt: null })) return;
+      }
+      if (!plan.step.attempt) {
+        if (plan.step.phase === "rate" && plan.step.positionAttempt) {
+          const beforeRate = player.readRestore(plan.step.positionAttempt);
+          if (!beforeRate.owned || !positionMatches(beforeRate, now, plan) || !ready() || beforeRate.positionSec === null || beforeRate.rate === null || beforeRate.paused === null)
+            return;
+          plan.step.positionBaseline = {
+            positionSec: beforeRate.positionSec,
+            at: now(),
+            rate: beforeRate.rate,
+            paused: beforeRate.paused
+          };
+        }
+        plan.step.issuedAt = now();
+        plan.step.attempt = player.performRestore(
+          {
+            kind: plan.step.phase,
+            value: plan.step.phase === "position" ? plan.targetSec : savedRate,
+            at: plan.step.issuedAt
+          },
+          guard()
+        );
+        if (plan.step.phase === "position") plan.step.positionAttempt = plan.step.attempt;
+      }
+      if (!ready()) return;
+      let reading = player.readRestore(plan.step.attempt);
+      plan.channel = reading.channel;
+      plan.result = reading.status === "pending" ? "pending" : "unknown";
+      if (!reading.owned || !ready()) return;
+      const correct = /* @__PURE__ */ __name(() => plan.step.phase === "position" ? positionMatches(reading, now) : reading.rate === savedRate && reading.seeking === false && reading.positionSec !== null, "correct");
+      if (!correct()) {
+        if (reading.positionSec !== null && reading.rate !== null && reading.status !== "pending")
+          plan.result = "mismatch";
+        if (reading.channel === "native") {
+          plan.nativeUsed[plan.step.phase] = true;
+        }
+        const used = plan.nativeUsed[plan.step.phase];
+        const known = plan.step.phase === "position" ? restorePositionMismatch(reading, plan.targetSec, now) : reading.rate !== null && reading.rate !== savedRate;
+        if (!used && known && (plan.step.phase === "position" || positionMatches(reading, now, plan)) && reading.status !== "pending" && reading.seeking === false && reading.readyState !== null && reading.readyState >= 1 && now() - plan.step.issuedAt >= 1e3) {
+          plan.nativeUsed[plan.step.phase] = true;
+          if (!ready()) return;
+          player.correctRestore(plan.step.attempt);
+          if (!ready()) return;
+          reading = player.readRestore(plan.step.attempt);
+          plan.channel = reading.channel;
+        }
+        if (!reading.owned || !correct()) return;
+      }
+      plan.result = "verified";
+      if (plan.step.phase === "position") {
+        if (reading.positionSec === null || reading.rate === null || reading.paused === null) return;
+        plan.step.positionBaseline = {
+          positionSec: reading.positionSec,
+          at: now(),
+          rate: reading.rate,
+          paused: reading.paused
+        };
+        if (!advanceRestore(plan, { ...plan.step, phase: "rate", attempt: null })) return;
+        continue;
+      }
+      if (plan.step.positionAttempt && !positionMatches(player.readRestore(plan.step.positionAttempt), now, plan))
+        return;
+      if (reading.positionSec === null || reading.rate === null || reading.paused === null) return;
+      plan.step.positionBaseline = {
+        positionSec: reading.positionSec,
+        at: now(),
+        rate: reading.rate,
+        paused: reading.paused
+      };
+      return plan.step.attempt;
+    }
+  }
+  __name(advanceRestoreCommands, "advanceRestoreCommands");
 
   // src-v2/application/playback/recovery-controller.ts
   function restored(token) {
@@ -7187,16 +7321,6 @@
       }
       return true;
     }
-    #advanceRestore(plan, next) {
-      const transition = restoreTransition(plan.step.phase, "verified");
-      if (transition.reason !== "accepted" || transition.next !== next.phase) return false;
-      plan.step = next;
-      return true;
-    }
-    #positionMatches(reading, plan) {
-      const anchor = plan?.step.phase === "rate" ? plan.step.positionBaseline : null;
-      return restorePositionMatches(reading, anchor, () => this.now());
-    }
     #restore(token, snapshot) {
       if (!this.#restoreReady(token)) return;
       token.restore ??= {
@@ -7216,84 +7340,14 @@
       if (plan.step.phase === "progress" || plan.step.phase === "play") return;
       const valid = /* @__PURE__ */ __name(() => this.#token === token && this.isActive() && token.reload.phase === "submitted" && this.now() - token.reload.at < 15e3 && this.#owns(token, this.player.controls()), "valid");
       try {
-        for (let step = 0; step < 2; step++) {
-          if (!this.#restoreReady(token)) return;
-          if (plan.step.phase !== "position" && plan.step.phase !== "rate") return;
-          if (!token.restorePosition && plan.step.phase === "position") {
-            if (!this.#advanceRestore(plan, { ...plan.step, phase: "rate", attempt: null })) return;
-          }
-          if (!plan.step.attempt) {
-            if (plan.step.phase === "rate" && plan.step.positionAttempt) {
-              const beforeRate = this.player.readRestore(plan.step.positionAttempt);
-              if (!beforeRate.owned || !this.#positionMatches(beforeRate, plan) || !this.#restoreReady(token) || beforeRate.positionSec === null || beforeRate.rate === null || beforeRate.paused === null)
-                return;
-              plan.step.positionBaseline = {
-                positionSec: beforeRate.positionSec,
-                at: this.now(),
-                rate: beforeRate.rate,
-                paused: beforeRate.paused
-              };
-            }
-            plan.step.issuedAt = this.now();
-            plan.step.attempt = this.player.performRestore(
-              {
-                kind: plan.step.phase,
-                value: plan.step.phase === "position" ? plan.targetSec : token.savedRate,
-                at: plan.step.issuedAt
-              },
-              { reloadRevision: token.reload.revision ?? -1, valid, now: this.now }
-            );
-            if (plan.step.phase === "position") plan.step.positionAttempt = plan.step.attempt;
-          }
-          if (!this.#restoreReady(token)) return;
-          let reading = this.player.readRestore(plan.step.attempt);
-          plan.channel = reading.channel;
-          plan.result = reading.status === "pending" ? "pending" : "unknown";
-          if (!reading.owned || !this.#restoreReady(token)) return;
-          const correct = /* @__PURE__ */ __name(() => plan.step.phase === "position" ? this.#positionMatches(reading) : reading.rate === token.savedRate && reading.seeking === false && reading.positionSec !== null, "correct");
-          if (!correct()) {
-            if (reading.positionSec !== null && reading.rate !== null && reading.status !== "pending")
-              plan.result = "mismatch";
-            if (reading.channel === "native") {
-              plan.nativeUsed[plan.step.phase] = true;
-            }
-            const used = plan.nativeUsed[plan.step.phase];
-            const known = plan.step.phase === "position" ? restorePositionMismatch(reading, plan.targetSec, () => this.now()) : reading.rate !== null && reading.rate !== token.savedRate;
-            if (!used && known && (plan.step.phase === "position" || this.#positionMatches(reading, plan)) && reading.status !== "pending" && reading.seeking === false && reading.readyState !== null && reading.readyState >= 1 && this.now() - plan.step.issuedAt >= 1e3) {
-              plan.nativeUsed[plan.step.phase] = true;
-              if (!this.#restoreReady(token)) return;
-              this.player.correctRestore(plan.step.attempt);
-              if (!this.#restoreReady(token)) return;
-              reading = this.player.readRestore(plan.step.attempt);
-              plan.channel = reading.channel;
-            }
-            if (!reading.owned || !correct()) return;
-          }
-          plan.result = "verified";
-          if (plan.step.phase === "position") {
-            if (reading.positionSec === null || reading.rate === null || reading.paused === null)
-              return;
-            plan.step.positionBaseline = {
-              positionSec: reading.positionSec,
-              at: this.now(),
-              rate: reading.rate,
-              paused: reading.paused
-            };
-            if (!this.#advanceRestore(plan, { ...plan.step, phase: "rate", attempt: null })) return;
-            continue;
-          }
-          if (plan.step.positionAttempt && !this.#positionMatches(this.player.readRestore(plan.step.positionAttempt), plan))
-            return;
-          if (reading.positionSec === null || reading.rate === null || reading.paused === null) return;
-          plan.step.positionBaseline = {
-            positionSec: reading.positionSec,
-            at: this.now(),
-            rate: reading.rate,
-            paused: reading.paused
-          };
-          this.#resumeVerified(token, plan.step.attempt);
-          return;
-        }
+        const attempt = advanceRestoreCommands(plan, this.player, {
+          ready: /* @__PURE__ */ __name(() => this.#restoreReady(token), "ready"),
+          restorePosition: /* @__PURE__ */ __name(() => token.restorePosition, "restorePosition"),
+          guard: /* @__PURE__ */ __name(() => ({ reloadRevision: token.reload.revision ?? -1, valid, now: this.now }), "guard"),
+          now: /* @__PURE__ */ __name(() => this.now(), "now"),
+          savedRate: token.savedRate
+        });
+        if (attempt) this.#resumeVerified(token, attempt);
       } catch {
         if (this.#token === token) this.#finish("failed", "restore-threw");
       }
@@ -7304,7 +7358,7 @@
       if (!beforePlay.owned || beforePlay.positionSec === null || beforePlay.rate !== token.savedRate || beforePlay.paused === null || beforePlay.seeking !== false || !this.#restoreReady(token))
         return;
       const beforePosition = beforePlay.positionSec;
-      if (!this.#advanceRestore(token.restore, {
+      if (!advanceRestore(token.restore, {
         phase: "play",
         attempt: rateAttempt,
         issuedAt: token.restore.step.issuedAt
@@ -7339,7 +7393,7 @@
         const baseline = this.player.snapshot(), controls = this.player.controls();
         if (!playCurrent()) return;
         const restoredAt = this.now();
-        if (!this.#advanceRestore(token.restore, {
+        if (!advanceRestore(token.restore, {
           phase: "progress",
           attempt: rateAttempt,
           issuedAt: token.restore.step.issuedAt,
@@ -8264,11 +8318,356 @@
     };
   }, "observeMethod");
 
+  // src-v2/adapters/player/player-reload.ts
+  var PlayerReloadOwnership = class {
+    constructor(sources, environment, operations) {
+      this.sources = sources;
+      this.environment = environment;
+      this.operations = operations;
+    }
+    sources;
+    environment;
+    operations;
+    static {
+      __name(this, "PlayerReloadOwnership");
+    }
+    #revision = 0;
+    #coreRevision = 0;
+    #internalDepth = 0;
+    #core = null;
+    #awaitCore = false;
+    #owner = null;
+    get revision() {
+      return this.#revision;
+    }
+    get coreRevision() {
+      return this.#coreRevision;
+    }
+    get inCall() {
+      return this.#internalDepth > 0;
+    }
+    owner() {
+      return this.#owner;
+    }
+    observeCore(video, player, core, owner) {
+      if (owner) this.validate(video, player, core, owner);
+      else if (!this.#owner && !this.#awaitCore && core !== this.#core) this.#coreRevision = 0;
+      this.#core = core;
+    }
+    observeReplacementPlayback(readPaused) {
+      const owner = this.#owner;
+      if (owner?.replacement && !readPaused()) owner.stable = true;
+    }
+    resetCoreObservation() {
+      this.#awaitCore = false;
+      this.#coreRevision = 0;
+    }
+    clear() {
+      const owner = this.#owner;
+      this.#owner = null;
+      this.resetCoreObservation();
+      owner?.cancel();
+    }
+    validate(video, player, core, previous) {
+      const owner = this.#owner;
+      if (!owner || owner !== previous) return;
+      const valid = video === owner.video && player === owner.player && owner.revision === this.#revision && owner.lifecycle === this.sources.lifecycleKey() && owner.userRevision === this.operations.userRevision() && this.environment.isActuallyVisible();
+      if (this.#owner !== owner) return;
+      if (!valid) {
+        this.clear();
+        return;
+      }
+      if (owner.replacement) {
+        if (core !== owner.replacement) this.clear();
+        return;
+      }
+      if (!core) {
+        owner.sawNull = true;
+        return;
+      }
+      if (core === owner.sourceCore) {
+        if (owner.sawNull) this.clear();
+        return;
+      }
+      owner.replacement = core;
+      this.#coreRevision = owner.revision;
+      this.#awaitCore = false;
+    }
+    ownedReload(revision2) {
+      const owner = this.#owner;
+      if (!owner || owner.revision !== revision2) return false;
+      this.validate(
+        this.sources.video(),
+        this.sources.player(),
+        safeCall(owner.player, "__core"),
+        owner
+      );
+      return this.#owner === owner;
+    }
+    prepareReload() {
+      const userRevision = this.operations.userRevision(), beforeRevision = this.#revision, seekRevision = this.operations.seekRevision(), controlRevision = this.operations.controlRevision();
+      const player = this.sources.player(), video = this.sources.video(), lifecycle = this.sources.lifecycleKey();
+      const sourceCore = safeCall(player, "__core"), reload = player?.reload;
+      if (!player || typeof reload !== "function") return null;
+      let dispatched = false;
+      const revisionsMatch = /* @__PURE__ */ __name(() => userRevision === this.operations.userRevision() && beforeRevision === this.#revision && seekRevision === this.operations.seekRevision() && controlRevision === this.operations.controlRevision(), "revisionsMatch");
+      const valid = /* @__PURE__ */ __name(() => {
+        if (dispatched || !revisionsMatch()) return false;
+        const currentPlayer = this.sources.player(), currentVideo = this.sources.video(), currentCore = safeCall(player, "__core");
+        const visible = this.environment.isActuallyVisible(), currentLifecycle = this.sources.lifecycleKey();
+        if (userRevision !== this.operations.userRevision() || beforeRevision !== this.#revision || currentPlayer !== player || currentVideo !== video || currentCore !== sourceCore || currentLifecycle !== lifecycle || !visible)
+          return false;
+        return revisionsMatch();
+      }, "valid");
+      if (!valid()) throw new Error("player.reload ownership ended");
+      return Object.freeze({
+        valid,
+        dispatch: /* @__PURE__ */ __name((commit) => {
+          if (!valid() || !commit() || !revisionsMatch())
+            throw new Error("player.reload ownership ended");
+          dispatched = true;
+          this.operations.clearKeyboardPlayback();
+          this.clear();
+          this.#core = sourceCore;
+          const revision2 = ++this.#revision;
+          const owner = video ? {
+            revision: revision2,
+            video,
+            player,
+            lifecycle,
+            userRevision,
+            sourceCore: this.#core,
+            replacement: null,
+            sawNull: false,
+            stable: false,
+            cancel: /* @__PURE__ */ __name(() => void 0, "cancel")
+          } : null;
+          this.#owner = owner;
+          this.#awaitCore = owner !== null;
+          if (owner)
+            owner.cancel = this.environment.scheduler.timeout(() => {
+              if (this.#owner === owner) this.clear();
+            }, 15e3);
+          if (this.#owner !== owner || this.#revision !== revision2 || this.operations.seekRevision() !== seekRevision || this.operations.controlRevision() !== controlRevision || this.operations.userRevision() !== userRevision) {
+            if (this.#owner === owner) this.clear();
+            throw new Error("player.reload ownership ended");
+          }
+          this.#internalDepth++;
+          const beforePosition = this.operations.nativePositionBaseline();
+          try {
+            const result = Reflect.apply(reload, player, []);
+            if (result && (typeof result === "object" || typeof result === "function"))
+              void Promise.resolve(result).catch(() => {
+                if (this.#owner === owner) this.clear();
+              });
+            return result;
+          } catch (error) {
+            if (this.#owner === owner) this.clear();
+            throw error;
+          } finally {
+            try {
+              if (video && this.#owner === owner)
+                this.operations.observeNativePosition(video, player, beforePosition);
+            } catch {
+              if (this.#owner === owner) this.operations.positionUncertain();
+            } finally {
+              this.#internalDepth--;
+            }
+          }
+        }, "dispatch")
+      });
+    }
+  };
+
+  // src-v2/adapters/player/player-restore.ts
+  var PlayerRestoreCommands = class {
+    constructor(operations) {
+      this.operations = operations;
+    }
+    operations;
+    static {
+      __name(this, "PlayerRestoreCommands");
+    }
+    #position = null;
+    #rate = null;
+    reset() {
+      this.#position = null;
+      this.#rate = null;
+    }
+    #restoreRecord(attempt) {
+      const record = attempt.kind === "position" ? this.#position : this.#rate;
+      return record?.attempt.proof === attempt.proof ? record : null;
+    }
+    #restoreCurrent(record, policy = true) {
+      return this.#restoreRecord(record.attempt) === record && (!policy || record.guard.valid()) && this.operations.ownedReload(record.guard.reloadRevision) && record.localCurrent() && this.#restoreRecord(record.attempt) === record;
+    }
+    #settleRestore(attempt, rejected) {
+      const record = this.#restoreRecord(attempt);
+      if (record && this.#restoreCurrent(record, false))
+        record.status = rejected ? "rejected" : "settled";
+    }
+    pendingSeek(position) {
+      const record = this.#position;
+      return !!record && (record.inCall || record.status === "pending") && (position === record.originPosition || position === record.command.value) && this.#restoreCurrent(record, false);
+    }
+    #watchRestoreResult(attempt, result) {
+      const record = this.#restoreRecord(attempt);
+      if (!record) return;
+      if (result !== null && (typeof result === "object" || typeof result === "function")) {
+        record.status = "pending";
+        void Promise.resolve(result).then(
+          () => this.#settleRestore(attempt, false),
+          () => this.#settleRestore(attempt, true)
+        );
+      }
+    }
+    performRestore(command, guard) {
+      if (!Number.isFinite(command.value) || command.value < 0 || command.kind === "rate" && command.value === 0 || !Number.isFinite(command.at))
+        throw Error("invalid restore command");
+      const attempt = Object.freeze({ kind: command.kind, proof: Object.freeze({}) });
+      const origin = this.operations.video()?.currentTime;
+      const record = {
+        command: Object.freeze({ ...command }),
+        guard,
+        attempt,
+        localCurrent: this.operations.currentWriteGuard(),
+        channel: "none",
+        status: "settled",
+        landing: null,
+        originPosition: typeof origin === "number" && Number.isFinite(origin) ? origin : null,
+        inCall: true
+      };
+      if (command.kind === "position") this.#position = record;
+      else this.#rate = record;
+      const current = /* @__PURE__ */ __name(() => this.#restoreCurrent(record), "current");
+      let applied;
+      try {
+        applied = command.kind === "position" ? this.operations.seek(command.value, current) : this.operations.setRate(command.value, current);
+      } catch {
+        record.channel = "sdk";
+        record.status = "rejected";
+        return attempt;
+      } finally {
+        record.inCall = false;
+      }
+      if (this.#restoreRecord(attempt) === record) {
+        record.channel = applied.channel;
+        this.#watchRestoreResult(attempt, applied.result);
+      }
+      return attempt;
+    }
+    noteLanding() {
+      const record = this.#position;
+      if (!record || record.landing || !this.#restoreCurrent(record, false)) return;
+      try {
+        const video = this.operations.video(), at = record.guard.now();
+        if (!video) return;
+        const positionSec = video.currentTime;
+        if (video.seeking || video.readyState < 1 || !Number.isFinite(positionSec) || !Number.isFinite(at) || Math.abs(positionSec - record.command.value) > 1)
+          return;
+        if (this.#restoreCurrent(record, false)) record.landing = Object.freeze({ positionSec, at });
+      } catch {
+      }
+    }
+    readRestore(attempt, mode = "command") {
+      const unknown = /* @__PURE__ */ __name(() => ({
+        owned: false,
+        channel: "none",
+        status: "settled",
+        positionSec: null,
+        rate: null,
+        paused: null,
+        seeking: null,
+        readyState: null,
+        landing: null
+      }), "unknown");
+      const record = this.#restoreRecord(attempt);
+      if (!record) return unknown();
+      const current = /* @__PURE__ */ __name(() => mode === "progress" ? this.#restoreRecord(attempt) === record && record.localCurrent() && this.#restoreRecord(attempt) === record : this.#restoreCurrent(record), "current");
+      if (!current()) return unknown();
+      try {
+        this.noteLanding();
+        const video = this.operations.video();
+        if (!video) return unknown();
+        const position = video.currentTime, rate = video.playbackRate, paused = video.paused, seeking = video.seeking, ready = video.readyState;
+        if (!current()) return unknown();
+        return Object.freeze({
+          owned: true,
+          channel: record.channel,
+          status: record.status,
+          positionSec: typeof position === "number" && Number.isFinite(position) && position >= 0 ? position : null,
+          rate: typeof rate === "number" && Number.isFinite(rate) && rate > 0 ? rate : null,
+          paused: typeof paused === "boolean" ? paused : null,
+          seeking: typeof seeking === "boolean" ? seeking : null,
+          readyState: Number.isInteger(ready) && ready >= 0 && ready <= 4 ? ready : null,
+          landing: record.landing ? Object.freeze({ ...record.landing }) : null
+        });
+      } catch {
+        return {
+          ...unknown(),
+          owned: current(),
+          channel: record.channel,
+          status: record.status
+        };
+      }
+    }
+    correctRestore(attempt) {
+      const record = this.#restoreRecord(attempt);
+      if (!record || record.channel === "native" || record.status === "pending" || record.guard.now() - record.command.at < 1e3 || !this.#restoreCurrent(record))
+        return;
+      const video = this.operations.video();
+      if (!video || video.seeking || video.readyState < 1 || !this.#restoreCurrent(record)) return;
+      record.channel = "native";
+      record.status = "settled";
+      if (record.command.kind === "position") {
+        record.landing = null;
+        this.operations.correctPosition(
+          video,
+          record.command.value,
+          () => this.#restoreCurrent(record)
+        );
+      } else {
+        try {
+          if (this.#restoreCurrent(record)) video.playbackRate = record.command.value;
+        } catch {
+        }
+      }
+    }
+  };
+
   // src-v2/adapters/player/player-controls.ts
   var PlayerControlObserver = class {
     constructor(sources, environment) {
       this.sources = sources;
       this.environment = environment;
+      this.#reload = new PlayerReloadOwnership(sources, environment, {
+        userRevision: /* @__PURE__ */ __name(() => this.#userRevision, "userRevision"),
+        seekRevision: /* @__PURE__ */ __name(() => this.#seek.revision, "seekRevision"),
+        controlRevision: /* @__PURE__ */ __name(() => this.#controlRevision, "controlRevision"),
+        clearKeyboardPlayback: /* @__PURE__ */ __name(() => this.#clearKeyboardPlayback(), "clearKeyboardPlayback"),
+        nativePositionBaseline: /* @__PURE__ */ __name(() => this.#seek.nativePosition, "nativePositionBaseline"),
+        observeNativePosition: /* @__PURE__ */ __name((video, player, before) => this.#observeNativePosition(video, player, this.#seek.nativePosition === before), "observeNativePosition"),
+        positionUncertain: /* @__PURE__ */ __name(() => {
+          this.#seek.revision++;
+        }, "positionUncertain")
+      });
+      this.#restores = new PlayerRestoreCommands({
+        video: /* @__PURE__ */ __name(() => this.sources.video(), "video"),
+        currentWriteGuard: /* @__PURE__ */ __name(() => this.#nativeWriteGuard(() => true), "currentWriteGuard"),
+        ownedReload: /* @__PURE__ */ __name((revision2) => this.ownedReload(revision2), "ownedReload"),
+        seek: /* @__PURE__ */ __name((value, current) => this.#seekCommand(value, current), "seek"),
+        setRate: /* @__PURE__ */ __name((value, current) => this.#rateCommand(value, current, false), "setRate"),
+        correctPosition: /* @__PURE__ */ __name((video, value, current) => {
+          this.#seek.pending = value;
+          this.#seek.internalDepth++;
+          try {
+            if (current()) video.currentTime = value;
+          } catch {
+          } finally {
+            this.#seek.internalDepth--;
+          }
+        }, "correctPosition")
+      });
     }
     sources;
     environment;
@@ -8286,15 +8685,8 @@
       goal: null,
       nativePosition: null
     };
-    #reload = {
-      revision: 0,
-      coreRevision: 0,
-      internalDepth: 0,
-      core: null,
-      awaitCore: false,
-      owned: null
-    };
-    #restores = { position: null, rate: null };
+    #reload;
+    #restores;
     #objects = /* @__PURE__ */ new WeakMap();
     #objectSerial = 0;
     #userRevision = 0;
@@ -8342,7 +8734,7 @@
       }
     }
     controls() {
-      const reloadOwner = this.#reload.owned;
+      const reloadOwner = this.#reload.owner();
       const video = this.sources.video(), player = this.sources.player(), core = safeCall(player, "__core");
       if (video !== this.#controlVideo || player !== this.#seekOwner)
         this.#observeControls(video, player);
@@ -8352,7 +8744,7 @@
       if (video) this.#observeNativePosition(video, player);
       if (video?.seeking && Number.isFinite(video.currentTime) && video.currentTime !== this.#seek.targetSec) {
         this.#seek.targetSec = video.currentTime;
-        if (!this.#seek.internalDepth && this.#seek.pending !== video.currentTime && !this.#pendingRestoreSeek(video.currentTime))
+        if (!this.#seek.internalDepth && this.#seek.pending !== video.currentTime && !this.#restores.pendingSeek(video.currentTime))
           this.#seek.revision++;
       }
       const identity = /* @__PURE__ */ __name((object) => {
@@ -8364,10 +8756,7 @@
         }
         return id2;
       }, "identity");
-      if (reloadOwner) this.#validateOwnedReload(video, player, core, reloadOwner);
-      else if (!this.#reload.owned && !this.#reload.awaitCore && core !== this.#reload.core)
-        this.#reload.coreRevision = 0;
-      this.#reload.core = core;
+      this.#reload.observeCore(video, player, core, reloadOwner);
       return Object.freeze({
         mediaId: identity(video),
         coreId: identity(core),
@@ -8398,9 +8787,9 @@
     }
     #goalCurrent(goal) {
       const video = this.sources.video(), player = this.sources.player(), lifecycle = this.sources.lifecycleKey(), core = safeCall(player, "__core");
-      const reload = this.#reload.owned;
-      if (reload) this.#validateOwnedReload(video, player, core, reload);
-      return this.#seek.goal === goal && goal.video === video && goal.player === player && goal.lifecycle === lifecycle && goal.userRevision === this.#userRevision && this.environment.isActuallyVisible() && (core === goal.core || !!reload && this.#reload.owned === reload && (core === null || core === void 0 || core === reload.replacement)) && video === this.sources.video() && player === this.sources.player() && lifecycle === this.sources.lifecycleKey() && this.#seek.goal === goal && goal.userRevision === this.#userRevision;
+      const reload = this.#reload.owner();
+      if (reload) this.#reload.validate(video, player, core, reload);
+      return this.#seek.goal === goal && goal.video === video && goal.player === player && goal.lifecycle === lifecycle && goal.userRevision === this.#userRevision && this.environment.isActuallyVisible() && (core === goal.core || !!reload && this.#reload.owner() === reload && (core === null || core === void 0 || core === reload.replacement)) && video === this.sources.video() && player === this.sources.player() && lifecycle === this.sources.lifecycleKey() && this.#seek.goal === goal && goal.userRevision === this.#userRevision;
     }
     #setGoal(video, position) {
       if (!Number.isFinite(position)) return;
@@ -8431,8 +8820,8 @@
         this.#setGoal(video, position);
     }
     #initializationSeek(position) {
-      const goal = this.#seek.goal, reload = this.#reload.owned;
-      if (!goal || goal.completed || !Number.isFinite(position) || !reload || reload.stable || goal.initialization || !this.#goalCurrent(goal) || !this.#reload.internalDepth && !reload.replacement)
+      const goal = this.#seek.goal, reload = this.#reload.owner();
+      if (!goal || goal.completed || !Number.isFinite(position) || !reload || reload.stable || goal.initialization || !this.#goalCurrent(goal) || !this.#reload.inCall && !reload.replacement)
         return false;
       goal.initialization = { revision: reload.revision, seekRevision: this.#seek.revision, position };
       goal.baseline = null;
@@ -8448,8 +8837,7 @@
       }
       if (goal.completed || video.readyState < 2 || video.seeking || video.ended || video.error)
         return;
-      const reload = this.#reload.owned;
-      if (reload?.replacement && !video.paused) reload.stable = true;
+      this.#reload.observeReplacementPlayback(() => video.paused);
       let frames = null;
       try {
         const value = video.getVideoPlaybackQuality?.().totalVideoFrames;
@@ -8488,11 +8876,11 @@
       this.#sampleGoal(video, position);
       if (!before || before.video !== video || before.player !== player || before.lifecycle !== lifecycle || readyState !== 0 || before.position === position)
         return;
-      const owner = this.#reload.owned;
-      const initialReloadZero = position === 0 && owner?.video === video && owner.player === player && owner.lifecycle === lifecycle && (knownReloadZero || this.#reload.internalDepth > 0 && before.readyState !== 0);
+      const owner = this.#reload.owner();
+      const initialReloadZero = position === 0 && owner?.video === video && owner.player === player && owner.lifecycle === lifecycle && (knownReloadZero || this.#reload.inCall && before.readyState !== 0);
       if (initialReloadZero) return;
       const goal = this.#seek.goal;
-      if (goal && position !== goal.position && !(position === 0 && before.readyState !== 0 && !this.#reload.owned) && position !== goal.initialization?.position)
+      if (goal && position !== goal.position && !(position === 0 && before.readyState !== 0 && !this.#reload.owner()) && position !== goal.initialization?.position)
         this.#seek.goal = null;
       const alreadyObserved = this.#seek.targetSec === position;
       this.#seek.targetSec = position;
@@ -8551,7 +8939,7 @@
         this.#seek.pointerRevision++;
         this.#clearKeyboardSeek();
         this.#clearKeyboardPlayback();
-        this.#clearOwnedReload();
+        this.#reload.clear();
         this.#seek.goal = null;
       }, "controlLoss");
       this.#inputs.trusted(window, "blur", (event) => {
@@ -8581,19 +8969,19 @@
     #bindMediaControls(video) {
       this.#inputs.listen(video, "seeking", () => {
         const position = Number.isFinite(video.currentTime) ? video.currentTime : null;
-        if (!this.#seek.internalDepth && position !== this.#seek.pending && !this.#pendingRestoreSeek(position))
+        if (!this.#seek.internalDepth && position !== this.#seek.pending && !this.#restores.pendingSeek(position))
           this.#seek.revision++;
         this.#seek.targetSec = position;
         this.#confirmKeyboardSeek();
         this.#pointerGoal(video);
         const goal = this.#seek.goal;
-        if (!this.#seek.internalDepth && !this.#pendingRestoreSeek(position) && goal && position !== goal.position && position !== goal.initialization?.position)
+        if (!this.#seek.internalDepth && !this.#restores.pendingSeek(position) && goal && position !== goal.position && position !== goal.initialization?.position)
           this.#seek.goal = null;
       });
       this.#inputs.listen(video, "seeked", () => {
         this.#seek.pending = null;
         this.#sampleGoal(video, video.currentTime);
-        this.#noteRestoreLanding();
+        this.#restores.noteLanding();
       });
     }
     #bindSdkControls(player) {
@@ -8601,9 +8989,9 @@
       const reload = player?.reload;
       if (player && typeof reload === "function") {
         const wrapped = /* @__PURE__ */ __name(function(...args) {
-          if (!observer.#reload.internalDepth) {
+          if (!observer.#reload.inCall) {
             observer.#seek.revision++;
-            observer.#clearOwnedReload();
+            observer.#reload.clear();
             observer.#seek.goal = null;
           }
           return Reflect.apply(reload, this, args);
@@ -8675,7 +9063,7 @@
         }
         const position = candidate.video.currentTime, seeking = candidate.video.seeking, readyState = candidate.video.readyState;
         const core = safeCall(candidate.player, "__core");
-        const actualSeek = seeking || readyState === 0 && core === candidate.core && !this.#reload.internalDepth;
+        const actualSeek = seeking || readyState === 0 && core === candidate.core && !this.#reload.inCall;
         if (this.#seek.keyboard !== candidate || candidate.revision !== this.#keyboardRevision) return;
         if (candidate.event.eventPhase === Event.NONE || candidate.video !== this.#controlVideo || candidate.player !== this.#seekOwner || candidate.video !== this.sources.video() || candidate.player !== this.sources.player() || candidate.lifecycle !== this.sources.lifecycleKey() || !this.environment.isActuallyVisible()) {
           if (this.#seek.keyboard === candidate) this.#clearKeyboardSeek();
@@ -8757,53 +9145,14 @@
       if (revision2 !== this.#userRevision) return false;
       this.#userRevision++;
       this.#invalidatePlayback();
-      this.#clearOwnedReload();
+      this.#reload.clear();
       if (valid && this.#seek.goal === goal) goal.userRevision = this.#userRevision;
       else this.#seek.goal = null;
       return true;
     }
-    #clearOwnedReload() {
-      const owner = this.#reload.owned;
-      this.#reload.owned = null;
-      this.#reload.awaitCore = false;
-      this.#reload.coreRevision = 0;
-      owner?.cancel();
-    }
-    #validateOwnedReload(video, player, core, owner) {
-      if (this.#reload.owned !== owner) return;
-      const valid = video === owner.video && player === owner.player && owner.revision === this.#reload.revision && owner.lifecycle === this.sources.lifecycleKey() && owner.userRevision === this.#userRevision && this.environment.isActuallyVisible();
-      if (this.#reload.owned !== owner) return;
-      if (!valid) {
-        this.#clearOwnedReload();
-        return;
-      }
-      if (owner.replacement) {
-        if (core !== owner.replacement) this.#clearOwnedReload();
-        return;
-      }
-      if (!core) {
-        owner.sawNull = true;
-        return;
-      }
-      if (core === owner.sourceCore) {
-        if (owner.sawNull) this.#clearOwnedReload();
-        return;
-      }
-      owner.replacement = core;
-      this.#reload.coreRevision = owner.revision;
-      this.#reload.awaitCore = false;
-    }
     ownedReload(revision2) {
       this.#confirmKeyboardPlayback();
-      const owner = this.#reload.owned;
-      if (!owner || owner.revision !== revision2) return false;
-      this.#validateOwnedReload(
-        this.sources.video(),
-        this.sources.player(),
-        safeCall(owner.player, "__core"),
-        owner
-      );
-      return this.#reload.owned === owner;
+      return this.#reload.ownedReload(revision2);
     }
     #validateDrag() {
       const drag = this.#seek.drag;
@@ -8816,15 +9165,14 @@
       }
     }
     #clearControls() {
-      this.#restores.position = null;
-      this.#restores.rate = null;
+      this.#restores.reset();
       this.#seek.goal = null;
       this.#controlRevision++;
       this.#seek.nativePosition = null;
       this.#clearKeyboardSeek();
       this.#clearKeyboardPlayback();
       this.#keyboardRevision++;
-      this.#clearOwnedReload();
+      this.#reload.clear();
       this.#inputs.clear();
       this.#controlVideo = null;
       this.#seekOwner = null;
@@ -8885,81 +9233,7 @@
       return prepared.dispatch(() => true);
     }
     prepareReload() {
-      const userRevision = this.#userRevision, beforeRevision = this.#reload.revision, seekRevision = this.#seek.revision, controlRevision = this.#controlRevision;
-      const player = this.sources.player(), video = this.sources.video(), lifecycle = this.sources.lifecycleKey();
-      const sourceCore = safeCall(player, "__core"), reload = player?.reload;
-      if (!player || typeof reload !== "function") return null;
-      let dispatched = false;
-      const revisionsMatch = /* @__PURE__ */ __name(() => userRevision === this.#userRevision && beforeRevision === this.#reload.revision && seekRevision === this.#seek.revision && controlRevision === this.#controlRevision, "revisionsMatch");
-      const valid = /* @__PURE__ */ __name(() => {
-        if (dispatched || !revisionsMatch()) return false;
-        const currentPlayer = this.sources.player(), currentVideo = this.sources.video(), currentCore = safeCall(player, "__core");
-        const visible = this.environment.isActuallyVisible(), currentLifecycle = this.sources.lifecycleKey();
-        if (userRevision !== this.#userRevision || beforeRevision !== this.#reload.revision || currentPlayer !== player || currentVideo !== video || currentCore !== sourceCore || currentLifecycle !== lifecycle || !visible)
-          return false;
-        return revisionsMatch();
-      }, "valid");
-      if (!valid()) throw new Error("player.reload ownership ended");
-      return Object.freeze({
-        valid,
-        dispatch: /* @__PURE__ */ __name((commit) => {
-          if (!valid() || !commit() || !revisionsMatch())
-            throw new Error("player.reload ownership ended");
-          dispatched = true;
-          this.#clearKeyboardPlayback();
-          this.#clearOwnedReload();
-          this.#reload.core = sourceCore;
-          const revision2 = ++this.#reload.revision;
-          const owner = video ? {
-            revision: revision2,
-            video,
-            player,
-            lifecycle,
-            userRevision,
-            sourceCore: this.#reload.core,
-            replacement: null,
-            sawNull: false,
-            stable: false,
-            cancel: /* @__PURE__ */ __name(() => void 0, "cancel")
-          } : null;
-          this.#reload.owned = owner;
-          this.#reload.awaitCore = owner !== null;
-          if (owner)
-            owner.cancel = this.environment.scheduler.timeout(() => {
-              if (this.#reload.owned === owner) this.#clearOwnedReload();
-            }, 15e3);
-          if (this.#reload.owned !== owner || this.#reload.revision !== revision2 || this.#seek.revision !== seekRevision || this.#controlRevision !== controlRevision || this.#userRevision !== userRevision) {
-            if (this.#reload.owned === owner) this.#clearOwnedReload();
-            throw new Error("player.reload ownership ended");
-          }
-          this.#reload.internalDepth++;
-          const beforePosition = this.#seek.nativePosition;
-          try {
-            const result = Reflect.apply(reload, player, []);
-            if (result && (typeof result === "object" || typeof result === "function"))
-              void Promise.resolve(result).catch(() => {
-                if (this.#reload.owned === owner) this.#clearOwnedReload();
-              });
-            return result;
-          } catch (error) {
-            if (this.#reload.owned === owner) this.#clearOwnedReload();
-            throw error;
-          } finally {
-            try {
-              if (video && this.#reload.owned === owner)
-                this.#observeNativePosition(
-                  video,
-                  player,
-                  this.#seek.nativePosition === beforePosition
-                );
-            } catch {
-              if (this.#reload.owned === owner) this.#seek.revision++;
-            } finally {
-              this.#reload.internalDepth--;
-            }
-          }
-        }, "dispatch")
-      });
+      return this.#reload.prepareReload();
     }
     #nativeWriteGuard(canCommit) {
       const revision2 = this.#controlRevision, user = this.#userRevision, seek = this.#seek.revision, reload = this.#reload.revision, video = this.sources.video(), player = this.sources.player(), lifecycle = this.sources.lifecycleKey(), core = safeCall(player, "__core");
@@ -9028,147 +9302,14 @@
       if (!current()) return { channel: "none", result: void 0 };
       return { channel: "sdk", result: Reflect.apply(method, player, [value]) };
     }
-    #restoreRecord(attempt) {
-      const record = attempt.kind === "position" ? this.#restores.position : this.#restores.rate;
-      return record?.attempt.proof === attempt.proof ? record : null;
-    }
-    #restoreCurrent(record, policy = true) {
-      return this.#restoreRecord(record.attempt) === record && (!policy || record.guard.valid()) && this.ownedReload(record.guard.reloadRevision) && record.localCurrent() && this.#restoreRecord(record.attempt) === record;
-    }
-    #settleRestore(attempt, rejected) {
-      const record = this.#restoreRecord(attempt);
-      if (record && this.#restoreCurrent(record, false))
-        record.status = rejected ? "rejected" : "settled";
-    }
-    #pendingRestoreSeek(position) {
-      const record = this.#restores.position;
-      return !!record && (record.inCall || record.status === "pending") && (position === record.originPosition || position === record.command.value) && this.#restoreCurrent(record, false);
-    }
-    #watchRestoreResult(attempt, result) {
-      const record = this.#restoreRecord(attempt);
-      if (!record) return;
-      if (result !== null && (typeof result === "object" || typeof result === "function")) {
-        record.status = "pending";
-        void Promise.resolve(result).then(
-          () => this.#settleRestore(attempt, false),
-          () => this.#settleRestore(attempt, true)
-        );
-      }
-    }
     performRestore(command, guard) {
-      if (!Number.isFinite(command.value) || command.value < 0 || command.kind === "rate" && command.value === 0 || !Number.isFinite(command.at))
-        throw Error("invalid restore command");
-      const attempt = Object.freeze({ kind: command.kind, proof: Object.freeze({}) });
-      const origin = this.sources.video()?.currentTime;
-      const record = {
-        command: Object.freeze({ ...command }),
-        guard,
-        attempt,
-        localCurrent: this.#nativeWriteGuard(() => true),
-        channel: "none",
-        status: "settled",
-        landing: null,
-        originPosition: typeof origin === "number" && Number.isFinite(origin) ? origin : null,
-        inCall: true
-      };
-      if (command.kind === "position") this.#restores.position = record;
-      else this.#restores.rate = record;
-      const current = /* @__PURE__ */ __name(() => this.#restoreCurrent(record), "current");
-      let applied;
-      try {
-        applied = command.kind === "position" ? this.#seekCommand(command.value, current) : this.#rateCommand(command.value, current, false);
-      } catch {
-        record.channel = "sdk";
-        record.status = "rejected";
-        return attempt;
-      } finally {
-        record.inCall = false;
-      }
-      if (this.#restoreRecord(attempt) === record) {
-        record.channel = applied.channel;
-        this.#watchRestoreResult(attempt, applied.result);
-      }
-      return attempt;
+      return this.#restores.performRestore(command, guard);
     }
-    #noteRestoreLanding() {
-      const record = this.#restores.position;
-      if (!record || record.landing || !this.#restoreCurrent(record, false)) return;
-      try {
-        const video = this.sources.video(), at = record.guard.now();
-        if (!video) return;
-        const positionSec = video.currentTime;
-        if (video.seeking || video.readyState < 1 || !Number.isFinite(positionSec) || !Number.isFinite(at) || Math.abs(positionSec - record.command.value) > 1)
-          return;
-        if (this.#restoreCurrent(record, false)) record.landing = Object.freeze({ positionSec, at });
-      } catch {
-      }
-    }
-    readRestore(attempt, mode = "command") {
-      const unknown = /* @__PURE__ */ __name(() => ({
-        owned: false,
-        channel: "none",
-        status: "settled",
-        positionSec: null,
-        rate: null,
-        paused: null,
-        seeking: null,
-        readyState: null,
-        landing: null
-      }), "unknown");
-      const record = this.#restoreRecord(attempt);
-      if (!record) return unknown();
-      const current = /* @__PURE__ */ __name(() => mode === "progress" ? this.#restoreRecord(attempt) === record && record.localCurrent() && this.#restoreRecord(attempt) === record : this.#restoreCurrent(record), "current");
-      if (!current()) return unknown();
-      try {
-        this.#noteRestoreLanding();
-        const video = this.sources.video();
-        if (!video) return unknown();
-        const position = video.currentTime, rate = video.playbackRate, paused = video.paused, seeking = video.seeking, ready = video.readyState;
-        if (!current()) return unknown();
-        return Object.freeze({
-          owned: true,
-          channel: record.channel,
-          status: record.status,
-          positionSec: typeof position === "number" && Number.isFinite(position) && position >= 0 ? position : null,
-          rate: typeof rate === "number" && Number.isFinite(rate) && rate > 0 ? rate : null,
-          paused: typeof paused === "boolean" ? paused : null,
-          seeking: typeof seeking === "boolean" ? seeking : null,
-          readyState: Number.isInteger(ready) && ready >= 0 && ready <= 4 ? ready : null,
-          landing: record.landing ? Object.freeze({ ...record.landing }) : null
-        });
-      } catch {
-        return {
-          ...unknown(),
-          owned: current(),
-          channel: record.channel,
-          status: record.status
-        };
-      }
+    readRestore(attempt, mode) {
+      return this.#restores.readRestore(attempt, mode);
     }
     correctRestore(attempt) {
-      const record = this.#restoreRecord(attempt);
-      if (!record || record.channel === "native" || record.status === "pending" || record.guard.now() - record.command.at < 1e3 || !this.#restoreCurrent(record))
-        return;
-      const video = this.sources.video();
-      if (!video || video.seeking || video.readyState < 1 || !this.#restoreCurrent(record)) return;
-      record.channel = "native";
-      record.status = "settled";
-      if (record.command.kind === "position") {
-        record.landing = null;
-        this.#seek.pending = record.command.value;
-        this.#seek.internalDepth++;
-        try {
-          if (this.#restoreCurrent(record)) video.currentTime = record.command.value;
-        } catch {
-        } finally {
-          this.#seek.internalDepth--;
-        }
-      } else {
-        try {
-          if (this.#restoreCurrent(record)) video.playbackRate = record.command.value;
-        } catch {
-        }
-      }
+      this.#restores.correctRestore(attempt);
     }
     play(canCommit = () => true) {
       this.#invalidatePlayback();
@@ -9182,8 +9323,7 @@
     reset() {
       this.#invalidatePlayback();
       this.#clearControls();
-      this.#reload.awaitCore = false;
-      this.#reload.coreRevision = 0;
+      this.#reload.resetCoreObservation();
       this.#seek.revision++;
       this.#userRevision++;
       this.#seek.targetSec = null;
@@ -9862,6 +10002,45 @@
   };
 
   // src-v2/adapters/transport/fetch-hook.ts
+  function rebuildResponse(response, body) {
+    return copyResponseSurface(
+      new Response(body, {
+        status: response.status,
+        statusText: response.statusText,
+        headers: response.headers
+      }),
+      response
+    );
+  }
+  __name(rebuildResponse, "rebuildResponse");
+  function rewritePlayurlBody(context, response, text3, request, catalogOnly, blocked) {
+    if (context.settings.get().disabled) {
+      context.notePlayurl("fetch", response.status, rejectedPlayurl("inactive"), request.endpoint);
+      return rebuildResponse(response, text3);
+    }
+    try {
+      const payload = JSON.parse(text3);
+      const result = context.session.isGeneration(request.generation) && !context.settings.get().disabled ? context.playurl.transform(
+        payload,
+        "trusted-api",
+        request.responseKey,
+        request.requestContext
+      ) : rejectedPlayurl("inactive");
+      context.notePlayurl("fetch", response.status, result, request.endpoint);
+      if (catalogOnly() && !result.accepted) return blocked();
+      text3 = JSON.stringify(payload);
+    } catch {
+      context.notePlayurl(
+        "fetch",
+        response.status,
+        rejectedPlayurl("malformed-payload"),
+        request.endpoint
+      );
+      if (catalogOnly()) return blocked();
+    }
+    return rebuildResponse(response, text3);
+  }
+  __name(rewritePlayurlBody, "rewritePlayurlBody");
   var FetchHookAdapter = class {
     constructor(context) {
       this.context = context;
@@ -9936,34 +10115,13 @@
           } catch {
             return unreadable();
           }
-          if (self.settings.get().disabled) {
-            self.notePlayurl("fetch", response2.status, rejectedPlayurl("inactive"), endpoint);
-            return copyResponseSurface(
-              new Response(text3, {
-                status: response2.status,
-                statusText: response2.statusText,
-                headers: response2.headers
-              }),
-              response2
-            );
-          }
-          try {
-            const payload = JSON.parse(text3);
-            const result = self.session.isGeneration(generation2) && !self.settings.get().disabled ? self.playurl.transform(payload, "trusted-api", responseKey, requestContext) : rejectedPlayurl("inactive");
-            self.notePlayurl("fetch", response2.status, result, endpoint);
-            if (catalogOnly() && !result.accepted) return blocked();
-            text3 = JSON.stringify(payload);
-          } catch {
-            self.notePlayurl("fetch", response2.status, rejectedPlayurl("malformed-payload"), endpoint);
-            if (catalogOnly()) return blocked();
-          }
-          return copyResponseSurface(
-            new Response(text3, {
-              status: response2.status,
-              statusText: response2.statusText,
-              headers: response2.headers
-            }),
-            response2
+          return rewritePlayurlBody(
+            self,
+            response2,
+            text3,
+            { endpoint, generation: generation2, responseKey, requestContext },
+            catalogOnly,
+            blocked
           );
         }
         const method = sourceRequest.method.toUpperCase();
@@ -10103,14 +10261,7 @@
             await reader.cancel(reason2);
           }
         });
-        return copyResponseSurface(
-          new Response(body, {
-            status: response.status,
-            statusText: response.statusText,
-            headers: response.headers
-          }),
-          response
-        );
+        return rebuildResponse(response, body);
       }, "wrapped");
       try {
         unsafeWindow.fetch = wrapped;
@@ -11714,6 +11865,15 @@ h2,h3,p{margin:0}h2{font-size:21px;font-weight:600}h3{font-size:15px;font-weight
     const key = String(value);
     return Object.hasOwn(labels, key) ? labels[key] ?? fallback : fallback;
   }, "plain");
+  var earlyRetryLabels = Object.freeze({
+    waiting: "觀察中",
+    armed: "已要求原生逾時",
+    timedout: "已觀察原生逾時",
+    claimed: "網站重試已配對",
+    dispatched: "網站已重試",
+    complete: "重試成功",
+    cancelled: "已撤銷"
+  });
   var routeLabel = /* @__PURE__ */ __name((type) => plain(type, {
     "catalog-generated": "腳本挑選的 CDN",
     "native-signed": "B 站提供的 CDN",
@@ -11989,7 +12149,7 @@ h2,h3,p{margin:0}h2{font-size:21px;font-weight:600}h3{font-size:15px;font-weight
     const retry = model.earlyRetry;
     if (retry)
       summary += `
-慢請求提前重試：${settings.earlyRetryEnabled ? "開啟" : "關閉"}｜${plain(retry.state, { idle: "尚未開始", waiting: "觀察中", armed: "已要求原生逾時", timedout: "已觀察原生逾時", claimed: "網站重試已配對", dispatched: "網站已重試", complete: "重試成功", cancelled: "已撤銷", suspended: "本分頁已停止提前重試" })}｜本分頁已嘗試 ${retry.attempts} 次`;
+慢請求提前重試：${settings.earlyRetryEnabled ? "開啟" : "關閉"}｜${plain(retry.state, { ...earlyRetryLabels, idle: "尚未開始", suspended: "本分頁已停止提前重試" })}｜本分頁已嘗試 ${retry.attempts} 次`;
     if (hook.lastApiEndpoint)
       summary += `
 播放入口：${plain(hook.lastApiEndpoint.kind, { playurl: "一般播放資料", "ogv-playview": "OGV 正片", "ogv-precheck": "OGV 片頭檢查（原文傳遞）" })}`;
@@ -12166,14 +12326,8 @@ ${label}備用路線：${row.plannedHost}｜${stage}` + (row.responseHost ? `｜
       const range = model.measurement.range;
       measurement.textContent = "健康探測：" + measurementLabel(model.measurement.state, model.measurement.reason) + (range ? " · " + (range.mode === "middle" ? "中段" : "首段") + " · " + (range.sizeKnown ? "大小已驗證" : "大小未知") : "");
       retry.textContent = "提前重試：" + (!model.settings.earlyRetryEnabled ? "關閉" : model.earlyRetry ? plain(model.earlyRetry.state, {
+        ...earlyRetryLabels,
         idle: "等待資格",
-        waiting: "觀察中",
-        armed: "已要求原生逾時",
-        timedout: "已觀察原生逾時",
-        claimed: "網站重試已配對",
-        dispatched: "網站已重試",
-        complete: "重試成功",
-        cancelled: "已撤銷",
         suspended: "本分頁已停止"
       }) + " · " + model.earlyRetry.attempts + " 次" : "尚未取得狀態");
     }, "refresh");

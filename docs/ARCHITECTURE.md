@@ -75,15 +75,17 @@ UI 寫入規則檢查點號呼叫的接收器名稱與列出的修改方法名�
 
 | 協調／所有者 | 獨立助手 | 保留權責 |
 | --- | --- | --- |
-| RouteCoordinator | routing/ 的 request-policy、候選／限制／播放器輸出、傳輸分類、私有 RequestOwnership／RetryPermitState／RetryEvidence、純 route-projection 與熔斷觀察 | 所有政策修訂、計畫、工作 ID、事件、等待後重新驗證、傳輸提交、親和與 Vault 登記 |
+| RouteCoordinator | routing/ 的 request-policy、候選／限制／播放器輸出、傳輸分類、私有 RequestOwnership／RetryPermitState／RetryEvidence／PendingXhrTimeouts、純 route-projection 與熔斷觀察 | 所有政策修訂、計畫、工作 ID、事件、等待後重新驗證、傳輸提交、親和與 Vault 登記 |
 | ControlCenter | ControlReadModelPort／labels／styles／elements／overview／settings views | 宿主／封閉 ShadowRoot、鍵盤／焦點、視圖版本與非同步命令 |
-| PlayerAdapter | media／sdk／input-bindings 與單一 PlayerControlObserver | 既有外部及測試覆寫介面；Observer 擁有操作修訂、可信目標及自有重載，私有 bindings 只管理註冊與按原順序清理 |
-| PlayerMonitor／RecoveryController | domain/playback-progress 的純控制身分、時間及影格比較 | Monitor 保有停滯段；Recovery 保有 token、額度、breaker、reload／restore；兩者各自保留資格、基準、計數與終止檢查順序 |
+| PlayerAdapter | media／sdk／input-bindings 與單一 PlayerControlObserver，Observer 使用私有 PlayerReloadOwnership／PlayerRestoreCommands | Observer 保有操作修訂、可信目標及觀察接線。私有助手分別管理自有重載與替換核心的證明，以及還原命令、回讀與落地紀錄。PlayerAdapter 保有既有呼叫與測試覆寫介面。 |
+| PlayerMonitor／RecoveryController | domain/playback-progress 的純控制身分、時間及影格比較，加上 Recovery 私有的 recovery-restore 位置／倍速步驟 | Monitor 保有停滯段。Recovery 持有 token、期限、額度、breaker、核心重載與還原計畫，並決定何時播放和確認進度。 |
 | XhrHookAdapter | xhr-values／xhr-dispatch／xhr-request／xhr-response | 唯一 metadata WeakMap、原生 getter／guards、send 派送、安裝與按所有權還原；dispatch 只處理本次原生準備，request 管理當筆終止，response 只轉換及快取當筆狀態 |
 
 助手沒有第二份 Native 授權索引或可獨立變更親和的能力。詳見 [v2.2.15 模組歸屬紀錄](../archive/retired/docs/MODULARIZATION_v2.2.15_2026-11-08.md)。
 
 RequestOwnership 集中請求身分、送出／選擇序號、表示確認進度及單次結果憑證；計畫修訂透過窄回呼在原讀取點取得，Session／Vault 與所有控制副作用仍由 Coordinator 操作。RetryPermitState 只保存一份 prepared／materialized 許可及選定目標，不讀取時鐘或判定資格；準備、物化與接受均由 Coordinator 在當次邊界重驗，原生接受後才提交親和。兩個助手只允許 Coordinator 匯入，不取得 Store、播放器或派送能力。
+
+PendingXhrTimeouts 由 Coordinator 私有持有，按單次請求憑證管理等待保存的影片 XHR 逾時。它使用傳入的單調時間與有效性查詢淘汰紀錄。原生逾時的接納資格、授權重查、改選與提交由 Coordinator 執行。
 
 ### 應用控制器
 
@@ -199,6 +201,8 @@ XHR 的 response／responseText 共用同一組文字轉換及快取助手，JSO
 
 Fetch 輸入與原生送出共用同一正規化 Request，保持單一讀取器。Fetch／XHR 只共用相同失敗分類與完成資料組裝；各自保有原生回應、重入、取消及重用規則，不建立通用傳輸框架。
 
+Fetch 在自己的適配器內同步處理已讀取的 playurl 文字，沿用該次請求的世代、序號及內容身分。需要建立替換回應時共用一個助手，沿用 HTTP 狀態、狀態文字、標頭及瀏覽器允許複製的回應屬性。無本文的原生放行、安全拒絕、串流讀取與取消仍由各自路徑處理。
+
 ## 量測與恢復
 
 主動工作只能由既有控制器啟動；健康探索不更換流暢播放的親和。
@@ -262,6 +266,8 @@ RouteCoordinator 私有管理影片／音訊各一個活躍窗口，每窗最多
 健康候選先選尚未被新版分頁共同認領的到期隔離版本；資格綁定主機、影音類別與 EvidenceStore 的熔斷控制戳記，同一版本只認領一次。成功、失敗或取消後都不追加專用重測，探測成功仍不提供觀察降級信用。此優先序須有新版協定、確認保存及真正共同鎖；共同協調能力不足、96 筆認領滿額、認領保存失敗／未確認或協定退回時，停止本輪優先認領，改由 Routes 重新提出符合原六小時候選嘗試／證據新鮮度限制的一般探索候選。這個退路沿用本輪名額，不再次認領或增加冷卻、游標及探測；明確讀到不同協調世代時則終止舊輪次。它不解除其他禁止、目前主機排除、Native 精確授權、十分鐘冷卻或每輪資源上限；不保證舊版分頁遵守新協定。
 
 Catalog-only 健康輪次有目前來源 handle 的可靠總大小時，使用同輪共用、跳過首 1 MiB、64 KiB 對齊且完整不越界的中段範圍。大小只由有效 Content-Range 建立，保存在 Vault 既有 handle 的記憶體資料；來源／授權撤銷即失效。未知大小、小資源、起播及 Native 探測從零開始，不追加 HEAD 或大小探針。非零偏移須核對回應範圍；416 撤銷大小，不立即補探或建立播放斷路。中段不保證未快取。
+
+健康探測的範圍規劃與每次讀取共用下載上限規則。起播提前放行與完成時的排序共用需求比例計算，保留各判斷點對當前需求及候選有效性的重新查詢。
 
 Catalog 含 14 個主機、原四台預設不可用；三台 HK 預設可用並保留 hk-eq-01 家族，既有 catalogOverrides 仍優先。備援最多五個，先採近期有效成功速度證據且達 1 倍需求，再在其中分散已知家族；未知或不足的異家族不超越合格同家族。家族不保證物理機房獨立。固定與 Native 授權語意保持。
 
@@ -335,6 +341,8 @@ Recovery 在同一 token 內以 waiting／prepared／submitted 表達重載階�
 SDK 方法取得或呼叫期間可能同步執行新操作。腳本在 SDK 呼叫及原生媒體備援寫入前，重查媒體、播放器、核心、內容週期、控制修訂、真正可見性與當前恢復資格；SDK 倍速方法拋錯不授權覆寫較新的使用者設定。
 
 還原依序確認 seek 的原生位置落地且 seeking 結束，再設定與確認原生倍速，最後才追加 SDK play。SDK 返回、Promise 完成或錯位影格不能代替原生確認。位置容許一秒誤差並沿用片尾裁切，真正零目標有效；不可讀或非有限原生值屬未知。原政策已撤銷位置還原時，不再寫回舊目標。
+
+位置與倍速助手透過原有播放器埠執行命令、回讀及補正，更新當次 token 所持的還原計畫。是否繼續還原、送出 play 或接受後續進度仍由 RecoveryController 核對。
 
 同一合法自有重載內，符合上表條件才允許原生補正。既有原生備援占用同一額度；寫入前先消耗，失敗、重入或無效都不重試。未完成確認不追加 play、不以錯位或錯速進度宣告 recovered，也不停止原期限；不新增原生 play 備援、reload 或計時器。
 
@@ -451,6 +459,8 @@ Vault 的輸出對照及來源大小只附著於既有 handle 與 RouteIdentity�
 ### 控制中心資料流
 
 ControlCenter 只提供總覽、CDN、播放設定三頁，經 ControlReadModelPort 訂閱並取得當次快照。每次建構／刷新共用單份模型，CDN 開關不各自取快照；snapshot() 沒有詳細證據參數。
+
+總覽和詳細狀態從同一份標籤表取得相同的提前重試用語，各視圖保留自己的待機、停止與開關顯示。
 
 `createControlReadModel(sources)` 只組合畫面使用的功能來源，不接收版本或時鐘；版本與顯示時間仍由入口直接注入 ControlCenter。量測快照不投影未使用的 lastAttemptAt、remainingProbes、delayed，恢復快照不投影 pauseSec／breakerSec；內部期限與預算繼續由原控制器持有。Session 不另保存 recovering；Monitor 直接取得恢復狀態，noteDecision 仍更換 Session 快照身分以隔離晚到播放事實。快照不包含未使用的 version／releaseStage，亦不展開其他表示的 recentPlans。RouteCoordinator 保留私有計畫集合、目前影音請求與回應摘要；無 request 觀察的政策檢查使用私有決策 ID → 政策修訂索引，最多 256 筆並保持插入淘汰順序，不再另存完整決策紀錄或公開測試查詢；健康學習由 EvidenceStore 保存，不另維護沒有產品消費者的最後成功主機索引。
 

@@ -2,9 +2,14 @@
 
 各節記錄標示版本或維護日期的變更與當時驗證範圍；後續安裝結果及更正請沿該版報告查閱。「未執行瀏覽器驗收」不代表往後從未驗收。舊版診斷、分頁原線對照及掉幀用途不構成現行功能或規則；現行契約見 [ARCHITECTURE](https://github.com/YUIAOI7592/BiliCDN_TW/blob/main/docs/ARCHITECTURE.md)。
 
+## v2.3.0
+
+- 分離播放器的自有重載、原生還原命令及控制器的逐階段還原。控制器繼續管理恢復生命週期、重載配額和操作所有權。
+- 集中量測有效性與等價門檻，整理影片 XHR 逾時暫避紀錄、Fetch 回應處理、控制中心文案及測試工具。以 v2.2.28 的外部行為為相容基準。[本版驗收](https://github.com/YUIAOI7592/BiliCDN_TW/blob/main/docs/TEST_REPORT.md)
+
 ## v2.2.28
 
-- 音訊分段請求收到超量 `HTTP 200` 時，Auto 可從下一筆網站請求起派送到同資源的合法備援。控制中心顯示超量回應，健康紀錄排除整檔超量與可證實錯位的分段。[本版驗收](https://github.com/YUIAOI7592/BiliCDN_TW/blob/main/docs/TEST_REPORT.md)
+- 音訊分段請求收到超量 `HTTP 200` 時，Auto 可從下一筆網站請求起派送到同資源的合法備援。控制中心顯示超量回應，健康紀錄排除整檔超量與可證實錯位的分段。[本版驗收](https://github.com/YUIAOI7592/BiliCDN_TW/blob/main/archive/retired/docs/TEST_REPORT_HISTORY.md#v2228-完整正文保存2026-12-07)
 
 ## v2.2.27
 
