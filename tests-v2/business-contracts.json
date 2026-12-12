@@ -4,16 +4,21 @@
       "id": "settings-defaults",
       "rule": "新安裝與缺欄位保存值套用目前預設，讀取時無遷移寫入並保留明指停用的偏好。",
       "tests": [
-        ["application", "CC39-SETTINGS new and missing settings enable all three retained capabilities"],
+        ["application", "CC39-SETTINGS new and missing settings exclude retired switches"],
         ["application", "CC39-SETTINGS migration drops codec and verbose while preserving explicit choices"],
-        ["state", "existing schema 2 settings without Native toggle default on [13]"]
+        ["state", "existing schema 2 settings without Native toggle default on [13]"],
+        ["domain-boundaries", "V234 all fourteen Catalog hosts are usable by default and explicit restrictions still win"],
+        ["application", "UP141-ROUTE integration enables all HK candidates and the four formerly disabled hosts"],
+        ["control-center", "V234 UI: confirmed reset preserves learning and restores all CDN defaults"]
       ]
     },
     {
       "id": "settings-retired",
       "rule": "歷史已撤除的設定值不恢復舊策略，也不因讀取寫回。",
       "tests": [
-        ["state", "V2218 retired policies ignore legacy values without read-time writes"]
+        ["state", "V2218 retired policies ignore legacy values without read-time writes"],
+        ["state", "V234 retired switches stay out of local, remote and saved settings without migration writes"],
+        ["application", "V234 retired retry switch cannot suppress a qualified Catalog XHR"]
       ]
     },
     {
@@ -54,7 +59,7 @@
     },
     {
       "id": "settings-invalidation",
-      "rule": "Native、固定偏好、Catalog、停用、提前重試、WebRTC 和 HTTPDNS 依欄位分別失效，時間戳本身不刷新路線。",
+      "rule": "原生來源、固定偏好、節點與整體停用依欄位分別失效，舊版開關與時間戳不刷新路線。",
       "tests": [
         ["state", "V220 field comparisons preserve Native permission invalidation scope"],
         ["state", "V220 field comparisons preserve fixed host invalidation scope"],
@@ -100,16 +105,22 @@
       "id": "settings-clear-learning",
       "rule": "清除學習依序等待各保存層，避免後續 Store 在前一步完成之前改動。",
       "tests": [
-        ["orchestration", "clear learning awaits each store before starting the next [2]"]
+        ["orchestration", "clear learning awaits each store before starting the next [2]"],
+        ["control-center", "V234 UI: confirmed clear preserves settings and removes learned restrictions"]
       ]
     },
     {
       "id": "settings-httpdns",
-      "rule": "啟用 HTTPDNS 封鎖時 Fetch 零派送並回安全回應，解除後恢復原生；過世代的 XHR 也無法繞過目前限制。",
+      "rule": "網站 HTTPDNS 查詢經原生 Fetch／XHR 派送一次，舊設定不干預，回應不授予影音權限或健康證據。",
       "tests": [
-        ["adapters", "HTTPDNS Fetch preference blocks locally and re-enables native dispatch"],
-        ["native-transport", "CONTROL: current-generation XHR blocks HTTPDNS in default Catalog mode"],
-        ["native-transport", "B1: stale XHR must not bypass HTTPDNS block in default Catalog mode"]
+        ["adapters", "HTTPDNS Fetch uses native dispatch without reading the body"],
+        ["native-transport", "V234 HTTPDNS preopened XHR dispatches once after generation change"],
+        ["native-transport", "V234 HTTPDNS Fetch dispatches once without media authorization or learning (native)"],
+        ["native-transport", "V234 HTTPDNS XHR dispatches once without media authorization or learning (native)"],
+        ["native-transport", "V234 HTTPDNS Fetch dispatches once without media authorization or learning (catalog)"],
+        ["native-transport", "V234 HTTPDNS XHR dispatches once without media authorization or learning (catalog)"],
+        ["native-transport", "V234 HTTPDNS Fetch dispatches once without media authorization or learning (fixed)"],
+        ["native-transport", "V234 HTTPDNS XHR dispatches once without media authorization or learning (fixed)"]
       ]
     }
   ],
@@ -191,8 +202,10 @@
     },
     {
       "id": "webrtc-ownership",
-      "rule": "WebRTC 封鎖可逆，卸載時保留後來的屬性所有者。",
+      "rule": "腳本啟用時阻止 WebRTC，停用或卸載時只還原仍由本腳本持有的屬性。",
       "tests": [
+        ["state", "V234 WebRTC ignores old switches and restores only owned APIs across power changes"],
+        ["state", "V234 WebRTC preserves changed descriptor flags on release"],
         ["adapter-boundaries", "CONTROL WebRTC: disable restores original APIs and newer owner is preserved"]
       ]
     },
@@ -424,7 +437,9 @@
       "tests": [
         ["native-routing", "Catalog-only startup has legal candidates [3]"],
         ["progressive-routing", "resource primary is replaced using its exact legal backup source [4]"],
-        ["adapters", "XHR does not send default-unavailable PCDN-marked media [15]"]
+        ["adapters", "XHR does not send manually disabled PCDN-marked media [15]"],
+        ["native-transport", "CONTROL: current-generation XHR rejects disabled media in Catalog mode"],
+        ["native-transport", "B1: stale XHR must not bypass disabled media in Catalog mode"]
       ]
     },
     {
@@ -1563,10 +1578,11 @@
   "控制中心與資料呈現": [
     {
       "id": "ui-supported-views",
-      "rule": "控制中心只提供總覽、CDN 與播放設定，沒有已撤除的診斷命令；已開視圖訂閱改動，關閉釋放。",
+      "rule": "控制中心只提供總覽、CDN 與維護工具，沒有已撤除的診斷命令；已開視圖訂閱改動，關閉釋放。",
       "tests": [
-        ["control-center", "V221 control center exposes only overview, CDN and settings without diagnostic actions"],
-        ["control-center", "CC39-UI three tabs separate CDN from three retained settings"],
+        ["control-center", "V221 control center exposes only overview, CDN and maintenance without diagnostic actions"],
+        ["control-center", "CC39-UI three tabs separate CDN controls from maintenance actions"],
+        ["control-center", "V234 UI: maintenance discards stale confirmations and late failures"],
         ["control-center", "CC39-UI opened view consumes existing notifications and releases all subscriptions"]
       ]
     },
@@ -1682,9 +1698,10 @@
     },
     {
       "id": "ui-retry-switch",
-      "rule": "提前重試開關拒絕合成操作，可信停用在鎖完成前先抑制功能。",
+      "rule": "提前重試只顯示狀態與次數。原生來源開關拒絕合成操作，可信停用在鎖完成前先抑制功能。",
       "tests": [
-        ["control-center", "UP141-RETRY retained switch rejects synthetic changes and suppresses off before lock completion"]
+        ["control-center", "UP141-RETRY overview reports attempts and state without a setting"],
+        ["control-center", "V234 UI: native switch rejects synthetic changes and suppresses off before lock completion"]
       ]
     }
   ],

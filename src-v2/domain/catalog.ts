@@ -22,12 +22,7 @@ export const TRUSTED_CATALOG = Object.freeze([
 export type CatalogHost = (typeof TRUSTED_CATALOG)[number]
 const TRUSTED_CATALOG_SET: ReadonlySet<string> = new Set(TRUSTED_CATALOG)
 
-export const DEFAULT_UNAVAILABLE_HOSTS: ReadonlySet<string> = new Set([
-  'upos-sz-mirrorcosov.bilivideo.com',
-  'upos-sz-mirrorhwov.bilivideo.com',
-  'upos-sz-mirrorhw.bilivideo.com',
-  'upos-hz-mirroraliov.bilivideo.com',
-])
+export const DEFAULT_UNAVAILABLE_HOSTS: ReadonlySet<string> = new Set<string>()
 
 export const isCatalogHost = (host: string): host is CatalogHost =>
   TRUSTED_CATALOG_SET.has(host.toLowerCase())

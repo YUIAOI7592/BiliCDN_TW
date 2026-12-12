@@ -98,7 +98,7 @@ function playback(t: Parameters<typeof rescuePlayerFixture>[0], buffer = 5) {
     new PlayerMonitor(
       f.player,
       session,
-      { get: () => ({ disabled: false, earlyRetryEnabled: true }) },
+      { get: () => ({ disabled: false }) },
       {
         groupSummary: () => ({
           kind: 'video',

@@ -9,7 +9,6 @@ import {
   sameUrl,
 } from './transport-context.ts'
 import { classifyPlayurlApi } from '../../domain/catalog.ts'
-import { isHttpDnsUrl } from '../../domain/url-policy.ts'
 import { type FailureKind } from '../../domain/evidence-model.ts'
 import { type GenerationId } from '../../domain/model.ts'
 import { type PlayurlEndpointKind, type PlayurlRequestContext } from '../../domain/playurl-model.ts'
@@ -97,15 +96,6 @@ export class FetchHookAdapter {
       // Page-owned href/url expandos and mutable init getters cannot split those destinations.
       const sourceRequest = new Request(input, init)
       const originalUrl = sourceRequest.url
-      if (self.settings.get().blockHttpDns && isHttpDnsUrl(originalUrl, location.href)) {
-        return new Response(
-          JSON.stringify({ code: -1, message: 'HTTPDNS blocked by BiliCDN v2' }),
-          {
-            status: 503,
-            headers: { 'content-type': 'application/json; charset=utf-8' },
-          },
-        )
-      }
       const endpoint = classifyPlayurlApi(originalUrl, location.href)
       if (endpoint) self.noteApiEndpoint('fetch', endpoint)
       if (endpoint === 'ogv-precheck') return await native(sourceRequest, false)

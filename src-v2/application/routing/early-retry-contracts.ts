@@ -31,7 +31,6 @@ export type EarlyRetryActionState =
   'pending' | 'timedout' | 'dispatched' | 'succeeded' | 'failed' | 'expired'
 
 export interface EarlyRetryStatus {
-  readonly enabled: boolean
   readonly disabled: boolean
   readonly catalogOnly: boolean
   readonly fixedHost: boolean
@@ -137,7 +136,6 @@ const reasons: readonly string[] = Object.freeze([
   'native-timeout-unavailable',
   'port-failure',
   'owner-changed',
-  'disabled-setting',
   'disabled',
   'route-mode',
   'hidden',

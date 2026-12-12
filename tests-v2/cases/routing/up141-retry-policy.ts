@@ -40,7 +40,6 @@ function facts() {
 
 function status(now: () => number = () => 10_000): EarlyRetryStatus {
   return {
-    enabled: true,
     disabled: false,
     catalogOnly: true,
     fixedHost: false,
@@ -339,7 +338,6 @@ test('V2213 retry reentry while assessing a later candidate cannot arm an earlie
 test('UP141-RETRY controller respects all playback and mode exclusions', (t) => {
   const base = status()
   const variants: EarlyRetryStatus[] = [
-    { ...base, enabled: false },
     { ...base, disabled: true },
     { ...base, fixedHost: true },
     { ...base, visible: false },

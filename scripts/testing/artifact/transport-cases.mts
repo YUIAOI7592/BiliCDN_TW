@@ -313,6 +313,42 @@ async function installation(artifact: Artifact, key: string | null, missing = fa
   }
 }
 export const transportCases: ArtifactCase[] = [
+  {
+    name: 'V234 legacy HTTPDNS block cannot intercept website Fetch or XHR under strict fixed routing',
+    async run(artifact) {
+      const page = new ArtifactPage()
+      try {
+        const url = 'https://httpdns.bilivideo.com/resolve'
+        const requests: string[] = []
+        page.manualXhr = true
+        page.remoteSettings({ fixedHost: first, blockHttpDns: true, considerNativeSources: false })
+        page.fetchHandler = async (request) => {
+          requests.push(request.url)
+          return new Response('native response', { status: 202 })
+        }
+        page.start(artifact)
+        const prior = page.memory.get(evidence)
+        const website = page.window.fetch as typeof fetch
+        const response = await website(url)
+        assert.equal(response.status, 202)
+        assert.equal(await response.text(), 'native response')
+        const xhr = page.xhr()
+        xhr.open('GET', url)
+        xhr.send()
+        assert.deepEqual(
+          page.wire.map((send) => send.url),
+          [url],
+        )
+        xhr.complete('site reply', 200)
+        assert.equal(xhr.responseText, 'site reply')
+        await setImmediate()
+        assert.deepEqual(requests, [url])
+        assert.equal(page.memory.get(evidence), prior)
+      } finally {
+        await page.close()
+      }
+    },
+  },
   ...[true, false].map((reuse) => ({
     name:
       'F1 timeout capture before open, ' +

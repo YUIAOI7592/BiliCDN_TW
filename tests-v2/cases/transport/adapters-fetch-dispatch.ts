@@ -79,9 +79,8 @@ async function createFetchRequestResources() {
     },
   }
   let disabled = false
-  let blockHttpDns = true
   const settingsStub = {
-    get: () => ({ disabled: disabled, blockHttpDns: blockHttpDns, considerNativeSources: true }),
+    get: () => ({ disabled, considerNativeSources: true }),
   }
   let nativeFetchCalls = 0
   let readerAcquisitions = 0
@@ -239,9 +238,6 @@ async function createFetchRequestResources() {
       disabled = value
     },
     settingsStub,
-    set blockHttpDns(value: boolean) {
-      blockHttpDns = value
-    },
     get readerAcquisitions() {
       return readerAcquisitions
     },
@@ -374,15 +370,15 @@ async function createGatedFixture(t: TestContext) {
 
 async function createBlockedFixture(t: TestContext) {
   const base = await createTransportFixture(t)
-  const forbiddenNonGetUrl = 'https://upos-sz-mirrorcosov.bilivideo.com/upgcxcode/a/b/forbidden.m4s'
+  const forbiddenUrl = 'https://upos-sz-mirrorcosov.bilivideo.com/upgcxcode/a/b/forbidden.m4s'
   base.routeStub.apply = (url: string): AppliedRouteDecision => ({
     ...base.passDecision,
-    url: url === forbiddenNonGetUrl ? null : url,
+    url: url === forbiddenUrl ? null : url,
     decision:
-      url === forbiddenNonGetUrl
+      url === forbiddenUrl
         ? {
             action: 'block',
-            id: decisionId('blocked-non-get'),
+            id: decisionId('blocked-media'),
             reason: 'black',
             routeType: 'root-original',
             host: 'upos-sz-mirrorcosov.bilivideo.com',
@@ -390,14 +386,14 @@ async function createBlockedFixture(t: TestContext) {
           }
         : base.passDecision.decision,
   })
-  return Object.assign(base, { forbiddenNonGetUrl })
+  return Object.assign(base, { forbiddenUrl })
 }
 
 async function checkBlacklistedNonGETFetchNeverReachesNativeFetch4(t: TestContext): Promise<void> {
   const base = await createBlockedFixture(t)
 
   const beforeForbidden = base.nativeFetchCalls
-  await base.fakeWindow.fetch(base.forbiddenNonGetUrl, { method: 'POST' }).then(
+  await base.fakeWindow.fetch(base.forbiddenUrl, { method: 'POST' }).then(
     () => {
       throw new Error('blacklisted POST Fetch must reject locally')
     },
@@ -410,7 +406,7 @@ async function checkBlacklistedNonGETFetchNeverReachesNativeFetch4(t: TestContex
     'blacklisted non-GET Fetch never reaches native fetch',
   )
   const forbiddenXhr = new base.FakeXhr()
-  forbiddenXhr.open('POST', base.forbiddenNonGetUrl)
+  forbiddenXhr.open('POST', base.forbiddenUrl)
   forbiddenXhr.send()
   assert.strictEqual(
     forbiddenXhr.nativeSends,
@@ -422,7 +418,7 @@ async function checkBlacklistedNonGETFetchNeverReachesNativeFetch4(t: TestContex
     'black',
     'local block status retains the reason without a URL',
   )
-  const forbiddenRequest = new Request(base.forbiddenNonGetUrl, { method: 'POST' })
+  const forbiddenRequest = new Request(base.forbiddenUrl, { method: 'POST' })
   await base.fakeWindow.fetch(forbiddenRequest).then(
     () => {
       throw new Error('blacklisted Request object must reject locally')
@@ -434,7 +430,7 @@ async function checkBlacklistedNonGETFetchNeverReachesNativeFetch4(t: TestContex
     beforeForbidden,
     'blacklisted Request object never reaches native fetch',
   )
-  const spoofedRequest = new Request(base.forbiddenNonGetUrl, { method: 'POST' })
+  const spoofedRequest = new Request(base.forbiddenUrl, { method: 'POST' })
   Object.defineProperty(spoofedRequest, 'href', {
     value: 'https://upos-sz-mirrorali.bilivideo.com/live-bvc/allowed.m4s',
   })
@@ -451,27 +447,18 @@ async function checkBlacklistedNonGETFetchNeverReachesNativeFetch4(t: TestContex
   )
   base.measurementStub.willGateStartup = () => false
   const converseRequest = new Request(base.passDecision.url ?? '')
-  Object.defineProperty(converseRequest, 'href', { value: base.forbiddenNonGetUrl })
+  Object.defineProperty(converseRequest, 'href', { value: base.forbiddenUrl })
   await base.fakeWindow.fetch(converseRequest)
   assert.strictEqual(
     base.nativeFetchUrls.at(-1),
     base.passDecision.url,
     'forged forbidden href cannot block an allowed Request',
   )
-  const beforeDnsRequest = base.nativeFetchCalls
-  const spoofedDns = new Request('https://httpdns.bilivideo.com/resolve')
-  Object.defineProperty(spoofedDns, 'href', { value: base.passDecision.url })
-  const spoofedDnsResponse = await base.fakeWindow.fetch(spoofedDns)
-  assert.strictEqual(
-    spoofedDnsResponse.status,
-    503,
-    'forged Request.href cannot bypass HTTPDNS block',
-  )
-  assert.strictEqual(
-    base.nativeFetchCalls,
-    beforeDnsRequest,
-    'blocked HTTPDNS Request never reaches native fetch',
-  )
+  const beforeGet = base.nativeFetchCalls
+  const spoofedGet = new Request(base.forbiddenUrl)
+  Object.defineProperty(spoofedGet, 'href', { value: 'https://httpdns.bilivideo.com/resolve' })
+  await assert.rejects(base.fakeWindow.fetch(spoofedGet), /blocked media request/)
+  assert.equal(base.nativeFetchCalls, beforeGet, 'forged href cannot bypass a forbidden media GET')
 }
 
 async function checkInitMethodOverrideIsPreservedForNativeFetch5(t: TestContext): Promise<void> {
@@ -630,16 +617,15 @@ async function checkRewrittenRequestPreservesRequestHeaders3(t: TestContext): Pr
 }
 
 async function checkDisabledModePassesSiteFetchThrough2(t: TestContext): Promise<void> {
-  const base = await createTransportFixture(t)
-
-  const beforeHttpDns = base.nativeFetchCalls
-  await base.fakeWindow.fetch('https://httpdns.bilivideo.com/resolve')
+  const base = await createBlockedFixture(t)
+  await assert.rejects(base.fakeWindow.fetch(base.forbiddenUrl), /blocked media request/)
+  assert.equal(base.nativeFetchCalls, 0)
   base.disabled = true
-  await base.fakeWindow.fetch('https://upos-sz-mirrorali.bilivideo.com/upgcxcode/a/b/disabled.m4s')
-
-  assert.strictEqual(
-    base.nativeFetchCalls,
-    beforeHttpDns + 1,
+  const response = await base.fakeWindow.fetch(base.forbiddenUrl)
+  t.after(() => response.body?.cancel())
+  assert.deepEqual(
+    base.nativeFetchUrls,
+    [base.forbiddenUrl],
     'disabled mode passes site fetch through',
   )
   base.disabled = false
@@ -974,17 +960,19 @@ test('managed Fetch uses one response reader and reports caller cancellation onc
   )
 })
 
-test('HTTPDNS Fetch preference blocks locally and re-enables native dispatch', async (t) => {
+test('HTTPDNS Fetch uses native dispatch without reading the body', async (t) => {
   const base = await createTransportFixture(t)
   const url = 'https://httpdns.bilivideo.com/resolve'
-  const blocked = await base.fakeWindow.fetch(url)
-  assert.equal(blocked.status, 503)
-  assert.equal(base.nativeFetchCalls, 0)
-  base.blockHttpDns = false
-  const allowed = await base.fakeWindow.fetch(url)
+  const request = new Request(url)
+  Object.defineProperty(request, 'href', { value: base.passDecision.url })
+  const allowed = await base.fakeWindow.fetch(request)
   t.after(() => allowed.body?.cancel())
   assert.equal(allowed.status, 206)
   assert.deepEqual(base.nativeFetchUrls, [url])
+  assert.equal(base.readerAcquisitions, 0)
+  assert.deepEqual(base.dispatch, [])
+  assert.deepEqual(base.observations, [])
+  assert.equal(base.transformed, 0)
 })
 
 test('disabled mode passes site fetch through [2]', { timeout: 5000 }, async (t) => {

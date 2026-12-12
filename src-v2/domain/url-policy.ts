@@ -110,11 +110,3 @@ export const mediaIdentity = (value: string): string | null => {
   const parsed = parseMediaUrl(value)
   return parsed ? `${parsed.url.pathname}?${parsed.url.searchParams.toString()}` : null
 }
-
-export const isHttpDnsUrl = (value: string, baseUrl?: string): boolean => {
-  try {
-    return new URL(value, baseUrl).hostname === 'httpdns.bilivideo.com'
-  } catch {
-    return false
-  }
-}

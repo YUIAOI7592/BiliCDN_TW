@@ -193,7 +193,6 @@ export class EarlyRetryController implements EarlyRetryPort {
   }
 
   #unsafe(status: EarlyRetryStatus): string | null {
-    if (!status.enabled) return 'disabled-setting'
     if (status.disabled) return 'disabled'
     if (status.fixedHost) return 'route-mode'
     if (!status.visible) return 'hidden'

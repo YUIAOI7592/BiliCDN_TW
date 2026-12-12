@@ -1,19 +1,18 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { TRUSTED_CATALOG } from '../../../src-v2/domain/catalog.ts'
-import { DEFAULT_UNAVAILABLE_HOSTS } from '../../../src-v2/domain/catalog.ts'
 import { UiEvent, Element, readSummary, ui } from './control-center-resources.ts'
 
 test('CC39-UI remote settings update the same focused inputs without rebuilding reports', (t) => {
   const f = ui(t)
-  f.button('播放設定').emit('click')
-  const input = f.toggle('阻止網頁使用 HTTPDNS')
+  f.button('CDN').emit('click')
+  const input = f.toggle('允許參考 B 站原生來源')
   f.storage.remote('bilicdn.v2.settings', {
     ...f.settings.get(),
-    blockHttpDns: false,
+    considerNativeSources: false,
     updatedAt: f.clock.now() + 1,
   })
-  assert.equal(f.toggle('阻止網頁使用 HTTPDNS'), input)
+  assert.equal(f.toggle('允許參考 B 站原生來源'), input)
   assert.equal(input.checked, false)
   assert.equal(
     f.doc.flatten().some((e) => e.tag === 'textarea'),
@@ -26,8 +25,8 @@ test('control-center pages preserve settings and CDN defaults', (t) => {
   assert.match(readSummary(f).textContent, /選定路線：尚未確認/)
   f.button('CDN').emit('click')
   assert.equal(f.toggle('允許參考 B 站原生來源').checked, true)
-  for (const host of TRUSTED_CATALOG)
-    assert.equal(f.toggle(host).checked, !DEFAULT_UNAVAILABLE_HOSTS.has(host))
+  assert.equal(TRUSTED_CATALOG.length, 14)
+  for (const host of TRUSTED_CATALOG) assert.equal(f.toggle(host).checked, true)
   assert.equal(f.doc.flatten().filter((e) => e.tag === 'select').length, 1)
   assert.equal(
     f.doc.flatten().find((e) => e.tag === 'select')?.children.length,
@@ -45,7 +44,7 @@ test('control-center shared header reflects the enabled state on all three tabs'
         disabled,
         updatedAt: f.clock.now() + 1,
       })
-    for (const tab of ['總覽', 'CDN', '播放設定']) {
+    for (const tab of ['總覽', 'CDN', '維護工具']) {
       f.button(tab).emit('click')
       const labels = f.doc.flatten().filter((element) => element.tag === 'button')
       assert.equal(
@@ -64,7 +63,7 @@ for (const key of ['Enter', ' ']) {
   for (const interferes of [false, true]) {
     test(`BR-10 ${key === ' ' ? 'Space' : key} activation contract ${interferes ? 'isolates page bubble shortcuts' : 'preserves no-shortcut control'}`, (t) => {
       const f = ui(t),
-        button = f.button('播放設定'),
+        button = f.button('維護工具'),
         external = new Element('input')
       f.doc.append(external)
       let pageCalls = 0
@@ -80,8 +79,8 @@ for (const key of ['Enter', ' ']) {
       // Model the contract that the native default action remains eligible. IAB proves actual activation.
       if (!down.defaultPrevented && !press.defaultPrevented && !up.defaultPrevented)
         button.emit('click')
-      assert.equal(f.doc.flatten().filter((e) => e.type === 'checkbox').length, 3)
-      assert.ok(f.toggle('慢請求提前重試'))
+      assert.ok(f.button('清除紀錄'))
+      assert.ok(f.button('還原預設'))
       assert.equal(pageCalls, 0)
       assert.equal(external.focusCount, 0)
     })
@@ -91,19 +90,19 @@ for (const key of ['Enter', ' ']) {
 test('R03 completing an older command cannot replace the settings view or take focus', async (t) => {
   const f = ui(t)
   f.button('停用腳本').emit('click')
-  f.button('播放設定').emit('click')
-  const input = f.toggle('慢請求提前重試')
+  f.button('CDN').emit('click')
+  const input = f.toggle('允許參考 B 站原生來源')
   await f.storage.drain()
   for (let i = 0; i < 8; i++) await Promise.resolve()
   f.clock.advance(0)
-  assert.equal(f.toggle('慢請求提前重試'), input, 'the settings view and its input survive')
+  assert.equal(f.toggle('允許參考 B 站原生來源'), input, 'the settings view and its input survive')
   const close = f.button('關閉')
   assert.equal(close.focusCount, 1)
 })
 
 test('BR-10 all keyboard phases preserve control defaults and stop only outer bubbling', (t) => {
   const f = ui(t)
-  f.button('播放設定').emit('click')
+  f.button('CDN').emit('click')
   const controls = f.doc.flatten().filter((e) => ['button', 'input', 'select'].includes(e.tag))
   let captures = 0,
     bubbles = 0,
@@ -136,7 +135,7 @@ test('BR-10 all keyboard phases preserve control defaults and stop only outer bu
 
 test('BR-10 outer capture cancellation remains observable rather than being claimed repaired', (t) => {
   const f = ui(t),
-    button = f.button('播放設定')
+    button = f.button('維護工具')
   f.doc.addEventListener('keydown', (event) => event.preventDefault(), true)
   assert.equal(button.emit('keydown', 'Enter').defaultPrevented, true)
   assert.equal(f.doc.flatten().find((e) => e.tag === 'h2')?.textContent, 'BiliCDN 控制中心')
@@ -149,8 +148,8 @@ test('BR-10 synthetic keyboard click and change cannot close or execute settings
   assert.equal(stop.emit('keydown', 'Escape', false).defaultPrevented, false)
   stop.emit('click', '', false)
   assert.equal(f.storage.tasks.length, 0)
-  f.button('播放設定').emit('click')
-  const input = f.toggle('阻止網頁使用 HTTPDNS')
+  f.button('CDN').emit('click')
+  const input = f.toggle('允許參考 B 站原生來源')
   input.checked = false
   input.emit('change', '', false)
   assert.equal(f.storage.tasks.length, 0)
@@ -190,7 +189,7 @@ test('BR-10 reopen installs one boundary and Escape removes all three listeners'
 
 test('BR-10 outside keys and stale nodes cannot affect the current center', (t) => {
   const f = ui(t),
-    oldButton = f.button('播放設定')
+    oldButton = f.button('維護工具')
   const oldHost = f.doc.flatten().find((e) => e.id === 'bilicdn-v2-control-center')!,
     oldShadow = oldHost.shadow!
   const retained = [...(oldShadow.listeners.get('keydown') ?? [])]
@@ -218,7 +217,7 @@ test('BR-10 outside keys and stale nodes cannot affect the current center', (t) 
 
 test('BR-10 target-side synchronous close and reopen leaves only the new event boundary', (t) => {
   const f = ui(t),
-    button = f.button('播放設定')
+    button = f.button('維護工具')
   button.addEventListener('keydown', () => {
     f.center.close()
     f.center.show()

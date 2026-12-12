@@ -104,7 +104,7 @@ function fixture(t: TestContext) {
     }
   }
   const settings = {
-    get: () => ({ disabled: policy.disabled, blockHttpDns: false }),
+    get: () => ({ disabled: policy.disabled }),
   } satisfies TransportSettings
   const routes = {
     prepareRequest: requestDispatch(),

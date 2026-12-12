@@ -112,18 +112,16 @@ export function renderOverview(
         : '')
     retry.textContent =
       '提前重試：' +
-      (!model.settings.earlyRetryEnabled
-        ? '關閉'
-        : model.earlyRetry
-          ? plain(model.earlyRetry.state, {
-              ...earlyRetryLabels,
-              idle: '等待資格',
-              suspended: '本分頁已停止',
-            }) +
-            ' · ' +
-            model.earlyRetry.attempts +
-            ' 次'
-          : '尚未取得狀態')
+      (model.earlyRetry
+        ? plain(model.earlyRetry.state, {
+            ...earlyRetryLabels,
+            idle: '等待資格',
+            suspended: '本分頁已停止',
+          }) +
+          ' · ' +
+          model.earlyRetry.attempts +
+          ' 次'
+        : '尚未取得狀態')
     // The long summary is captured only on request, never rebuilt by the playback tick.
   }
   return { refresh }

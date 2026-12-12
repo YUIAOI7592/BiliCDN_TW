@@ -21,7 +21,11 @@ async function createOutputContext(t: TestContext) {
   const { outputVault, outputState, outputStorage, outputSession } = createOutputStores()
   outputVault.reset(outputState.generation, outputState.epoch)
   const outputSettings = scope.own(new CatalogSettingsStore(outputStorage, () => now))
-  await outputSettings.update({ considerNativeSources: true })
+  const forbiddenUrl = 'https://upos-sz-mirrorcosov.bilivideo.com/upgcxcode/test/output/1.m4s?k=1'
+  await outputSettings.update({
+    considerNativeSources: true,
+    catalogOverrides: { [new URL(forbiddenUrl).hostname]: false },
+  })
   const outputRestrictions = scope.own(new RestrictionStore(outputStorage, () => now)),
     outputEvidence = scope.own(new EvidenceStore(outputStorage, () => now))
   const outputRoutes = new RouteCoordinator(
@@ -36,7 +40,6 @@ async function createOutputContext(t: TestContext) {
   const outputAdapter = new PlayurlAdapter(
     new PlayurlController(outputSession, outputVault, outputRoutes),
   )
-  const forbiddenUrl = 'https://upos-sz-mirrorcosov.bilivideo.com/upgcxcode/test/output/1.m4s?k=1'
   const outputItem = {
     id: 80,
     codecid: 13,
@@ -191,17 +194,17 @@ async function checkForbiddenOriginalCannotRemainInPlayurlPrimaryOrBackup6(
   assert.strictEqual(
     base.outputRoutes.apply(exceptionalForbidden).url,
     null,
-    'default-unavailable source cannot pass through PCDN guard',
+    'manually disabled source cannot pass through PCDN guard',
   )
   assert.strictEqual(
     base.outputRoutes.apply(base.forbiddenUrl.replace('/upgcxcode/', '/live-bvc/')).url,
     null,
-    'default-unavailable live source is locally blocked without host replacement',
+    'manually disabled live source is locally blocked without host replacement',
   )
   assert.strictEqual(
     base.outputRoutes.apply(base.forbiddenUrl.replace('/upgcxcode/', '/v1/resource/')).url,
     null,
-    'default-unavailable resource source is locally blocked',
+    'manually disabled resource source is locally blocked',
   )
   assert.strictEqual(
     base.outputRoutes.apply(
@@ -220,12 +223,12 @@ async function checkForbiddenOriginalCannotRemainInPlayurlPrimaryOrBackup6(
   assert.strictEqual(
     exceptionalItem.base_url,
     '',
-    'playurl cannot emit a default-unavailable PCDN-marked primary',
+    'playurl cannot emit a manually disabled PCDN-marked primary',
   )
   assert.strictEqual(
     exceptionalItem.backup_url.length,
     0,
-    'playurl cannot emit a default-unavailable PCDN-marked backup',
+    'playurl cannot emit a manually disabled PCDN-marked backup',
   )
   const opaquePrimary =
     'https://upos-hz-mirrorakam.akamaized.net/opaque/video-chunk?signature=private'

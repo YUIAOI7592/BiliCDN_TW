@@ -59,7 +59,7 @@ function createSummaryHookPrimitives() {
     async observe() {},
   } satisfies TransportRoutes
   const settings = {
-    get: () => ({ disabled: disabled, blockHttpDns: false }),
+    get: () => ({ disabled }),
   } satisfies TransportSettings
   const measurement = {
     willGateStartup: () => false,

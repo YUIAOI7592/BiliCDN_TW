@@ -35,7 +35,6 @@ async function configure(page: ArtifactPage, artifact: Artifact, mode: Mode, bac
   manifest.video[0]!.backup_url = backup ? [page.mediaUrl('video', nativeB)] : []
   page.remoteSettings({
     considerNativeSources: !catalog,
-    earlyRetryEnabled: false,
     catalogOverrides: catalogOverrides(catalog ? (backup ? [first, alternative] : [first]) : []),
   })
   page.manualXhr = true

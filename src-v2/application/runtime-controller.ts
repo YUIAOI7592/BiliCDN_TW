@@ -41,7 +41,7 @@ export class RuntimeController implements RuntimePort {
     let routeSettings = this.settings.get()
     this.#stops.push(
       this.settings.subscribe((state) => {
-        if (!state.earlyRetryEnabled || state.disabled) this.earlyRetry?.cancel('settings')
+        if (state.disabled) this.earlyRetry?.cancel('settings')
         this.visibility.setEnabled(!state.disabled)
         if (sameMeasurementSettings(state, routeSettings)) return
         const routeChanged = !sameRouteSettings(state, routeSettings)

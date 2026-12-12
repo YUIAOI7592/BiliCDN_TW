@@ -1,20 +1,24 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { TRUSTED_CATALOG } from '../../../src-v2/domain/catalog.ts'
-import { DEFAULT_UNAVAILABLE_HOSTS } from '../../../src-v2/domain/catalog.ts'
 import { readSummary, ui } from './control-center-resources.ts'
 
-test('V221 control center exposes only overview, CDN and settings without diagnostic actions', (t) => {
+test('V221 control center exposes only overview, CDN and maintenance without diagnostic actions', (t) => {
   const f = ui(t)
   assert.deepEqual(
     f.doc
       .flatten()
       .filter((e) => e.className === 'tab')
       .map((e) => e.textContent),
-    ['總覽', 'CDN', '播放設定'],
+    ['總覽', 'CDN', '維護工具'],
   )
-  for (const page of ['總覽', 'CDN', '播放設定']) {
+  for (const page of ['總覽', 'CDN', '維護工具']) {
     f.button(page).emit('click')
+    assert.equal(f.button(page).attributes.get('aria-current'), 'page')
+    assert.equal(
+      f.doc.flatten().some((e) => e.textContent === '清除紀錄'),
+      page === '維護工具',
+    )
     assert.equal(
       f.doc
         .flatten()
@@ -84,19 +88,11 @@ test('V223 navigation initializes all three pages once from the current model', 
   assert.equal(f.doc.flatten().find((e) => e.tag === 'select')!.value, host)
   assert.equal(f.toggle('允許參考 B 站原生來源').checked, false)
   for (const host of TRUSTED_CATALOG)
-    assert.equal(
-      f.toggle(host).checked,
-      f.settings.get().catalogOverrides[host] ?? !DEFAULT_UNAVAILABLE_HOSTS.has(host),
-    )
+    assert.equal(f.toggle(host).checked, f.settings.get().catalogOverrides[host] ?? true)
   assert.ok(restrictions.some((node) => /黑名單.*影片＋音訊/.test(node.textContent)))
-  f.button('播放設定').emit('click')
-  assert.equal(f.doc.flatten().filter((e) => e.type === 'checkbox').length, 3)
-  for (const [key, label] of [
-    ['earlyRetryEnabled', '慢請求提前重試'],
-    ['blockWebRtc', '阻止網頁使用 WebRTC'],
-    ['blockHttpDns', '阻止網頁使用 HTTPDNS'],
-  ] as const)
-    assert.equal(f.toggle(label).checked, f.settings.get()[key])
+  f.button('維護工具').emit('click')
+  assert.equal(f.doc.flatten().filter((e) => e.type === 'checkbox').length, 0)
+  for (const label of ['還原預設', '清除紀錄']) assert.equal(f.button(label).textWrites.length, 1)
   f.button('總覽').emit('click')
   const returned = playback()
   assert.notEqual(returned, reopened)

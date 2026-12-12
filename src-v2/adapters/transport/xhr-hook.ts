@@ -9,7 +9,6 @@ import {
 } from './transport-context.ts'
 import { classifyPlayurlApi } from '../../domain/catalog.ts'
 import { playurlRequestContext } from '../../domain/playurl-content.ts'
-import { isHttpDnsUrl } from '../../domain/url-policy.ts'
 import { type AppliedRouteDecision } from '../../application/routing/route-contracts.ts'
 import { type HookInstallation } from './transport-ports.ts'
 import { convertXhrOpen, convertXhrHeader, createXhrBodyConverter } from './xhr-values.ts'
@@ -341,10 +340,6 @@ export class XhrHookAdapter {
                   : self.routes.inspectOriginal(meta.originalUrl)
               applied = retry.select(this, meta, mediaRange) ?? applied
               if (applied.url) targetUrl = applied.url
-            }
-            if (self.settings.get().blockHttpDns && isHttpDnsUrl(meta.originalUrl, location.href)) {
-              rejectLocal(this, meta)
-              return
             }
             const reason = self.dispatchFailure({
               generation: meta.generation,

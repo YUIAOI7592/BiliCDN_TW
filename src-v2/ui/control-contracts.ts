@@ -77,7 +77,7 @@ export interface ControlCenterDependencies {
   readonly commands: ControlCommandPort
   readonly now: () => number
 }
-export type ControlPage = 'overview' | 'cdn' | 'settings'
+export type ControlPage = 'overview' | 'cdn' | 'maintenance'
 export interface ControlViewFrame {
   readonly body: HTMLDivElement
   readonly foot: HTMLElement

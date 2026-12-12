@@ -111,7 +111,7 @@ test('V225 actual rate changes update margin while on-demand text and route owne
   assert.deepEqual([...f.storage.values], stored)
   assert.deepEqual(f.calls, calls)
   assert.equal(f.clock.pendingCount, tasks)
-  for (const page of ['CDN', '播放設定', '總覽']) f.button(page).emit('click')
+  for (const page of ['CDN', '維護工具', '總覽']) f.button(page).emit('click')
   assert.equal(f.doc.flatten().filter((e) => e.className === 'value')[2]!.textContent, '4.19')
   f.center.close()
   f.center.show()

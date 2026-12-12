@@ -20,8 +20,7 @@ export interface TransportRoutes extends Pick<
 > {}
 export interface TransportSessionPort extends Pick<SessionPort, 'get' | 'isGeneration'> {}
 export interface TransportSettings {
-  get(): Pick<SettingsState, 'disabled' | 'blockHttpDns'> &
-    Partial<Pick<SettingsState, 'earlyRetryEnabled' | 'fixedHost'>>
+  get(): Pick<SettingsState, 'disabled'> & Partial<Pick<SettingsState, 'fixedHost'>>
 }
 export interface StartupGate extends Pick<
   MeasurementPort,

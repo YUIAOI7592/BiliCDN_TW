@@ -309,7 +309,6 @@ async function fixture(
     considerNativeSources: native,
     ...(timeoutCase
       ? {
-          earlyRetryEnabled: native,
           fixedHost: timeoutCase.fixed ? sourceHost : null,
           catalogOverrides: Object.fromEntries(
             TRUSTED_CATALOG.map((host) => [
@@ -420,8 +419,48 @@ async function fixture(
   }
 }
 
-const blockedUrl = 'https://httpdns.bilivideo.com/bilicdn-browser-contract'
+const blockedUrl = 'https://upos-sz-mirrorcosov.bilivideo.com/live-bvc/test/blocked.m4s'
 const ordinaryUrl = 'https://example.invalid/synthetic-control'
+
+for (const mode of ['native', 'catalog', 'fixed'] as const) {
+  for (const transport of ['Fetch', 'XHR'] as const) {
+    test(`V234 HTTPDNS ${transport} dispatches once without media authorization or learning (${mode})`, async (t) => {
+      const url = 'https://httpdns.bilivideo.com/resolve'
+      const untrusted = 'https://upos-sz-mirrorali.bilivideo.com/upgcxcode/test/dns/new.m4s'
+      const body = JSON.stringify(payload(untrusted))
+      const response = new Response(body)
+      const f = await fixture(t, mode !== 'catalog', false, async () => response)
+      if (mode === 'fixed') {
+        await f.settings.update({ fixedHost: TRUSTED_CATALOG[0] })
+        f.routes.invalidateForUserSetting()
+      }
+      const before = f.storage.get(EVIDENCE_KEY, null)
+      if (transport === 'Fetch') {
+        const result = await f.fakeWindow.fetch(url)
+        assert.deepEqual(f.fetchCalls, [url])
+        assert.equal(result, response)
+        assert.equal(result.bodyUsed, false)
+        assert.equal(await result.text(), body)
+      } else {
+        const xhr = new f.NativeXhr()
+        xhr.open('GET', url)
+        xhr.raw = body
+        xhr.send()
+        assert.deepEqual(xhr.sentUrls, [url])
+        xhr.receiveHeaders(200, {}, url)
+        xhr.completeNative(body.length)
+        assert.equal(xhr.responseText, body)
+      }
+      await new Promise<void>((resolve) => setImmediate(resolve))
+      assert.equal(f.transport.snapshot().lastPlayurl, null)
+      assert.equal(f.transport.snapshot().lastMediaRequest, null)
+      assert.equal(f.vault.match(untrusted).source, 'none')
+      assert.equal(f.routes.latestRequested('video'), null)
+      assert.equal(f.routes.latestRequested('audio'), null)
+      assert.deepEqual(f.storage.get(EVIDENCE_KEY, null), before)
+    })
+  }
+}
 
 for (const native of [false, true]) {
   test(`V231 strict fixed Fetch and preopened XHR use only the live host native=${native}`, async (t) => {
@@ -1136,7 +1175,6 @@ test('V233 Range trusted load precedes synchronous reuse and leaves the new requ
 test('V233 Range synthetic load cannot consume a video owner before the trusted terminal', async (t) => {
   const f = await mediaRangeFixture(t, 'video')
   const xhr = new f.NativeXhr()
-  await f.settings.update({ earlyRetryEnabled: false })
   f.open(xhr, 'bytes=0-399999')
   xhr.timeout = 19000
   xhr.send()
@@ -2075,10 +2113,12 @@ test('BR-03 transport treats invalid request identities as missing in Fetch and 
   }
 })
 
-async function blockedFixture(t: TestContext) {
-  const f = await fixture(t),
+async function blockedFixture(t: TestContext, native = true) {
+  const f = await fixture(t, native),
     xhr = new f.NativeXhr(),
     events: string[] = []
+  await f.settings.setCatalogEnabled(new URL(blockedUrl).hostname, false)
+  f.routes.invalidateForUserSetting()
   xhr.open('GET', blockedUrl)
   for (const name of ['readystatechange', 'error', 'abort', 'load', 'loadend'])
     xhr.addEventListener(name, () => events.push(name))
@@ -2786,10 +2826,8 @@ for (const type of ['readystatechange', 'abort'] as const) {
 }
 
 test('B4 queued error is owned by its request even when error callback reopens', async (t) => {
-  const f = await fixture(t),
-    xhr = new f.NativeXhr(),
-    events: string[] = []
-  xhr.open('GET', 'https://httpdns.bilivideo.com/resolve')
+  const { xhr } = await blockedFixture(t)
+  const events: string[] = []
   xhr.send()
   xhr.addEventListener(
     'error',
@@ -2965,21 +3003,31 @@ test('CONTROL: gated Fetch rejects the same stale blacklisted request', async (t
   assert.equal(f.fetchCalls.length, 0)
 })
 
-test('CONTROL: current-generation XHR blocks HTTPDNS in default Catalog mode', async (t) => {
-  const f = await fixture(t, false)
-  const xhr = new f.NativeXhr()
-  xhr.open('GET', 'https://httpdns.bilivideo.com/resolve')
+test('CONTROL: current-generation XHR rejects disabled media in Catalog mode', async (t) => {
+  const { xhr } = await blockedFixture(t, false)
   xhr.send()
   assert.equal(xhr.nativeSends, 0)
 })
 
-test('B1: stale XHR must not bypass HTTPDNS block in default Catalog mode', async (t) => {
+test('B1: stale XHR must not bypass disabled media in Catalog mode', async (t) => {
+  const { xhr, advanceGeneration } = await blockedFixture(t, false)
+  advanceGeneration()
+  xhr.send()
+  assert.equal(xhr.nativeSends, 0)
+})
+
+test('V234 HTTPDNS preopened XHR dispatches once after generation change', async (t) => {
   const f = await fixture(t, false)
   const xhr = new f.NativeXhr()
-  xhr.open('GET', 'https://httpdns.bilivideo.com/resolve')
+  const url = 'https://httpdns.bilivideo.com/resolve'
+  xhr.open('GET', url)
   f.advanceGeneration()
   xhr.send()
-  assert.equal(xhr.nativeSends, 0, 'generation change must not bypass enabled HTTPDNS block')
+  assert.deepEqual(xhr.sentUrls, [url])
+  xhr.complete()
+  assert.equal(xhr.responseText, xhr.raw)
+  assert.equal(f.transport.snapshot().lastPlayurl, null)
+  assert.equal(f.transport.snapshot().lastMediaRequest, null)
 })
 
 test('CONTROL: locally blocked XHR emits its own error and loadend', async (t) => {

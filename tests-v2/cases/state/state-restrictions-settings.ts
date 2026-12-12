@@ -6,7 +6,7 @@ import { TRUSTED_CATALOG } from '../../../src-v2/domain/catalog.ts'
 import { SignedRouteVault } from '../../../src-v2/state/signed-route-vault.ts'
 import { RestrictionStore } from '../../../src-v2/state/restriction-store.ts'
 import { EvidenceStore } from '../../../src-v2/state/evidence-store.ts'
-import { SettingsStore } from '../../../src-v2/state/settings-store.ts'
+import { SettingsStore, defaultSettings } from '../../../src-v2/state/settings-store.ts'
 import { SessionStore } from '../../../src-v2/state/session-store.ts'
 import { RouteCoordinator } from '../../../src-v2/application/routing/route-coordinator.ts'
 import { FakeStorage, DelayedSettingsStorage } from '../../support/storage.ts'
@@ -384,7 +384,11 @@ async function checkRestrictionAppliesToAudio12(t: TestContext): Promise<void> {
   legacyOnly.set('cdnHealth', { poisoned: true })
   legacyOnly.set('workerStats_v1', { created: 99 })
   const freshSettings = base.scope.own(new SettingsStore(legacyOnly, () => base.now))
-  assert.strictEqual(freshSettings.get().earlyRetryEnabled, true, 'v2 settings ignore every v1 key')
+  assert.deepEqual(
+    freshSettings.get(),
+    defaultSettings(base.now),
+    'v2 settings ignore every v1 key',
+  )
   assert.strictEqual(
     [...legacyOnly.values.keys()].includes('bilicdn.v2.settings'),
     false,

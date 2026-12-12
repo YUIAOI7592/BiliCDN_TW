@@ -299,6 +299,8 @@ async function checkMP4CatalogOnlyFetchRejectsRedirects3(t: TestContext): Promis
 
 async function checkSuccessfulMP4APIRemainsHTTP200ThroughFetch1(t: TestContext): Promise<void> {
   const base = createProgressiveTransportScenario(t)
+  const disabledHost = new URL(base.original).hostname
+  await base.settings.setCatalogEnabled(disabledHost, false)
   const response = await base.fakeWindow.fetch(base.api)
 
   assert.strictEqual(response.status, 200, 'successful MP4 API remains HTTP 200 through Fetch')
@@ -308,6 +310,9 @@ async function checkSuccessfulMP4APIRemainsHTTP200ThroughFetch1(t: TestContext):
     isCatalogHost(new URL(payload.data.durl[0]!.url).hostname),
     'Fetch emits Catalog MP4 primary',
   )
+  const item = payload.data.durl[0]!
+  for (const url of [item.url, ...item.backup_url])
+    assert.notEqual(new URL(url).hostname, disabledHost)
 }
 
 test('successful MP4 API remains HTTP 200 through Fetch [1]', { timeout: 5000 }, async (t) => {

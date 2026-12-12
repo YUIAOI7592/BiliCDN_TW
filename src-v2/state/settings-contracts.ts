@@ -3,10 +3,7 @@ export interface SettingsState {
   readonly disabled: boolean
   readonly fixedHost: string | null
   readonly considerNativeSources: boolean
-  readonly earlyRetryEnabled: boolean
   readonly catalogOverrides: Readonly<Record<string, boolean>>
-  readonly blockWebRtc: boolean
-  readonly blockHttpDns: boolean
   readonly updatedAt: number
 }
 

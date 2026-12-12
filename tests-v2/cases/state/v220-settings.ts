@@ -13,6 +13,80 @@ import { FakeStorage, DelayedSettingsStorage } from '../../support/storage.ts'
 import { deferred } from '../../support/deferred.ts'
 import { testScope } from '../../support/scope.ts'
 
+test('V234 retired switches stay out of local, remote and saved settings without migration writes', async (t) => {
+  const storage = new FakeStorage()
+  const [fixedHost, blocked] = TRUSTED_CATALOG
+  const active = {
+    schema: 2,
+    disabled: false,
+    fixedHost,
+    considerNativeSources: false,
+    catalogOverrides: { [fixedHost]: true, [blocked]: false },
+    updatedAt: 900,
+  }
+  const old = { ...active, earlyRetryEnabled: false, blockWebRtc: false, blockHttpDns: true }
+  storage.set(SETTINGS_KEY, old)
+  const settings = testScope(t).own(new SettingsStore(storage, () => 1000))
+  assert.deepEqual(settings.get(), active)
+  assert.deepEqual(storage.get(SETTINGS_KEY, null), old)
+  const remote = {
+    ...old,
+    earlyRetryEnabled: true,
+    blockWebRtc: true,
+    blockHttpDns: false,
+    updatedAt: 950,
+  }
+  storage.remote(SETTINGS_KEY, remote)
+  assert.deepEqual(settings.get(), { ...active, updatedAt: 950 })
+  assert.deepEqual(storage.get(SETTINGS_KEY, null), remote)
+  await settings.update({ disabled: true })
+  assert.deepEqual(storage.get(SETTINGS_KEY, null), { ...active, disabled: true, updatedAt: 1000 })
+})
+
+test('V234 WebRTC preserves changed descriptor flags on release', (t) => {
+  const scope = testScope(t)
+  const settings = scope.own(new SettingsStore(new FakeStorage(), () => 1000))
+  const page = { RTCPeerConnection: class {} }
+  scope.defineGlobal('unsafeWindow', { configurable: true, value: page })
+  const adapter = scope.own(new WebRtcAdapter(settings))
+  adapter.install()
+  Object.defineProperty(page, 'RTCPeerConnection', { enumerable: false })
+  const replacement = Object.getOwnPropertyDescriptor(page, 'RTCPeerConnection')
+  adapter.dispose()
+  assert.deepEqual(Object.getOwnPropertyDescriptor(page, 'RTCPeerConnection'), replacement)
+})
+
+test('V234 WebRTC ignores old switches and restores only owned APIs across power changes', async (t) => {
+  const scope = testScope(t)
+  const storage = new FakeStorage()
+  const old = { schema: 2, blockWebRtc: false }
+  storage.set(SETTINGS_KEY, old)
+  const settings = scope.own(new SettingsStore(storage, () => 1000))
+  const page = { RTCPeerConnection: class {}, mozRTCPeerConnection: class {} }
+  Object.defineProperty(page, 'webkitRTCPeerConnection', {
+    configurable: true,
+    get: () => class {},
+  })
+  const original = Object.getOwnPropertyDescriptors(page)
+  scope.defineGlobal('unsafeWindow', { configurable: true, value: page })
+  const adapter = scope.own(new WebRtcAdapter(settings))
+  adapter.install()
+  for (const name of [...Object.keys(original), 'RTCDataChannel']) {
+    assert.equal(typeof Object.getOwnPropertyDescriptor(page, name)?.get, 'function')
+    assert.equal(Reflect.get(page, name), undefined)
+  }
+  await settings.update({ disabled: true })
+  assert.deepEqual(Object.getOwnPropertyDescriptors(page), original)
+  storage.remote(SETTINGS_KEY, { ...old, disabled: false })
+  assert.equal(page.RTCPeerConnection, undefined)
+  const replacement = class {}
+  Object.defineProperty(page, 'RTCPeerConnection', { configurable: true, value: replacement })
+  adapter.dispose()
+  assert.equal(page.RTCPeerConnection, replacement)
+  assert.equal(page.mozRTCPeerConnection, original.mozRTCPeerConnection.value)
+  assert.equal(Object.hasOwn(page, 'RTCDataChannel'), false)
+})
+
 for (const [label, value, expected] of [
   ['new installation', undefined, true],
   ['missing field', { schema: 2 }, true],
@@ -34,7 +108,7 @@ test('reset after a wall-clock correction converges in storage, both stores and 
   const scope = testScope(t)
   let now = 2_000_000
   const storage = new FakeStorage()
-  storage.set(SETTINGS_KEY, { ...defaultSettings(now), blockWebRtc: false })
+  storage.set(SETTINGS_KEY, { ...defaultSettings(now), disabled: true })
   let writes = 0
   const save = storage.set.bind(storage)
   storage.set = (key, value) => {
@@ -55,7 +129,7 @@ test('reset after a wall-clock correction converges in storage, both stores and 
   const persisted = storage.get(SETTINGS_KEY, defaultSettings(now))
   storage.remote(SETTINGS_KEY, persisted)
   assert.equal(writes, 1)
-  assert.equal(persisted.blockWebRtc, true)
+  assert.equal(persisted.disabled, false)
   assert.deepEqual(
     {
       returned,
@@ -69,7 +143,7 @@ test('reset after a wall-clock correction converges in storage, both stores and 
 
 test('late settings notifications reread authority and preserve the cache on read failure', (t) => {
   const storage = new FakeStorage()
-  const old = { ...defaultSettings(2_000_000), blockWebRtc: false }
+  const old = { ...defaultSettings(2_000_000), disabled: true }
   const current = defaultSettings(200_000)
   storage.set(SETTINGS_KEY, old)
   let now = old.updatedAt
@@ -139,10 +213,8 @@ for (const command of ['update', 'catalog', 'reset'] as const) {
     const saved: SettingsState = {
       ...defaultSettings(900),
       disabled: true,
-      earlyRetryEnabled: false,
       fixedHost,
       catalogOverrides: { [fixedHost]: true, [changedHost]: false },
-      blockHttpDns: false,
     }
     let persisted = saved,
       failRead = false,
@@ -167,7 +239,7 @@ for (const command of ['update', 'catalog', 'reset'] as const) {
     const settings = scope.own(new SettingsStore(new TampermonkeyStorage(), () => 1000))
     const run =
       command === 'update'
-        ? () => settings.update({ blockWebRtc: false, considerNativeSources: false })
+        ? () => settings.update({ disabled: false, considerNativeSources: false })
         : command === 'catalog'
           ? () => settings.setCatalogEnabled(changedHost, true)
           : () => settings.reset()
@@ -180,7 +252,7 @@ for (const command of ['update', 'catalog', 'reset'] as const) {
     failRead = false
     const expected =
       command === 'update'
-        ? { ...saved, blockWebRtc: false, considerNativeSources: false, updatedAt: 1000 }
+        ? { ...saved, disabled: false, considerNativeSources: false, updatedAt: 1000 }
         : command === 'catalog'
           ? {
               ...saved,
@@ -206,29 +278,29 @@ test('V2221 a settings subscriber failure cannot strand restrictive updates or h
   )
   const observed: boolean[][] = []
   scope.defer(
-    settings.subscribe(({ earlyRetryEnabled, considerNativeSources }) => {
-      observed.push([earlyRetryEnabled, considerNativeSources])
+    settings.subscribe(({ disabled, considerNativeSources }) => {
+      observed.push([disabled, considerNativeSources])
     }),
   )
 
-  const off = await settings.update({ earlyRetryEnabled: false, considerNativeSources: false })
-  assert.equal(off.earlyRetryEnabled, false)
+  const off = await settings.update({ disabled: true, considerNativeSources: false })
+  assert.equal(off.disabled, true)
   assert.equal(off.considerNativeSources, false)
-  assert.deepEqual(observed[0], [false, true])
-  assert.deepEqual(observed.at(-1), [false, false])
+  assert.deepEqual(observed[0], [false, false])
+  assert.deepEqual(observed.at(-1), [true, false])
   assert.deepEqual(storage.get(SETTINGS_KEY, null), off)
 
-  const enabled = await settings.update({ earlyRetryEnabled: true, considerNativeSources: true })
+  const enabled = await settings.update({ disabled: false, considerNativeSources: true })
   assert.deepEqual(settings.get(), enabled)
   assert.deepEqual(storage.get(SETTINGS_KEY, null), enabled)
-  assert.deepEqual(observed.at(-1), [true, true])
+  assert.deepEqual(observed.at(-1), [false, true])
 })
 
 test('V2221 settings can save a genuinely missing record', async (t) => {
   const storage = new FakeStorage()
   const settings = testScope(t).own(new SettingsStore(storage, () => 1000))
-  const saved = await settings.update({ blockWebRtc: false })
-  assert.deepEqual(saved, { ...defaultSettings(1000), blockWebRtc: false, updatedAt: 1001 })
+  const saved = await settings.update({ disabled: true })
+  assert.deepEqual(saved, { ...defaultSettings(1000), disabled: true, updatedAt: 1001 })
   assert.deepEqual(storage.get(SETTINGS_KEY, null), saved)
 })
 
@@ -239,7 +311,7 @@ for (const change of ['local update', 'remote notification', 'wall-clock correct
       resumeReset = deferred<void>()
     const storage = new FakeStorage()
     let now = change === 'wall-clock correction' ? 2_000_000 : 1_000
-    storage.set(SETTINGS_KEY, { ...defaultSettings(now === 1_000 ? 900 : now), blockWebRtc: false })
+    storage.set(SETTINGS_KEY, { ...defaultSettings(now === 1_000 ? 900 : now), disabled: true })
     const withLock = storage.withLock.bind(storage)
     let hold = true,
       writes = 0
@@ -276,9 +348,9 @@ for (const change of ['local update', 'remote notification', 'wall-clock correct
     const savedAt = change === 'wall-clock correction' ? 301_000 : 1000
     assert.deepEqual(storage.get(SETTINGS_KEY, null), defaultSettings(savedAt))
     assert.equal(settings.get().considerNativeSources, false)
-    assert.equal(settings.get().earlyRetryEnabled, false)
-    const newer = { ...defaultSettings(1001), blockWebRtc: false }
-    if (change === 'local update') await settings.update({ blockWebRtc: false })
+    assert.equal(settings.get().disabled, true)
+    const newer = { ...defaultSettings(1001), disabled: true }
+    if (change === 'local update') await settings.update({ disabled: true })
     else storage.remote(SETTINGS_KEY, newer)
     assert.equal(settings.get().updatedAt, 1001)
     assert.equal(page.RTCPeerConnection, NativePeerConnection)

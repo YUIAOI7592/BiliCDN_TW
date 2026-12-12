@@ -2,11 +2,7 @@ import { challengeOnce } from '../../support/challenge.ts'
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { type TestContext } from 'node:test'
-import {
-  TRUSTED_CATALOG,
-  DEFAULT_UNAVAILABLE_HOSTS,
-  isCatalogHost,
-} from '../../../src-v2/domain/catalog.ts'
+import { TRUSTED_CATALOG, isCatalogHost } from '../../../src-v2/domain/catalog.ts'
 import {
   createProgressiveSourceUrls,
   createRoutingResources,
@@ -161,8 +157,8 @@ async function checkCatalogSourceResolvesTheFirstLegalSameSegmentBackupWhenThe(
     )
     assert.strictEqual(
       planned.ranking.filter((row) => row.eligible).length,
-      TRUSTED_CATALOG.length - DEFAULT_UNAVAILABLE_HOSTS.size,
-      'default-unavailable hosts remain excluded until enabled',
+      14,
+      'all fourteen trusted hosts are eligible without overrides',
     )
     const playerUrls = base.routes.playerOutput(base.rep1, base.opaque, planned, [
       base.opaque,

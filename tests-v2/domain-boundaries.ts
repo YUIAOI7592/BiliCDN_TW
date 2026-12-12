@@ -6,7 +6,6 @@ import {
   TRUSTED_CATALOG,
   DEFAULT_UNAVAILABLE_HOSTS,
 } from '../src-v2/domain/catalog.ts'
-import { isHttpDnsUrl } from '../src-v2/domain/url-policy.ts'
 import {
   catalogRestrictions,
   catalogCandidates,
@@ -19,9 +18,9 @@ async function checkExplicitUrlBases(t: TestContext): Promise<void> {
   testScope(t)
   assert.strictEqual(typeof location, 'undefined', 'domain suite has no browser location')
   assert.strictEqual(
-    isHttpDnsUrl('https://httpdns.bilivideo.com/resolve'),
+    isPlayurlApi('https://api.bilibili.com/x/player/wbi/playurl'),
     true,
-    'absolute HTTPDNS classification is independent of browser globals',
+    'absolute playurl classification is independent of browser globals',
   )
   assert.strictEqual(
     isPlayurlApi('/x/player/wbi/playurl', 'https://api.bilibili.com/'),
@@ -34,23 +33,22 @@ async function checkExplicitUrlBases(t: TestContext): Promise<void> {
     'base host does not grant API authority',
   )
   assert.strictEqual(
-    isHttpDnsUrl('/resolve', 'https://httpdns.bilivideo.com/'),
-    true,
-    'relative HTTPDNS uses explicit base',
+    isPlayurlApi('/x/player/wbi/playurl'),
+    false,
+    'relative URL without base is not admitted',
   )
-  assert.strictEqual(isHttpDnsUrl('/resolve'), false, 'relative URL without base is not admitted')
   const primary = TRUSTED_CATALOG[0]!
-  const unavailable = [...DEFAULT_UNAVAILABLE_HOSTS][0]!
-  const restrictions = catalogRestrictions({ [primary]: false, [unavailable]: true })
+  const other = TRUSTED_CATALOG[1]!
+  const restrictions = catalogRestrictions({ [primary]: false, [other]: true })
   assert.strictEqual(
     restrictions.disabledCatalogHosts.has(primary),
     true,
     'explicit Catalog disable enters the restriction snapshot',
   )
   assert.strictEqual(
-    restrictions.defaultUnavailableHosts.has(unavailable),
+    restrictions.disabledCatalogHosts.has(other),
     false,
-    'explicit Catalog enable removes only the default restriction',
+    'explicit Catalog enable does not override another host',
   )
   assert.deepEqual(
     catalogCandidates('audio', new Set([primary])),
@@ -137,6 +135,31 @@ async function checkCatalogBackupOrder(t: TestContext): Promise<void> {
   assert.equal(measured.length, 5)
   assert.equal(measured.includes(unavailable), false)
 }
+
+test('V234 all fourteen Catalog hosts are usable by default and explicit restrictions still win', (t) => {
+  testScope(t)
+  assert.equal(new Set(TRUSTED_CATALOG).size, 14)
+  assert.equal(DEFAULT_UNAVAILABLE_HOSTS.size, 0)
+  assert.equal(catalogRestrictions({}).defaultUnavailableHosts.size, 0)
+  for (const host of TRUSTED_CATALOG) {
+    const open = {
+      blackHosts: new Set<string>(),
+      deadHosts: new Set<string>(),
+      overrides: {},
+      circuitUntil: 0,
+    }
+    const enabled = { ...open, overrides: { [host]: true } }
+    assert.equal(hardRestriction(host, open, 100), null, host)
+    assert.equal(
+      hardRestriction(host, { ...open, overrides: { [host]: false } }, 100),
+      'catalog-disabled',
+    )
+    assert.equal(hardRestriction(host, { ...enabled, blackHosts: new Set([host]) }, 100), 'black')
+    assert.equal(hardRestriction(host, { ...enabled, deadHosts: new Set([host]) }, 100), 'dead')
+    assert.equal(hardRestriction(host, { ...enabled, circuitUntil: 101 }, 100), 'circuit-open')
+    assert.equal(hardRestriction(host, { ...open, fixedHost: host }, 100), null)
+  }
+})
 
 test('domain suite has no browser location [1]', { timeout: 5000 }, async (t) => {
   await checkExplicitUrlBases(t)

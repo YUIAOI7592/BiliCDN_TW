@@ -46,7 +46,10 @@ async function createNativeRoutingScenario(t: TestContext) {
   const transitionVault = new SignedRouteVault()
   transitionVault.reset(transitionState.generation, transitionState.epoch)
   const transitionSettings = scope.own(new CatalogSettingsStore(transitionStorage, () => now))
-  await transitionSettings.update({ considerNativeSources: true })
+  await transitionSettings.update({
+    considerNativeSources: true,
+    catalogOverrides: { 'upos-sz-mirrorcosov.bilivideo.com': false },
+  })
   const transitionRestrictions = scope.own(new RestrictionStore(transitionStorage, () => now))
   const transitionRoutes = new RouteCoordinator(
     clock,

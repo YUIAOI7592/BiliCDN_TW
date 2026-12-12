@@ -3,24 +3,7 @@ import { type StoragePort } from '../platform/storage-port.ts'
 import { type SettingsChange, type SettingsState, type SettingsPort } from './settings-contracts.ts'
 export const SETTINGS_KEY = 'bilicdn.v2.settings'
 
-const BOOLEAN_DEFAULTS = Object.freeze({
-  disabled: false,
-  considerNativeSources: true,
-  earlyRetryEnabled: true,
-  blockWebRtc: true,
-  blockHttpDns: true,
-})
-type BooleanSetting = keyof typeof BOOLEAN_DEFAULTS
-const booleanSettings = (raw: Record<string, unknown>) =>
-  Object.fromEntries(
-    Object.entries(BOOLEAN_DEFAULTS).map(([key, fallback]) => {
-      const value = raw[key]
-      return [key, typeof value === 'boolean' ? value : fallback]
-    }),
-  ) as Record<BooleanSetting, boolean>
-
-const SUPPRESSED_SETTINGS = ['earlyRetryEnabled', 'considerNativeSources'] as const
-type SuppressedSetting = (typeof SUPPRESSED_SETTINGS)[number]
+const BOOLEAN_DEFAULTS = Object.freeze({ disabled: false, considerNativeSources: true })
 type SettingsStorage = Pick<StoragePort, 'get' | 'set' | 'listen' | 'withLock'> &
   Required<Pick<StoragePort, 'readResult'>>
 
@@ -45,9 +28,14 @@ const parseSettings = (value: unknown, now: number): SettingsState => {
   }
   const fixedHost =
     typeof raw.fixedHost === 'string' && isCatalogHost(raw.fixedHost) ? raw.fixedHost : null
+  const { disabled, considerNativeSources } = raw
   return Object.freeze({
     schema: 2,
-    ...booleanSettings(raw),
+    disabled: typeof disabled === 'boolean' ? disabled : BOOLEAN_DEFAULTS.disabled,
+    considerNativeSources:
+      typeof considerNativeSources === 'boolean'
+        ? considerNativeSources
+        : BOOLEAN_DEFAULTS.considerNativeSources,
     fixedHost,
     catalogOverrides: Object.freeze(overrides),
     updatedAt: Number.isFinite(raw.updatedAt)
@@ -57,10 +45,7 @@ const parseSettings = (value: unknown, now: number): SettingsState => {
 }
 
 export class SettingsStore implements SettingsPort {
-  #pendingOff: Record<SuppressedSetting, number> = {
-    earlyRetryEnabled: 0,
-    considerNativeSources: 0,
-  }
+  #pendingNativeOff = 0
   #state: SettingsState
   #revision = 0
   #listeners = new Set<(state: SettingsState) => void>()
@@ -77,20 +62,16 @@ export class SettingsStore implements SettingsPort {
   }
 
   get(): SettingsState {
-    if (!SUPPRESSED_SETTINGS.some((key) => this.#pendingOff[key] > 0)) return this.#state
-    const suppressed = SUPPRESSED_SETTINGS.filter((key) => this.#pendingOff[key] > 0)
-    return Object.freeze({
-      ...this.#state,
-      ...Object.fromEntries(suppressed.map((key) => [key, false])),
-    })
+    if (!this.#pendingNativeOff) return this.#state
+    return Object.freeze({ ...this.#state, considerNativeSources: false })
   }
 
-  #holdOff(keys: readonly SuppressedSetting[]): () => void {
-    for (const key of keys) this.#pendingOff[key]++
-    if (keys.length) this.#emit()
+  #holdNativeOff(): () => void {
+    this.#pendingNativeOff++
+    this.#emit()
     return () => {
-      for (const key of keys) this.#pendingOff[key]--
-      if (keys.length) this.#emit()
+      this.#pendingNativeOff--
+      this.#emit()
     }
   }
 
@@ -138,13 +119,7 @@ export class SettingsStore implements SettingsPort {
   }
 
   async update(change: SettingsChange): Promise<SettingsState> {
-    // Retained restrictive settings keep their notification order.
-    const releaseEarlyRetry = this.#holdOff(
-      change.earlyRetryEnabled === false ? ['earlyRetryEnabled'] : [],
-    )
-    const releaseNative = this.#holdOff(
-      change.considerNativeSources === false ? ['considerNativeSources'] : [],
-    )
+    const releaseNative = change.considerNativeSources === false ? this.#holdNativeOff() : null
     try {
       return await this.storage.withLock('settings', () => {
         const current = this.#readForWrite()
@@ -152,8 +127,7 @@ export class SettingsStore implements SettingsPort {
         return this.#publishSaved(this.#save({ ...current, ...change }, current, now))
       })
     } finally {
-      releaseEarlyRetry()
-      releaseNative()
+      releaseNative?.()
     }
   }
 
@@ -173,7 +147,7 @@ export class SettingsStore implements SettingsPort {
   }
 
   async reset(): Promise<SettingsState> {
-    const release = this.#holdOff(['considerNativeSources', 'earlyRetryEnabled'])
+    const release = this.#holdNativeOff()
     try {
       const saved = await this.storage.withLock('settings', () => {
         const now = this.now(),

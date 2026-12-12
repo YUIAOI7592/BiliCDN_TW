@@ -17,9 +17,10 @@ import { start, finish } from '../../support/route-dispatch.ts'
 import { createTransportHookResources } from './adapters-resources.ts'
 
 const forbiddenUrl = 'https://upos-sz-mirrorcosov.bilivideo.com/upgcxcode/test/output/1.m4s?k=1'
-function outputFixture(t: TestContext) {
+async function outputFixture(t: TestContext) {
   const scope = testScope(t),
     f = fixture(scope)
+  await f.settings.setCatalogEnabled(new URL(forbiddenUrl).hostname, false)
   const outputItem = {
     id: 80,
     codecid: 13,
@@ -36,7 +37,7 @@ function outputFixture(t: TestContext) {
 }
 
 async function createFallbackObservationContext(t: TestContext) {
-  const f = outputFixture(t),
+  const f = await outputFixture(t),
     now = f.clock.now()
   const alternateOutput = f.outputItem.backup_url.find(
     (url) => new URL(url).host !== new URL(f.outputItem.base_url).host,
@@ -82,7 +83,7 @@ async function createFallbackObservationContext(t: TestContext) {
 }
 
 async function createBlockedTransportContext(t: TestContext) {
-  const f = outputFixture(t),
+  const f = await outputFixture(t),
     hooks = await createTransportHookResources()
   installProgressEvent(f.scope)
   f.scope.defineGlobal('unsafeWindow', { configurable: true, value: hooks.fakeWindow })
@@ -332,7 +333,7 @@ async function checkBlockedTransport(t: TestContext): Promise<void> {
   assert.strictEqual(
     base.exceptionalXhr.nativeSends,
     0,
-    'XHR does not send default-unavailable PCDN-marked media',
+    'XHR does not send manually disabled PCDN-marked media',
   )
   const fetchCountBeforeBlock = base.nativeFetchCalls
   let fetchBlocked = false
@@ -353,7 +354,7 @@ async function checkBlockedTransport(t: TestContext): Promise<void> {
   } catch {
     exceptionalFetchBlocked = true
   }
-  assert.ok(exceptionalFetchBlocked, 'Fetch does not send default-unavailable PCDN-marked media')
+  assert.ok(exceptionalFetchBlocked, 'Fetch does not send manually disabled PCDN-marked media')
   assert.strictEqual(
     base.nativeFetchCalls,
     fetchCountBeforeBlock,
@@ -402,7 +403,7 @@ async function checkFallbackObservation(t: TestContext): Promise<void> {
   assert.notEqual(
     challenger.decision.host,
     TRUSTED_CATALOG[1],
-    'default-unavailable cosov is excluded',
+    'manually disabled cosov is excluded',
   )
   assert.notEqual(
     challenger.decision.host,
@@ -491,13 +492,9 @@ test('weak query match is not a backup capability [13]', { timeout: 5000 }, asyn
   await checkFallbackObservation(t)
 })
 
-test(
-  'XHR does not send default-unavailable PCDN-marked media [15]',
-  { timeout: 5000 },
-  async (t) => {
-    await checkBlockedTransport(t)
-  },
-)
+test('XHR does not send manually disabled PCDN-marked media [15]', { timeout: 5000 }, async (t) => {
+  await checkBlockedTransport(t)
+})
 
 test(
   'play observer installed on first paused tick, not thirty seconds later [16]',

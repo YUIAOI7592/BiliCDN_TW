@@ -667,7 +667,6 @@ export class RouteCoordinator implements RouteCoordinatorPort {
     return (
       currentOwner &&
       !this.networkProtected('video') &&
-      settings.earlyRetryEnabled &&
       !settings.disabled &&
       !state.disabled &&
       !settings.fixedHost &&

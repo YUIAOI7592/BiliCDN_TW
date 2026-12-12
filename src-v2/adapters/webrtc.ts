@@ -20,10 +20,8 @@ export class WebRtcAdapter {
 
   install(): void {
     if (this.#unsubscribe) return
-    this.#apply(!this.settings.get().disabled && this.settings.get().blockWebRtc)
-    this.#unsubscribe = this.settings.subscribe((state) =>
-      this.#apply(!state.disabled && state.blockWebRtc),
-    )
+    this.#apply(!this.settings.get().disabled)
+    this.#unsubscribe = this.settings.subscribe((state) => this.#apply(!state.disabled))
   }
 
   dispose(): void {
@@ -65,7 +63,13 @@ export class WebRtcAdapter {
     for (const [name, entry] of this.#original) {
       try {
         const current = Object.getOwnPropertyDescriptor(unsafeWindow, name)
-        if (current?.get !== entry.getter || current.set !== entry.setter) continue
+        if (
+          current?.get !== entry.getter ||
+          current.set !== entry.setter ||
+          current.enumerable !== (entry.descriptor?.enumerable ?? true) ||
+          !current.configurable
+        )
+          continue
         if (entry.descriptor) Object.defineProperty(unsafeWindow, name, entry.descriptor)
         else delete (unsafeWindow as unknown as Record<string, unknown>)[name]
       } catch {

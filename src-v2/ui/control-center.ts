@@ -9,7 +9,7 @@ import {
 import { createControlCenterStyle } from './styles.ts'
 import { createButton } from './elements.ts'
 import { renderOverview } from './overview-view.ts'
-import { renderSettings } from './settings-view.ts'
+import { renderMaintenance } from './maintenance-view.ts'
 import { renderCdn } from './cdn-view.ts'
 export class ControlCenter implements ShowControlCenterPort {
   #host: HTMLDivElement | null = null
@@ -157,7 +157,7 @@ export class ControlCenter implements ShowControlCenterPort {
     for (const [page, label] of [
       ['overview', '總覽'],
       ['cdn', 'CDN'],
-      ['settings', '播放設定'],
+      ['maintenance', '維護工具'],
     ] as const) {
       const tab = createButton(label, () => {
         if (this.#open && this.#tabs[page] === tab) this.#navigate(page)
@@ -208,7 +208,7 @@ export class ControlCenter implements ShowControlCenterPort {
         ? renderOverview(this.#frame, actions, this.deps.now, model)
         : page === 'cdn'
           ? renderCdn(this.deps.commands, this.#frame, actions, model)
-          : renderSettings(this.deps.commands, this.#frame, actions, model)
+          : renderMaintenance(this.deps.commands, this.#frame, actions)
     this.#refresh(model)
   }
 

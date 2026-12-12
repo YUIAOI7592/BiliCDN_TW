@@ -6,18 +6,23 @@ export const first = 'upos-sz-mirroraliov.bilivideo.com'
 export const alternative = 'upos-sz-mirrorali.bilivideo.com'
 export const api = 'https://api.bilibili.com/x/player/playurl?cid=100001'
 export const range = 'bytes=65536-131071'
-const otherEnabled = [
+// Pin the fixture's allowed routes independently of the installed script's defaults.
+const otherCatalogHosts = [
+  'upos-sz-mirrorcosov',
   'upos-sz-mirroralib',
   'upos-sz-mirrorali02',
   'upos-sz-mirrorbos',
   'upos-tf-all-tx',
   'upos-sz-mirrorcos',
+  'upos-sz-mirrorhwov',
+  'upos-sz-mirrorhw',
+  'upos-hz-mirroraliov',
   'cn-hk-eq-01-03',
   'cn-hk-eq-01-05',
   'cn-hk-eq-01-01',
 ]
 export function catalogOverrides(allowed: readonly string[]): Record<string, boolean> {
-  const hosts = [first, alternative, ...otherEnabled.map((host) => host + '.bilivideo.com')]
+  const hosts = [first, alternative, ...otherCatalogHosts.map((host) => host + '.bilivideo.com')]
   return Object.fromEntries(hosts.map((host) => [host, allowed.includes(host)]))
 }
 export function setup(page: ArtifactPage, artifact: Artifact, fixed = true) {

@@ -10,6 +10,7 @@ import {
 } from '../../../src-v2/domain/transport-model.ts'
 import { TransportAdapter } from '../../../src-v2/adapters/transport/transport.ts'
 import { createRuntimeIds } from '../../../src-v2/platform/runtime-ids.ts'
+import { SETTINGS_KEY } from '../../../src-v2/state/settings-store.ts'
 const first = 'upos-sz-mirroraliov.bilivideo.com'
 const alternative = 'upos-sz-mirrorbos.bilivideo.com'
 
@@ -34,7 +35,7 @@ async function routeFixture(
 ) {
   const scope = testScope(t),
     f = fixture(scope)
-  await f.settings.update({ earlyRetryEnabled: true, considerNativeSources: native })
+  await f.settings.update({ considerNativeSources: native })
   const state = f.session.get(),
     original = media('retry', 'video.m4s')
   const rep = f.vault.register({
@@ -148,6 +149,21 @@ const slowerProof = {
   elapsedMs: 200,
   ttfbMs: 20,
 }
+
+test('V234 retired retry switch cannot suppress a qualified Catalog XHR', async (t) => {
+  const f = await xhrFixture(t)
+  f.storage.remote(SETTINGS_KEY, { ...f.settings.get(), earlyRetryEnabled: false })
+  const sample = await f.ready(f.open())
+  assert.ok(sample, 'a qualified video XHR should still be observed')
+  assert.equal(f.routes.earlyRetryRequestCurrent(sample.request), true)
+  const permit = f.routes.prepareEarlyRetry(sample.request, alternative, {
+    kind: 'video',
+    requiredMbps: 2,
+    highDemand: false,
+  })
+  assert.ok(permit)
+  assert.equal(f.transport.arm(sample.request.requestId, permit), true)
+})
 
 test('V2213 retry route lists every qualified alternative in Catalog order', async (t) => {
   const f = await routeFixture(t, { additionalProofs: [slowerProof] }),
@@ -612,7 +628,7 @@ for (const exclusion of [
   test(`V2212 retry qualification: zero timeout still respects ${exclusion}`, async (t) => {
     const f = await xhrFixture(t)
     installProgressEvent(f.scope)
-    if (exclusion === 'disabled') await f.settings.update({ earlyRetryEnabled: false })
+    if (exclusion === 'disabled') await f.settings.update({ disabled: true })
     let url = f.original
     if (exclusion === 'audio') {
       url = media('retry', 'audio.m4s')
@@ -952,7 +968,7 @@ test('UP141-RETRY restoring hooks preserves a replacement getter that retained o
 
 test('UP141-RETRY off-mode timeout assignment delegates native setter without extra getter reads', async (t) => {
   const f = await xhrFixture(t, 'throwing-timeout-getter')
-  await f.settings.update({ earlyRetryEnabled: false })
+  await f.settings.update({ disabled: true })
   const xhr = new f.NativeXhr()
   assert.doesNotThrow(() => {
     xhr.timeout = 7
@@ -1000,7 +1016,6 @@ test('UP141-RETRY synthetic timeout and load cannot become native retry handoff 
 for (const mode of ['synthetic-terminal', 'synthetic-bytes', 'native'] as const) {
   test(`V2211 ordinary XHR ${mode} has independent native circuit proof with positive timeout`, async (t) => {
     const f = await xhrFixture(t)
-    await f.settings.update({ earlyRetryEnabled: false })
     const observations: TransportObservation[] = [],
       observe = f.routes.observe.bind(f.routes)
     f.routes.observe = async (observation) => {

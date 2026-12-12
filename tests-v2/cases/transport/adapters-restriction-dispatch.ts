@@ -9,9 +9,10 @@ import { fixture } from '../routing/routing-fixture.ts'
 import { createTransportHookResources } from './adapters-resources.ts'
 
 const forbiddenUrl = 'https://upos-sz-mirrorcosov.bilivideo.com/upgcxcode/test/output/1.m4s?k=1'
-function outputFixture(t: TestContext) {
+async function outputFixture(t: TestContext) {
   const scope = testScope(t),
     f = fixture(scope)
+  await f.settings.setCatalogEnabled(new URL(forbiddenUrl).hostname, false)
   const item = {
     id: 80,
     codecid: 13,
@@ -26,7 +27,7 @@ function outputFixture(t: TestContext) {
 
 for (const type of ['black', 'dead'] as const) {
   test(`${type} invalidates cached fallback on next request [9]`, { timeout: 5000 }, async (t) => {
-    const f = outputFixture(t)
+    const f = await outputFixture(t)
     const alternate = f.item.backup_url.find(
       (url) => new URL(url).host !== new URL(f.item.base_url).host,
     )
@@ -127,7 +128,7 @@ test(
   'V221 XHR retains single dispatch and before-send restriction checks',
   { timeout: 5000 },
   async (t) => {
-    const f = outputFixture(t)
+    const f = await outputFixture(t)
     installProgressEvent(f.scope)
     const { fakeWindow, FakeXhr } = await createTransportHookResources()
     f.scope.defineGlobal('unsafeWindow', { configurable: true, value: fakeWindow })

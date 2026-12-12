@@ -153,7 +153,7 @@ test('UP141-ROUTE invalid or success-free evidence cannot gain measured backup p
   assert.equal(new URL(result.backups[1]!).hostname, cos)
 })
 
-test('UP141-ROUTE integration enables all HK candidates and preserves the four old defaults', () => {
+test('UP141-ROUTE integration enables all HK candidates and the four formerly disabled hosts', () => {
   const hk = [
     'cn-hk-eq-01-03.bilivideo.com',
     'cn-hk-eq-01-05.bilivideo.com',
@@ -169,12 +169,14 @@ test('UP141-ROUTE integration enables all HK candidates and preserves the four o
     assert.equal(catalogHostFamily(host), 'hk-eq-01')
   }
   assert.equal(TRUSTED_CATALOG.length, 14)
-  assert.equal(DEFAULT_UNAVAILABLE_HOSTS.size, 4)
+  assert.equal(DEFAULT_UNAVAILABLE_HOSTS.size, 0)
   for (const host of [
     'upos-sz-mirrorcosov.bilivideo.com',
     'upos-sz-mirrorhwov.bilivideo.com',
     'upos-sz-mirrorhw.bilivideo.com',
     'upos-hz-mirroraliov.bilivideo.com',
-  ])
-    assert.ok(DEFAULT_UNAVAILABLE_HOSTS.has(host))
+  ]) {
+    assert.ok(isCatalogHost(host))
+    assert.equal(DEFAULT_UNAVAILABLE_HOSTS.has(host), false)
+  }
 })

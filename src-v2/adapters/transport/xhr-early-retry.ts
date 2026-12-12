@@ -101,7 +101,6 @@ export class XhrEarlyRetry implements InFlightVideoPort {
       this.#capable &&
       this.#ownsDescriptor() &&
       !!this.routes &&
-      this.context.settings.get().earlyRetryEnabled === true &&
       !this.context.settings.get().disabled
     )
   }

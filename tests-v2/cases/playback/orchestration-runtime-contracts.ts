@@ -362,7 +362,13 @@ async function checkNativeSwitchInvalidatesPlansBeforeCancellingProbeAndRecovery
     'remote settings use the same coordination path',
   )
   base.calls.length = 0
-  await base.settings.update({ blockHttpDns: false })
+  base.storage.remote('bilicdn.v2.settings', {
+    ...base.settings.get(),
+    blockHttpDns: false,
+    earlyRetryEnabled: false,
+    blockWebRtc: false,
+    updatedAt: base.settings.get().updatedAt + 1,
+  })
   assert.strictEqual(
     base.calls.join(','),
     'visibility',

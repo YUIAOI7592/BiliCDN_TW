@@ -64,7 +64,6 @@ export class PlayerMonitor implements MonitorPort {
     private readonly settings: {
       get(): {
         readonly disabled: boolean
-        readonly earlyRetryEnabled?: boolean
         readonly fixedHost?: string | null
         readonly considerNativeSources?: boolean
       }
@@ -279,7 +278,6 @@ export class PlayerMonitor implements MonitorPort {
       this.earlyRetry?.cancel('network-protected')
     else
       this.earlyRetry?.tick({
-        enabled: retrySettings.earlyRetryEnabled === true,
         disabled,
         catalogOnly: !retrySettings.considerNativeSources,
         fixedHost: !!retrySettings.fixedHost,
