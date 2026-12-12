@@ -51,7 +51,7 @@ async function createFetchRequestResources() {
     dispatchRejected(request: RequestContext): void {
       dispatch.push(`reject:${request.dispatchSequence}`)
     },
-    noteXhrAudioRange(): void {},
+    noteMediaRange(): void {},
     isCatalogOnly(): boolean {
       return false
     },

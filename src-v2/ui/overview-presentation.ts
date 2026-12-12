@@ -2,7 +2,14 @@ import { observedPlaybackDemand } from '../domain/playback-demand.ts'
 import { capacityGrade, STABLE_BUFFER_SEC, EMERGENCY_BUFFER_SEC } from '../domain/route-capacity.ts'
 import { catalogRestrictions } from '../domain/route-policy.ts'
 import { type ControlCenterSnapshot } from './control-contracts.ts'
-import { attributionLabel, measurementLabel, plain, restrictionLabel } from './labels.ts'
+import {
+  attributionLabel,
+  measurementLabel,
+  mediaRangeLabels,
+  plain,
+  restrictionLabel,
+  transferLabel,
+} from './labels.ts'
 const positive = (value: number | null | undefined): value is number =>
   value != null && Number.isFinite(value) && value > 0
 
@@ -90,6 +97,25 @@ function stabilityNotice(model: ControlCenterSnapshot, grade: ReturnType<typeof 
   return notes.join(' · ')
 }
 
+function rangeNotices({ routes, settings, session }: ControlCenterSnapshot) {
+  if (settings.disabled || session.disabled) return []
+  return (routes.mediaRanges ?? []).map((row) => {
+    const media = row.kind === 'video' ? '影片' : '音訊'
+    const action = plain(row.action, {
+      pending: '等待下一筆請求',
+      alternative: '已改用其他來源',
+      retained: '本次保留目前來源',
+      fixed: '維持指定節點',
+      emergency: '緩衝不足，已緊急回用原站',
+    })
+    const remaining =
+      Number.isSafeInteger(row.remainingSeconds) && row.remainingSeconds > 0
+        ? ' · 暫避剩餘 ' + row.remainingSeconds + ' 秒'
+        : ''
+    return media + plain(row.issue, mediaRangeLabels) + ' · ' + action + remaining
+  })
+}
+
 function measurementNotice(model: ControlCenterSnapshot, currentHost?: string) {
   const { measurement, routes, session, settings } = model
   const { state, reason, host } = measurement
@@ -103,6 +129,7 @@ function measurementNotice(model: ControlCenterSnapshot, currentHost?: string) {
     currentHost &&
     routes.attribution === 'confirmed' &&
     latest?.outcome === 'success' &&
+    !latest.mediaRangeIssue &&
     latest.attributionStatus === 'matched' &&
     latest.generation === session.generation &&
     latest.epoch === session.epoch &&
@@ -180,7 +207,8 @@ export function routePresentation(model: ControlCenterSnapshot) {
         : '',
     ]
       .filter(Boolean)
-      .join(' · '),
+      .concat(rangeNotices(model))
+      .join('\n'),
     measurement: measurementNotice(model, capacity?.host),
     route: model.settings.disabled
       ? '網站自行選擇 CDN'
@@ -255,7 +283,7 @@ export function overviewPresentation(model: ControlCenterSnapshot, now: number) 
       requested,
       host: observed?.responseHost ?? '尚未確認回應主機',
       detail: observed
-        ? plain(observed.outcome, { success: '成功', failure: '失敗', abort: '已取消' }) +
+        ? transferLabel(observed) +
           ' · HTTP ' +
           observed.status +
           ' · ' +

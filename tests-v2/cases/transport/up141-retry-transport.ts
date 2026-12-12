@@ -633,6 +633,23 @@ test('UP141-RETRY synthetic progress and malformed Content-Range cannot authoriz
   assert.equal(xhr.timeout, 0)
 })
 
+test('V233 Range confirmed offset cannot be repaired by later progress to arm early retry', async (t) => {
+  const f = await xhrFixture(t)
+  const xhr = f.open()
+  xhr.contentRange = 'bytes 1-400000/1000000'
+  xhr.progress(5000)
+  assert.equal(f.routes.snapshot().mediaRanges?.[0]?.issue, 'outside-range')
+  xhr.contentRange = 'bytes 0-399999/1000000'
+  await f.clock.advance(1600)
+  xhr.progress(10000)
+  assert.deepEqual(f.transport.samples(f.clock.now()), [])
+  assert.equal(xhr.timeout, 0)
+  assert.equal(xhr.nativeSends, 1)
+  xhr.complete()
+  await new Promise<void>((resolve) => setImmediate(resolve))
+  assert.equal(f.evidence.get(first, 'video'), null)
+})
+
 test('UP141-RETRY timeout setter preserves native brand and performs user conversion once', async (t) => {
   const f = await xhrFixture(t),
     xhr = new f.NativeXhr()
@@ -918,7 +935,8 @@ for (const mode of ['synthetic-terminal', 'synthetic-bytes', 'native'] as const)
       observations.push(observation)
       await observe(observation)
     }
-    const xhr = f.open()
+    // Keep this ordinary event-credit contract outside the closed Range observation path.
+    const xhr = f.open(mode === 'synthetic-terminal' ? 'bytes=0-' : 'bytes=0-399999')
     xhr.timeout = 19000
     xhr.progress(1)
     f.clock.advance(100)

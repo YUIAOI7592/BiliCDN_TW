@@ -619,18 +619,58 @@
     },
     {
       "id": "route-audio-range-avoidance",
-      "rule": "可信音訊 Range XHR 收到原生超量 200 標頭時，下一筆合格網站請求優先改走同資源的合法替代。暫避採短期有界狀態，保留既有授權、固定偏好及網站派送語意。",
+      "rule": "可信音訊 Range 超量或越界時，後續合格網站請求優先使用合法替代。暫避限當前表示 15 秒，正常完成不提前解除，嚴格固定與單一來源保留。",
       "tests": [
         ["native-transport", "V2228 audio Range: trusted headers reroute a website retry before the original body"],
         ["application", "audio Range reroutes two admitted nonreplaceable Native URLs without generating a Catalog URL"],
         ["application", "audio Range skips the marked host on the next eligible XHR in normal and Catalog-only routing"],
-        ["application", "audio Range clears only on a newer exact-range completion including an already dispatched request"],
+        ["application", "audio Range retains avoidance after a newer completion and ignores late older anomalies"],
         ["application", "audio Range expires at 15000 monotonic milliseconds and cannot escape fixed or single-source policy"],
         ["application", "audio Range rejects weak and promoted aliases and preserves unrelated media choices"],
         ["application", "audio Range rejects copied, only prepared and retired audio owners"],
         ["application", "audio Range keeps other bad ranges when the same host supplies one valid partial response"],
-        ["application", "audio Range permits a newer in-flight completion to clear its host after a backup is selected"],
+        ["application", "audio Range retains the backup after a newer in-flight completion"],
         ["application", "audio Range caps cross-request results at 32 and ignores the invalidated monotonic clock"]
+      ]
+    },
+    {
+      "id": "transport-media-range-attribution",
+      "rule": "原生已接受的影音 XHR、Fetch 可在可信回應標頭或完成時認定超量 200 或越界 206，跨傳輸避讓且保留取消、網站狀態及原生回傳。",
+      "tests": [
+        ["native-transport", "V233 Range audio XHR records an oversized 200 first readable at load"],
+        ["native-transport", "V233 Range video XHR avoids a confirmed out-of-range 206 before the body"],
+        ["native-transport", "V233 Range video Fetch avoids oversized 200 before body consumption and preserves the response"],
+        ["native-transport", "V233 Range Fetch rechecks unverified headers at completion before another XHR"],
+        ["native-transport", "V233 Range confirmed 206 offset on Fetch reroutes an XHR before body and preserves cancellation"],
+        ["progressive-transport", "V233 Range mp4 Fetch avoids an oversized Catalog segment while preserving the website status"],
+        ["progressive-transport", "V233 Range flv Fetch avoids an oversized Catalog segment while preserving the website status"]
+      ]
+    },
+    {
+      "id": "route-media-range-priority",
+      "rule": "影音暫避不覆蓋真故障和固定限制。影片緊急回用須消耗原額度，音訊長等待僅容許有依據的同段重取，拒派、成功回應及晚到結果不能錯改期限。",
+      "tests": [
+        ["application", "V233 Range: an accepted same-host completion does not end avoidance for Fetch or XHR"],
+        ["application", "V233 Range: rejected and unaccepted native sends cannot avoid a host"],
+        ["application", "V233 Range: a delayed audio retry can stay once with recent same-resource proof, without clearing avoidance"],
+        ["application", "V233 Range: video avoids once, then urgent reuse consumes the shared allowance without bouncing"],
+        ["application", "V233 Range: known insufficient video backup is not forced by an oversized response"],
+        ["application", "V233 Range: new faults extend a deadline once and old signals never extend it"],
+        ["application", "V233 Range: a real XHR timeout can escape to the only legal avoided host"],
+        ["application", "V233 Range: nested native dispatch keeps the accepted owner when either send refuses"],
+        ["application", "V233 Range: previewing an expired status never consumes the live routing observation"],
+        ["application", "V233 Range: rejecting a prepared alternative leaves the original plan and cooldown intact"]
+      ]
+    },
+    {
+      "id": "media-range-safety",
+      "rule": "異常回應不授予提前重試，健康挑戰在送出前重查。總覽及 CDN 共用脫敏狀態和當下已接受的處理結果。",
+      "tests": [
+        ["application", "V233 Range confirmed offset cannot be repaired by later progress to arm early retry"],
+        ["application", "V233 Range: blocked challenge is rechecked after selection and before dispatch"],
+        ["control-center", "V233 UI: both pages share live audio and video avoidance without exposing request data"],
+        ["control-center", "V233 UI: retained, emergency and fixed routes distinguish actual handling on both pages"],
+        ["control-center", "V233 UI: abnormal completed video is not labeled successful or healthy supply"]
       ]
     },
     {

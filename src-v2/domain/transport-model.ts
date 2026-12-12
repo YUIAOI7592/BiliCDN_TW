@@ -44,7 +44,6 @@ export interface TransportStats {
   readonly responseObserved: number
   readonly blocked: number
   readonly lastMediaRequest: Readonly<LastMediaRequest> | null
-  readonly lastOversizedAudio?: true
   readonly lastBlocked: Readonly<{ method: string; host: string; reason: string }> | null
   readonly lastPlayurl: PlayurlTransportSummary | null
   readonly lastApiEndpoint?: ApiEndpointSummary | null
@@ -61,7 +60,7 @@ export type AttributionStatus = 'matched' | 'waiting-data' | 'weak' | 'ambiguous
 
 export type AttributionSource = 'exact' | 'catalog-alias' | 'path-hint' | 'none'
 
-export type AudioRangeIssue = 'oversized' | 'unverified-200' | 'outside-range'
+export type MediaRangeIssue = 'oversized' | 'unverified-200' | 'outside-range'
 
 export interface PlayurlOutputSummary {
   readonly originalHost: string
@@ -74,7 +73,7 @@ export interface PlayurlOutputSummary {
 
 export interface RequestContext {
   readonly timingBasis?: TimingBasis
-  readonly audioRangeEligible?: true
+  readonly mediaRangeEligible?: true
   /** Assigned by the route owner at dispatch preparation; absent before dispatch. */
   readonly expectedBytes?: number | null
   readonly dispatchSequence?: number
@@ -101,7 +100,7 @@ export interface RequestContext {
 }
 
 export interface TransportObservation {
-  readonly audioRangeIssue?: AudioRangeIssue
+  readonly mediaRangeIssue?: MediaRangeIssue
   /** XHR completion belongs to an accepted native request, including zero-byte errors. */
   readonly trustedTerminal?: boolean
   /** Trusted website timeout on the current, accepted video GET XHR. */

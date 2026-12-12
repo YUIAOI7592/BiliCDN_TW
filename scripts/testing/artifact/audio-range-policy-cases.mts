@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import { setImmediate } from 'node:timers/promises'
 import { type Artifact, type ArtifactCase } from './fixture.mts'
-import { small, total, withAudio, send, samples } from './audio-range-page.mts'
+import { small, large, total, withAudio, send, samples } from './audio-range-page.mts'
 
 type Selection = {
   name: string
@@ -73,10 +73,9 @@ type Recovery = {
   contentRange?: string | null
   length?: number | null
   terminal?: 'headers' | 'abort'
-  cleared?: boolean
 }
 const recoveries: Recovery[] = [
-  { name: 'newer exact 206 load clears the matching A observation', cleared: true },
+  { name: 'newer exact 206 load cannot clear the matching A observation' },
   { name: 'older exact 206 load cannot clear a newer oversized A response', older: true },
   {
     name: 'a different closed request on A cannot clear the observation',
@@ -127,7 +126,7 @@ async function recovery(artifact: Artifact, row: Recovery) {
     send(retry, f.primary, small, 3150)
     assert.deepEqual(
       page.wire.slice(2).map((w) => [w.url, w.range, w.timeout]),
-      [[row.cleared ? f.primary : f.secondary, small, 3150]],
+      [[f.secondary, small, 3150]],
     )
     if (row.terminal === 'headers') corroboration.abort()
     a.abort()
@@ -192,7 +191,9 @@ async function unrelatedTransport(artifact: Artifact, surface: 'Fetch' | 'video 
       }
       const website = page.window.fetch as typeof fetch
       assert.equal(
-        await (await website(f.primary, { headers: { Range: small } })).text(),
+        await (
+          await website(f.primary, { headers: { Range: small, 'If-Range': '"fixture"' } })
+        ).text(),
         'ordinary fetch',
       )
       assert.deepEqual(native, [[f.primary, small]])
@@ -205,9 +206,12 @@ async function unrelatedTransport(artifact: Artifact, surface: 'Fetch' | 'video 
         page.wire.slice(1).map((w) => [w.url, w.range]),
         [[f.video, small]],
       )
-      video.receiveHeaders(200, { 'Content-Length': '80000' })
+      video.receiveHeaders(206, {
+        'Content-Length': '45437',
+        'Content-Range': 'bytes 500000-545436/13449406',
+      })
       f.setTick(1350)
-      video.finish('v'.repeat(80000))
+      video.finish('v'.repeat(45437))
       await setImmediate()
       assert.equal(samples(page, f.a, 'video')[0]?.outcome, 'success')
     }
@@ -221,7 +225,70 @@ async function unrelatedTransport(artifact: Artifact, surface: 'Fetch' | 'video 
     retry.abort()
   })
 }
+
+async function crossTransportRanges(artifact: Artifact) {
+  await withAudio(artifact, 'Native', async (page, f) => {
+    page.video.seeking = true
+    const website = page.window.fetch as typeof fetch
+    const sent: [string, string | null][] = []
+    page.fetchHandler = async (req) => {
+      sent.push([req.url, req.headers.get('Range')])
+      const video = req.url === f.video
+      const result = new Response('v'.repeat(video ? 80000 : 45437), {
+        status: 206,
+        headers: {
+          'Content-Length': video ? '80000' : '45437',
+          'Content-Range': video ? 'bytes 500001-580000/13449406' : 'bytes 500000-545436/13449406',
+        },
+      })
+      Object.defineProperty(result, 'url', { value: req.url })
+      return result
+    }
+    const audio = page.xhr()
+    send(audio, f.primary, small, 6200)
+    f.setTick(1200)
+    audio.receiveHeaders(200, { 'Content-Length': String(total) })
+    const video = await website(f.video, { headers: { Range: large } })
+    assert.equal(video.status, 206)
+    assert.equal(video.bodyUsed, false)
+    const videoRetry = page.xhr()
+    send(videoRetry, f.video, large, 3100)
+    await page.clock.advance(0)
+    const audioRetry = await website(f.primary, { headers: { Range: small } })
+    assert.deepEqual(sent, [
+      [f.video, large],
+      [f.secondary, small],
+    ])
+    assert.deepEqual(
+      page.wire.map((w) => [w.url, w.range, w.timeout]),
+      [
+        [f.primary, small, 6200],
+        [page.mediaUrl('video', f.b), large, 3100],
+      ],
+    )
+    assert.equal(audio.readyState, 2)
+    assert.equal((await video.text()).length, 80000)
+    assert.equal((await audioRetry.text()).length, 45437)
+    videoRetry.receiveHeaders(206, {
+      'Content-Length': '80000',
+      'Content-Range': 'bytes 500000-579999/13449406',
+    })
+    f.setTick(1400)
+    videoRetry.finish('b'.repeat(80000))
+    audio.abort()
+    await setImmediate()
+    assert.deepEqual(samples(page, f.a), [])
+    assert.deepEqual(samples(page, f.a, 'video'), [])
+    assert.equal(samples(page, f.b)[0]?.outcome, 'success')
+    assert.equal(samples(page, f.b, 'video')[0]?.outcome, 'success')
+  })
+}
+
 export const audioRangePolicyCases: ArtifactCase[] = [
+  {
+    name: 'Media Range audio XHR and video Fetch independently reroute the other transport before body completion',
+    run: crossTransportRanges,
+  },
   ...selections.map((row) => ({
     name: 'Audio Range ' + row.name,
     run: (artifact: Artifact) => selection(artifact, row),
@@ -235,7 +302,10 @@ export const audioRangePolicyCases: ArtifactCase[] = [
     run: reuse,
   },
   ...(['Fetch', 'video XHR'] as const).map((surface) => ({
-    name: 'Audio Range ' + surface + ' keeps A and cannot clear the pending audio XHR observation',
+    name:
+      'Audio Range ' +
+      (surface === 'Fetch' ? 'If-Range Fetch' : surface) +
+      ' keeps A and cannot clear the pending audio XHR observation',
     run: (artifact: Artifact) => unrelatedTransport(artifact, surface),
   })),
 ]

@@ -47,7 +47,7 @@ export interface AppliedRouteDecision {
   readonly sourceHost: string | null
   readonly attributionStatus?: AttributionStatus
   readonly attributionSource?: AttributionSource
-  readonly audioRangeEligible?: true
+  readonly mediaRangeEligible?: true
   readonly playurlHostChanged?: boolean
   readonly playurlOutput?: PlayurlOutputSummary
 }
@@ -111,7 +111,7 @@ export interface RouteTransferSnapshot extends Partial<RequestContext> {
   readonly status: number
   readonly observedAt: number
   readonly attributionStatus: AttributionStatus
-  readonly audioRangeIssue?: TransportObservation['audioRangeIssue']
+  readonly mediaRangeIssue?: TransportObservation['mediaRangeIssue']
 }
 export type MediaRows<T> = Readonly<Partial<Record<MediaKind | 'unknown', T>>>
 export interface RoutePlanSummary {
@@ -159,7 +159,15 @@ export interface ConnectionStatus {
   readonly phase: 'protected' | 'restored' | 'exhausted'
   readonly nextSec: number | null
 }
+export interface MediaRangeStatus {
+  readonly kind: MediaKind
+  readonly issue: 'oversized' | 'outside-range'
+  readonly remainingSeconds: number
+  readonly action: 'pending' | 'alternative' | 'retained' | 'fixed' | 'emergency'
+}
+
 export interface RouteSnapshot {
+  readonly mediaRanges?: readonly MediaRangeStatus[]
   readonly stability?: Readonly<{
     samples: number
     cooldownSeconds: number
@@ -252,10 +260,10 @@ export interface RouteCoordinatorPort {
   requestStarted(request: RequestContext): void
   dispatchAccepted(request: RequestContext): void
   dispatchRejected(request: RequestContext): void
-  noteXhrAudioRange(
+  noteMediaRange(
     request: RequestContext,
     range: ClosedByteRange,
-    verdict: 'oversized' | 'complete',
+    verdict: 'oversized' | 'outside-range' | 'complete',
   ): void
   observePlaybackRate(rate: number): void
   playbackRate(): number
@@ -338,7 +346,7 @@ export interface RouteCoordinatorPort {
     trustedPlayurl?: boolean,
     requestBytes?: number | null,
     timingBasis?: TimingBasis,
-    audioRange?: boolean,
+    mediaRange?: ClosedByteRange | null,
   ): AppliedRouteDecision
   opaqueOutput(
     representation: RepresentationId,

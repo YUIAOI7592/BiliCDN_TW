@@ -1,10 +1,12 @@
-import { closedRangeLength } from '../../domain/route-completion.ts'
+import { closedByteRange } from '../../domain/route-completion.ts'
+import { mediaRangeResponse } from './media-range-response.ts'
 import {
   responseFailure,
   type TransportContext,
   copyResponseSurface,
   blockedPlayurlText,
   rejectedPlayurl,
+  sameUrl,
 } from './transport-context.ts'
 import { classifyPlayurlApi } from '../../domain/catalog.ts'
 import { isHttpDnsUrl } from '../../domain/url-policy.ts'
@@ -156,8 +158,9 @@ export class FetchHookAdapter {
       const method = sourceRequest.method.toUpperCase()
       if (!self.routes.recognizesMedia(originalUrl)) return await native(sourceRequest, false)
       self.count('mediaRecognized')
-      const requestBytes =
-        method === 'GET' ? closedRangeLength(sourceRequest.headers.get('Range')) : null
+      const range = method === 'GET' ? closedByteRange(sourceRequest.headers.get('Range')) : null
+      const requestBytes = range?.length ?? null
+      const mediaRange = range && !sourceRequest.headers.has('If-Range') ? range : null
       const generation = self.session.get().generation
       if (method === 'GET') {
         if (self.measurement.willGateStartup(originalUrl)) {
@@ -180,7 +183,15 @@ export class FetchHookAdapter {
       }
       const applied =
         method === 'GET'
-          ? self.routes.apply(originalUrl, null, undefined, false, requestBytes, 'fetch-consumer')
+          ? self.routes.apply(
+              originalUrl,
+              null,
+              undefined,
+              false,
+              requestBytes,
+              'fetch-consumer',
+              mediaRange,
+            )
           : self.routes.inspectOriginal(originalUrl)
       const reason = self.dispatchFailure({
         generation,
@@ -250,7 +261,23 @@ export class FetchHookAdapter {
       }
       const responseAt = self.now()
       const responseTick = self.tick()
-      if (!response.body) {
+      const segment = mediaRangeResponse(self.routes, request, mediaRange)
+      const checkRange = (delivered = 0): void => {
+        if (!segment || segment.reported) return
+        try {
+          const status = response.status
+          if (status !== 200 && status !== 206) return
+          if (response.redirected || !applied.url || !sameUrl(response.url, applied.url)) return
+          const length = response.headers.get('Content-Length')
+          const interval = status === 206 ? response.headers.get('Content-Range') : null
+          segment.read(status, length, interval, delivered)
+        } catch {
+          /* Optional header inspection must not change native stream delivery. */
+        }
+      }
+      const nativeBody = response.body
+      checkRange()
+      if (!nativeBody) {
         self.observeInBackground(
           self.observeFetch(
             request,
@@ -263,17 +290,19 @@ export class FetchHookAdapter {
             response.ok ? 'success' : 'failure',
             responseFailure(applied.decision.routeType, response.status),
             self.freezeMeasurement(startedTick, responseTick, 'fetch-consumer'),
+            segment?.issue(response.status),
           ),
         )
         return response
       }
-      const reader = response.body.getReader()
+      const reader = nativeBody.getReader()
       let bytes = 0,
         settled = false
       const settle = (outcome: 'success' | 'abort' | 'failure', failure?: FailureKind): void => {
         if (settled) return
         const measurement = self.freezeMeasurement(startedTick, responseTick, 'fetch-consumer')
         settled = true
+        if (outcome === 'success') checkRange(bytes)
         self.observeInBackground(
           self.observeFetch(
             request,
@@ -286,6 +315,7 @@ export class FetchHookAdapter {
             outcome,
             failure,
             measurement,
+            segment?.issue(response.status),
           ),
         )
       }

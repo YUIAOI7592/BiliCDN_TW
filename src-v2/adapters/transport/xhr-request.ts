@@ -1,7 +1,7 @@
 import type { TransportContext } from './transport-context.ts'
 import { sameUrl } from './transport-context.ts'
 import { measuredPayload } from '../../domain/measurement-time.ts'
-import { classifyAudioRange } from '../../domain/audio-range.ts'
+import { mediaRangeResponse } from './media-range-response.ts'
 import { type ClosedByteRange } from '../../domain/route-completion.ts'
 import type { FailureKind } from '../../domain/evidence-model.ts'
 import { type PlayurlEndpointKind, type PlayurlRequestContext } from '../../domain/playurl-model.ts'
@@ -34,6 +34,7 @@ export interface XhrMeta {
   cleanup: () => void
   onTimeout?: (event: Event) => void
   onRangeHeaders?: (event: Event) => void
+  rangeInvalid?: true
   async: boolean
   headers: [string, string][]
   username?: string | null
@@ -108,17 +109,15 @@ export function createXhrCompletion(
   current: () => boolean,
   accepted: () => boolean,
   responseUrlGetter: PropertyDescriptor['get'],
-  audioRange: ClosedByteRange | null,
+  mediaRange: ClosedByteRange | null,
   readers: NativeRangeReaders | null,
 ) {
   let nativeBytes = 0
-  const rangeRequest = meta.request?.audioRangeEligible ? meta.request : null
-  type RangeVerdict = ReturnType<typeof classifyAudioRange>
-  let rangeAtHeaders: RangeVerdict | null = null
-  const readRange = (event: Event, terminal: boolean): RangeVerdict | null => {
+  const segment = mediaRangeResponse(self.routes, meta.request, mediaRange)
+  const noteRangeHeaders = (event: Event): void => {
     if (
-      !audioRange ||
-      !rangeRequest ||
+      !segment ||
+      segment.reported ||
       !readers ||
       !event.isTrusted ||
       event.target !== xhr ||
@@ -127,31 +126,24 @@ export function createXhrCompletion(
       !current() ||
       !accepted()
     )
-      return null
+      return
     try {
+      const terminal = event.type === 'load'
       const state = readers.readyState.call(xhr)
-      if (terminal ? state !== 4 : state !== 2 && state !== 3) return null
+      if (terminal ? state !== 4 : state !== 2 && state !== 3) return
       const status = readers.status.call(xhr)
-      if (status !== 200 && status !== 206) return null
+      if (status !== 200 && status !== 206) return
       const url: unknown = readers.responseUrl.call(xhr)
-      if (typeof url !== 'string' || !sameUrl(url, meta.targetUrl)) return null
-      const verdict = classifyAudioRange(
-        audioRange,
-        status,
-        readers.responseHeader.call(xhr, 'Content-Length'),
-        status === 206 ? readers.responseHeader.call(xhr, 'Content-Range') : null,
-      )
-      return current() && !meta.settled ? verdict : null
+      if (typeof url !== 'string' || !sameUrl(url, meta.targetUrl)) return
+      const length = readers.responseHeader.call(xhr, 'Content-Length')
+      const interval = status === 206 ? readers.responseHeader.call(xhr, 'Content-Range') : null
+      if (!current() || meta.settled) return
+      const delivered = terminal && nativeBytes === meta.bytes ? nativeBytes : 0
+      segment.read(status, length, interval, delivered)
+      if (segment.reported && segment.issue(status)) meta.rangeInvalid = true
     } catch {
-      return null
+      /* An unreadable header can still become available at load. */
     }
-  }
-  const noteRangeHeaders = (event: Event): void => {
-    if (rangeAtHeaders !== null || !audioRange || !rangeRequest) return
-    rangeAtHeaders = readRange(event, false)
-    if (rangeAtHeaders !== 'oversized') return
-    self.routes.noteXhrAudioRange(rangeRequest, audioRange, 'oversized')
-    self.noteOversizedAudio(rangeRequest)
   }
   const timeoutTarget =
     meta.async && meta.method === 'GET' && meta.request?.attributionStatus === 'matched'
@@ -195,24 +187,12 @@ export function createXhrCompletion(
     event?: Event,
   ): void => {
     if (meta.settled || !current()) return
-    if (audioRange && rangeRequest && readers && event) {
+    if (segment && readers && event) {
       if (!event.isTrusted) return
       if (event.type === 'load' && readers.readyState.call(xhr) !== 4) return
+      if (event.type === 'load' && outcome === 'success') noteRangeHeaders(event)
+      if (!current() || meta.settled) return
     }
-    const rangeVerdict =
-      event && outcome === 'success' ? (rangeAtHeaders ?? readRange(event, true)) : rangeAtHeaders
-    if (
-      rangeVerdict === 'complete' &&
-      audioRange &&
-      rangeRequest &&
-      outcome === 'success' &&
-      event?.type === 'load' &&
-      event.isTrusted &&
-      event.target === xhr &&
-      accepted() &&
-      current()
-    )
-      self.routes.noteXhrAudioRange(rangeRequest, audioRange, 'complete')
     meta.measurement = self.freezeMeasurement(meta.startedTick, meta.responseTick, 'xhr-terminal')
     let payloadValid = false
     try {
@@ -230,7 +210,8 @@ export function createXhrCompletion(
       speedEligible: meta.measurement.speedEligible && payloadValid,
     }
     if (event && !event.isTrusted && retry.tracks(meta)) return
-    const verifiedBytes = outcome === 'success' ? retry.verifiedBytes(xhr, meta) : null
+    const verifiedBytes =
+      outcome === 'success' && !meta.rangeInvalid ? retry.verifiedBytes(xhr, meta) : null
     const controlledTimeout = retry.terminal(xhr, meta, nativeTimeout ? 'timeout' : outcome)
     if (controlledTimeout) {
       outcome = 'abort'
@@ -251,6 +232,7 @@ export function createXhrCompletion(
       }
     })()
     const status = xhr.status
+    const mediaRangeIssue = segment?.issue(status)
     const observation = self.observation(
       meta.request,
       meta.applied,
@@ -285,9 +267,7 @@ export function createXhrCompletion(
         trustedTerminal: ownedTerminal,
         circuitVerified: ownedTerminal && nativeBytes >= 65536,
         ...observation,
-        ...(rangeVerdict && rangeVerdict !== 'complete' && rangeVerdict !== 'ordinary'
-          ? { audioRangeIssue: rangeVerdict }
-          : {}),
+        ...(mediaRangeIssue ? { mediaRangeIssue } : {}),
         ...(nativeXhrTimeout ? { nativeXhrTimeout: true } : {}),
         ...(verifiedBytes !== null ? { retryVerifiedBytes: verifiedBytes } : {}),
       }),

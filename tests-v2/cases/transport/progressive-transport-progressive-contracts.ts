@@ -50,6 +50,14 @@ function createProgressiveTransportResources() {
   const nativeFetch = async (input: RequestInfo | URL): Promise<Response> => {
     const request = new Request(input)
     sent.push({ url: request.url, method: request.method, redirect: request.redirect })
+    if (request.headers.get('Range') === 'bytes=100-299') {
+      const oversized = new Response(null, {
+        status: 200,
+        headers: { 'Content-Length': '3000000' },
+      })
+      Object.defineProperty(oversized, 'url', { value: request.url })
+      return oversized
+    }
     return request.url.includes('/playurl')
       ? new Response(apiBody, { status: 200, headers: { 'content-type': 'application/json' } })
       : new Response(new Uint8Array(70 * 1024), { status: 206 })
@@ -174,6 +182,32 @@ function createProgressiveTransportScenario(t: TestContext) {
     sent,
     settings,
   }
+}
+
+for (const format of ['mp4', 'flv']) {
+  test(`V233 Range ${format} Fetch avoids an oversized Catalog segment while preserving the website status`, async (t) => {
+    const f = createProgressiveTransportScenario(t)
+    f.apiBody = f.apiBody.replaceAll('mp4', format)
+    const payload = (await (await f.fakeWindow.fetch(f.api)).json()) as ReturnType<
+      typeof progressivePayload
+    >
+    const url = payload.data.durl[0]!.url
+    const request = () =>
+      f.fakeWindow.fetch(new Request(url, { headers: { Range: 'bytes=100-299' } }))
+    const first = await request()
+    assert.equal(first.status, 200)
+    assert.equal(first.body, null)
+    const next = await request()
+    assert.equal(next.status, 200)
+    assert.equal(f.sent.length, 3)
+    const a = new URL(f.sent[1]!.url)
+    const b = new URL(f.sent[2]!.url)
+    assert.ok(isCatalogHost(a.host) && isCatalogHost(b.host))
+    assert.notEqual(a.host, b.host)
+    assert.equal(a.pathname, b.pathname)
+    assert.equal(a.search, b.search)
+    assert.equal(f.sent[2]!.redirect, 'error')
+  })
 }
 
 function checkXhrReuse(t: TestContext, responseType: 'text' | 'json'): void {

@@ -122,7 +122,7 @@ function fixture(t: TestContext) {
     requestStarted: () => undefined,
     dispatchAccepted: () => undefined,
     dispatchRejected: () => undefined,
-    noteXhrAudioRange: () => undefined,
+    noteMediaRange: () => undefined,
     observe: async () => undefined,
   } satisfies TransportRoutes
   const playurl = {

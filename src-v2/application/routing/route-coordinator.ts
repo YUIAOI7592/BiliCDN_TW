@@ -8,7 +8,7 @@ import {
 import { type NetworkProbe } from './route-contracts.ts'
 import { SlowTransfers } from './slow-transfers.ts'
 import { RequestOwnership } from './request-ownership.ts'
-import { AudioRangeHistory } from './audio-range-history.ts'
+import { MediaRangeHistory } from './media-range-history.ts'
 import { PendingXhrTimeouts } from './pending-xhr-timeouts.ts'
 import { RetryPermitState } from './retry-permit-state.ts'
 import { activePlanSummary, capacityNumbers, selectionSummary } from './route-projection.ts'
@@ -130,6 +130,7 @@ interface CapacityProposal {
   readonly facts: RoutePlaybackFacts
   readonly revision: number
   readonly emergency: boolean
+  readonly rangeReturn: boolean
 }
 
 export class RouteCoordinator implements RouteCoordinatorPort {
@@ -173,7 +174,18 @@ export class RouteCoordinator implements RouteCoordinatorPort {
   #retryEvidence = new RetryEvidence()
   #retryPermits = new RetryPermitState()
   #pendingXhrTimeouts = new PendingXhrTimeouts()
-  #audioRanges = new AudioRangeHistory()
+  #mediaRanges = { audio: new MediaRangeHistory(), video: new MediaRangeHistory() }
+  #rangeMoves = new Map<
+    DecisionId,
+    {
+      identity: RouteIdentity
+      previous: RouteDecision | undefined
+      decision: Exclude<RouteDecision, { action: 'block' }>
+      revision: number
+      from: string
+    }
+  >()
+  #rangeParents = new WeakMap<RequestContext, RequestContext>()
   #slow = new SlowTransfers()
   #acceptedVideo: RequestContext | undefined
   #moves = new Map<DecisionId, CapacityProposal>()
@@ -202,7 +214,9 @@ export class RouteCoordinator implements RouteCoordinatorPort {
   resetEpoch(): void {
     this.#connection.reset(true)
     this.#resetCapacity()
-    this.#audioRanges.reset()
+    this.#mediaRanges.audio.reset()
+    this.#mediaRanges.video.reset()
+    this.#rangeMoves.clear()
     this.#circuits.reset('content-changed')
     this.#retryEvidence.reset()
     this.#retryPermits.clear()
@@ -233,7 +247,9 @@ export class RouteCoordinator implements RouteCoordinatorPort {
   invalidateForUserSetting(): void {
     this.#connection.reset(false)
     this.#resetCapacity()
-    this.#audioRanges.reset()
+    this.#mediaRanges.audio.reset()
+    this.#mediaRanges.video.reset()
+    this.#rangeMoves.clear()
     this.#circuits.invalidate('policy-changed')
     this.#playbackFacts = null
     this.#startupExhausted.clear()
@@ -259,6 +275,35 @@ export class RouteCoordinator implements RouteCoordinatorPort {
   fixedDispatchCurrent(request: RequestContext, applied: AppliedRouteDecision): boolean {
     const { context, decision } = applied
     if (!this.#decisionAllowed(decision, context, request.kind)) return false
+    if (decision.reason === 'range-alternative') {
+      const owner = this.#ownership.owner(request)
+      const move = this.#rangeMoves.get(decision.id)
+      const state = this.session.get()
+      if (
+        !owner?.kind ||
+        !context ||
+        !move ||
+        move.identity !== context ||
+        move.decision !== decision ||
+        !decision.host ||
+        this.settings.get().fixedHost ||
+        state.disabled ||
+        this.settings.get().disabled ||
+        this.networkProtected(owner.kind)
+      )
+        return false
+      const avoid = this.#mediaRanges[owner.kind].avoided(context, this.#circuitTick())
+      return (
+        !!avoid?.has(move.from) &&
+        !avoid.has(decision.host) &&
+        owner.targetHost === decision.host &&
+        owner.routeRevision === move.revision &&
+        owner.routePolicyRevision === this.#policyRevision &&
+        this.#requested.get(owner.kind) === owner &&
+        this.#plans.get(context.representation) === move.previous &&
+        this.vault.isCurrentIdentity(context)
+      )
+    }
     if (decision.reason === 'slow-alternative') {
       const owner = this.#ownership.owner(request)
       const move = this.#moves.get(decision.id)
@@ -282,7 +327,9 @@ export class RouteCoordinator implements RouteCoordinatorPort {
   }
 
   prepareRequest(request: RequestContext): RequestContext {
-    const move = request.decisionId && this.#moves.get(request.decisionId)
+    const move =
+      request.decisionId &&
+      (this.#moves.get(request.decisionId) ?? this.#rangeMoves.get(request.decisionId))
     return this.#ownership.prepare(request, (representation) =>
       move ? move.revision : (this.#planRevisions.get(representation) ?? 0),
     )
@@ -308,13 +355,40 @@ export class RouteCoordinator implements RouteCoordinatorPort {
   dispatchAccepted(request: RequestContext): void {
     const owner = this.#ownership.owner(request)
     if (
-      !owner ||
-      owner.kind !== 'video' ||
-      !owner.representation ||
-      this.#requested.get('video') !== owner ||
-      this.#acceptedVideo === owner
+      !owner?.kind ||
+      this.#requested.get(owner.kind) !== owner ||
+      owner.routePolicyRevision !== this.#policyRevision
     )
       return
+    const identity = owner.representation ? this.vault.identity(owner.representation) : null
+    if (
+      identity &&
+      (!this.vault.isCurrentIdentity(identity) ||
+        identity.authorityRevision !== owner.authorityRevision)
+    )
+      return
+    const rangeMove = owner.decisionId && this.#rangeMoves.get(owner.decisionId)
+    if (rangeMove) {
+      if (
+        !identity ||
+        rangeMove.identity !== identity ||
+        this.#plans.get(identity.representation) !== rangeMove.previous ||
+        owner.routeRevision !== rangeMove.revision ||
+        owner.targetHost !== rangeMove.decision.host ||
+        this.networkProtected(owner.kind)
+      )
+        return
+      this.#rangeMoves.delete(rangeMove.decision.id)
+      this.#plans.set(identity.representation, { ...rangeMove.decision, reason: 'range-avoided' })
+      this.#planRevisions.set(identity.representation, rangeMove.revision)
+      this.#planIdentities.set(identity.representation, identity)
+      this.#requestedRepresentations.add(identity.representation)
+    }
+    if (owner.kind === 'audio') {
+      this.#mediaRanges.audio.accepted(owner, identity, false)
+      return
+    }
+    if (!owner.representation || this.#acceptedVideo === owner) return
     const move = owner.decisionId && this.#moves.get(owner.decisionId)
     const tick = move ? this.#circuitTick() : null
     if (
@@ -327,6 +401,7 @@ export class RouteCoordinator implements RouteCoordinatorPort {
       return
     const previous = this.#acceptedVideo
     this.#acceptedVideo = owner
+    this.#mediaRanges.video.accepted(owner, identity, !!move && move.rangeReturn)
     this.#slow.started(owner, previous)
     if (
       move &&
@@ -342,6 +417,14 @@ export class RouteCoordinator implements RouteCoordinatorPort {
 
   dispatchRejected(request: RequestContext): void {
     const owner = this.#ownership.owner(request)
+    if (owner?.kind && owner.decisionId && this.#rangeMoves.delete(owner.decisionId)) {
+      const parent = this.#rangeParents.get(owner)
+      if (this.#requested.get(owner.kind) === owner) {
+        if (parent) this.#requested.set(owner.kind, parent)
+        else this.#requested.delete(owner.kind)
+      }
+      return
+    }
     if (
       !owner ||
       owner.kind !== 'video' ||
@@ -475,10 +558,8 @@ export class RouteCoordinator implements RouteCoordinatorPort {
         this.#planRevisions.set(move.identity.representation, move.revision)
       }
     }
-    if (stamped.kind === 'audio') {
-      const identity = stamped.representation ? this.vault.identity(stamped.representation) : null
-      this.#audioRanges.started(stamped, identity)
-    }
+    if (current && stamped.decisionId && this.#rangeMoves.has(stamped.decisionId))
+      this.#rangeParents.set(stamped, current)
     this.#stepCircuits()
     if (stamped.kind)
       this.#circuits.capture(
@@ -515,19 +596,19 @@ export class RouteCoordinator implements RouteCoordinatorPort {
     })
   }
 
-  noteXhrAudioRange(
+  noteMediaRange(
     request: RequestContext,
     range: ClosedByteRange,
-    verdict: 'oversized' | 'complete',
+    verdict: 'oversized' | 'outside-range' | 'complete',
   ): void {
     const owner = this.#ownership.owner(request)
     const state = this.session.get()
     const settings = this.settings.get()
     if (
-      !owner?.audioRangeEligible ||
+      !owner?.mediaRangeEligible ||
       !owner.representation ||
-      owner.kind !== 'audio' ||
-      owner.timingBasis !== 'xhr-terminal' ||
+      !owner.kind ||
+      (owner.timingBasis !== 'xhr-terminal' && owner.timingBasis !== 'fetch-consumer') ||
       owner.attributionStatus !== 'matched' ||
       owner.expectedBytes !== range.length ||
       !Number.isSafeInteger(range.start) ||
@@ -537,7 +618,6 @@ export class RouteCoordinator implements RouteCoordinatorPort {
       range.end - range.start + 1 !== range.length ||
       state.disabled ||
       settings.disabled ||
-      settings.fixedHost ||
       owner.generation !== state.generation ||
       owner.epoch !== state.epoch ||
       owner.routePolicyRevision !== this.#policyRevision
@@ -549,10 +629,17 @@ export class RouteCoordinator implements RouteCoordinatorPort {
       !this.vault.isCurrentIdentity(identity) ||
       identity.authorityRevision !== owner.authorityRevision ||
       this.vault.isInvalid(owner.representation, owner.targetHost) ||
-      this.#hardRestriction(owner.targetHost, 'audio')
+      this.#hardRestriction(owner.targetHost, owner.kind)
     )
       return
-    this.#audioRanges.note(identity, owner, range, verdict, this.#circuitTick())
+    const tick = this.#circuitTick()
+    if (
+      identity.kind !== owner.kind ||
+      owner.routePolicyRevision !== this.#policyRevision ||
+      !this.vault.isCurrentIdentity(identity)
+    )
+      return
+    this.#mediaRanges[owner.kind].note(identity, owner, range, verdict, tick)
   }
 
   earlyRetryRequestCurrent(request: RequestContext): boolean {
@@ -1406,7 +1493,7 @@ export class RouteCoordinator implements RouteCoordinatorPort {
     trustedPlayurl = false,
     requestBytes: number | null = null,
     timingBasis?: TimingBasis,
-    audioRange = false,
+    mediaRange: ClosedByteRange | null = null,
   ): AppliedRouteDecision {
     const parsed = parseMediaUrl(url)
     const startupContext = this.vault.match(url).context
@@ -1447,11 +1534,14 @@ export class RouteCoordinator implements RouteCoordinatorPort {
         sourceHost: null,
       }
     const eligible =
-      audioRange &&
-      timingBasis === 'xhr-terminal' &&
+      mediaRange &&
+      mediaRange.length === requestBytes &&
+      (timingBasis === 'xhr-terminal' || timingBasis === 'fetch-consumer') &&
       Number.isSafeInteger(requestBytes) &&
       requestBytes! > 0 &&
-      this.#isTrustedAudioResource(parsed, startupContext)
+      this.#isTrustedMediaResource(parsed, startupContext)
+        ? mediaRange
+        : null
     if (this.isCatalogOnly() && (trustedPlayurl || this.isBilibiliMedia(url))) {
       return this.#applyCatalogOnly(
         url,
@@ -1480,12 +1570,12 @@ export class RouteCoordinator implements RouteCoordinatorPort {
     )
   }
 
-  #isTrustedAudioResource(
+  #isTrustedMediaResource(
     parsed: NonNullable<ReturnType<typeof parseMediaUrl>>,
     context: RouteIdentity | null,
   ): boolean {
     if (
-      context?.kind !== 'audio' ||
+      !context ||
       parsed.kind !== 'normal' ||
       this.settings.get().disabled ||
       this.session.get().disabled ||
@@ -1533,14 +1623,14 @@ export class RouteCoordinator implements RouteCoordinatorPort {
     )
   }
 
-  #audioRangeResult(result: AppliedRouteDecision, eligible: boolean): AppliedRouteDecision {
+  #mediaRangeResult(result: AppliedRouteDecision, eligible: boolean): AppliedRouteDecision {
     if (!eligible || !result.url || !result.context || result.decision.action === 'block')
       return result
     const target = parseMediaUrl(result.url)
     return target &&
       target.host === result.decision.host &&
-      this.#isTrustedAudioResource(target, result.context)
-      ? { ...result, audioRangeEligible: true }
+      this.#isTrustedMediaResource(target, result.context)
+      ? { ...result, mediaRangeEligible: true }
       : result
   }
 
@@ -1591,7 +1681,7 @@ export class RouteCoordinator implements RouteCoordinatorPort {
     demand?: PlaybackDemand,
     requestBytes: number | null = null,
     timingBasis?: TimingBasis,
-    audioRange = false,
+    mediaRange: ClosedByteRange | null = null,
   ): AppliedRouteDecision {
     const match = this.vault.match(url)
     const context = match.status === 'matched' ? match.context : null
@@ -1658,7 +1748,7 @@ export class RouteCoordinator implements RouteCoordinatorPort {
         decision,
         requestBytes,
         timingBasis,
-        { audioRange },
+        { mediaRange },
       )
     }
     if (
@@ -1676,7 +1766,7 @@ export class RouteCoordinator implements RouteCoordinatorPort {
           undefined,
           requestBytes,
           timingBasis,
-          { audioRange },
+          { mediaRange },
         )
       else if (!this.settings.get().fixedHost && !this.#hardRestriction(parsed.host, kind)) {
         decision = this.#pass('unattributed-original-no-preflight', parsed.host, kind ?? 'video')
@@ -1714,7 +1804,7 @@ export class RouteCoordinator implements RouteCoordinatorPort {
       match,
       outputRole,
     )
-    return this.#audioRangeResult(result, audioRange)
+    return this.#mediaRangeResult(result, !!mediaRange)
   }
 
   #applyHostLocked(
@@ -1761,7 +1851,7 @@ export class RouteCoordinator implements RouteCoordinatorPort {
     demand?: PlaybackDemand,
     requestBytes: number | null = null,
     timingBasis?: TimingBasis,
-    audioRange = false,
+    mediaRange: ClosedByteRange | null = null,
   ): AppliedRouteDecision {
     const match = this.vault.match(url),
       context = match.status === 'matched' ? match.context : null
@@ -1839,7 +1929,7 @@ export class RouteCoordinator implements RouteCoordinatorPort {
         decision!,
         requestBytes,
         timingBasis,
-        { audioRange },
+        { mediaRange },
       )
     if (!allowed(decision)) {
       decision = context
@@ -1852,7 +1942,7 @@ export class RouteCoordinator implements RouteCoordinatorPort {
             undefined,
             requestBytes,
             timingBasis,
-            { audioRange },
+            { mediaRange },
           )
         : this.#catalogOnly(playbackDemand, parsed.host, kind, url)
     }
@@ -1873,7 +1963,7 @@ export class RouteCoordinator implements RouteCoordinatorPort {
     this.#saveAppliedPlan(decision, context, streamKey)
     if (context) this.vault.registerAlias(context.representation, target)
     const result = appliedRoute(decision, target, context, streamKey, sourceHost, match, outputRole)
-    return this.#audioRangeResult(result, audioRange)
+    return this.#mediaRangeResult(result, !!mediaRange)
   }
 
   previewCatalogOutput(urls: readonly string[], kind: MediaKind) {
@@ -2019,8 +2109,14 @@ export class RouteCoordinator implements RouteCoordinatorPort {
     const candidates = challengerCandidates(context.kind, native, preferNative, catalogCursor)
     const now = this.clock.now(),
       currentHost = this.session.get().affinity?.host
+    const avoided = this.#mediaRanges[context.kind].avoided(context, this.#circuitTick())
     const legal = candidates.filter((candidate) => {
-      if (candidate.host === currentHost || excludedHosts.has(candidate.host)) return false
+      if (
+        candidate.host === currentHost ||
+        excludedHosts.has(candidate.host) ||
+        avoided?.has(candidate.host)
+      )
+        return false
       if (this.#hardRestriction(candidate.host, candidate.kind)) return false
       if (this.vault.isInvalid(context.representation, candidate.host)) return false
       if (candidate.type === 'catalog-generated' && this.#incompatible(root, candidate.host))
@@ -2100,6 +2196,7 @@ export class RouteCoordinator implements RouteCoordinatorPort {
       (proposal.streamKey !== null && this.#hostLockedStreams.has(proposal.streamKey)) ||
       candidate.kind !== context.kind ||
       candidate.host === state.affinity?.host ||
+      this.#mediaRanges[context.kind].avoided(context, this.#circuitTick())?.has(candidate.host) ||
       this.#hardRestriction(candidate.host, candidate.kind) ||
       this.vault.isInvalid(context.representation, candidate.host)
     )
@@ -3070,6 +3167,15 @@ export class RouteCoordinator implements RouteCoordinatorPort {
         ? this.#slow.state(tick)
         : null
     return Object.freeze({
+      mediaRanges: Object.freeze(
+        Object.values(this.#mediaRanges)
+          .map((ranges) =>
+            ranges.status(tick, !!this.settings.get().fixedHost, (identity) =>
+              this.vault.isCurrentIdentity(identity),
+            ),
+          )
+          .filter((row) => row !== null),
+      ),
       stability: stable
         ? Object.freeze({
             samples: stable.samples,
@@ -3355,7 +3461,10 @@ export class RouteCoordinator implements RouteCoordinatorPort {
     reuse?: RouteDecision,
     requestBytes: number | null = null,
     timingBasis?: TimingBasis,
-    { preview = false, audioRange = false }: { preview?: boolean; audioRange?: boolean } = {},
+    {
+      preview = false,
+      mediaRange = null,
+    }: { preview?: boolean; mediaRange?: ClosedByteRange | null } = {},
   ): RouteDecision {
     const settings = this.settings.get()
     const pool = this.#selectionPool(context, settings.catalogOverrides, sourceUrl)
@@ -3392,12 +3501,14 @@ export class RouteCoordinator implements RouteCoordinatorPort {
     const auto =
       boundary === 'request' && context.kind === 'video' && !settings.fixedHost && !preview
     const tick = auto ? this.#circuitTick() : null
+    const ranges =
+      mediaRange && !settings.fixedHost && !this.networkProtected(context.kind)
+        ? this.#mediaRanges[context.kind].avoided(context, auto ? tick : this.#circuitTick())
+        : null
     const pending =
-      audioRange && !settings.fixedHost
-        ? this.#audioRanges.avoided(context, this.#circuitTick())
-        : auto && sourceUrl && timingBasis === 'xhr-terminal' && this.#pendingXhrTimeouts.size
-          ? this.#pendingXhrTimeoutHosts(context)
-          : null
+      auto && sourceUrl && timingBasis === 'xhr-terminal' && this.#pendingXhrTimeouts.size
+        ? this.#pendingXhrTimeoutHosts(context)
+        : null
     const waiting = auto ? this.#connection.waiting('video', tick) : undefined
     const avoided =
       waiting?.identity === context ? new Set([...(pending ?? []), waiting.host]) : pending
@@ -3407,6 +3518,42 @@ export class RouteCoordinator implements RouteCoordinatorPort {
     const last = this.#acceptedVideo
     let improvement: RouteDecision | null = null
     if (
+      allowed &&
+      active &&
+      ranges?.has(active.candidate.host) &&
+      !avoided?.has(active.candidate.host) &&
+      sourceUrl
+    ) {
+      if (
+        context.kind === 'audio' &&
+        mediaRange &&
+        !ranking.some(
+          (row) => row.eligible && !ranges.has(row.candidate.host) && adequateCapacity(row),
+        ) &&
+        this.#mediaRanges.audio.keepRetry(
+          context,
+          active.candidate.host,
+          mediaRange,
+          this.#circuitTick(),
+          this.#playbackFacts,
+        )
+      )
+        return allowed
+      const alternative = this.#rangeAlternative(
+        context,
+        sourceUrl,
+        input,
+        ranking,
+        ranges,
+        avoided,
+        active.candidate.host,
+      )
+      if (alternative) improvement = alternative
+      else if (ranking.some((row) => row.eligible && !ranges.has(row.candidate.host)))
+        return allowed
+    }
+    if (
+      !improvement &&
       auto &&
       allowed &&
       active &&
@@ -3431,6 +3578,7 @@ export class RouteCoordinator implements RouteCoordinatorPort {
         input,
         ranking,
         avoided,
+        ranges,
         active,
         allowed,
         last,
@@ -3440,24 +3588,79 @@ export class RouteCoordinator implements RouteCoordinatorPort {
     }
     const reusable =
       allowed && retainedRoute(input, ranking)?.candidate.host === allowed.host ? allowed : null
-    if (!improvement && reusable && !avoided?.has(reusable.host ?? '')) return reusable
+    if (
+      !improvement &&
+      reusable &&
+      !avoided?.has(reusable.host ?? '') &&
+      !ranges?.has(reusable.host ?? '')
+    )
+      return reusable
     const id = improvement?.id ?? (preview ? decisionId('output-preview') : this.#nextId())
     const ordinary = improvement ?? reusable ?? chooseRoute(input, this.clock, id, ranking)
-    const decision =
-      sourceUrl && ordinary.action !== 'block' && ordinary.host && avoided?.has(ordinary.host)
-        ? (this.#chooseAlternative(
+    let decision = ordinary
+    if (!improvement && sourceUrl && ordinary.action !== 'block' && ordinary.host) {
+      if (avoided?.has(ordinary.host)) {
+        // A confirmed or pending transport fault takes precedence over a Range preference.
+        const remaining = ranking.filter((row) => !avoided.has(row.candidate.host))
+        const preferred = ranges
+          ? remaining.filter((row) => !ranges.has(row.candidate.host))
+          : remaining
+        decision =
+          this.#chooseAlternative(context, sourceUrl, input, preferred, id, reuse) ??
+          (preferred !== remaining
+            ? this.#chooseAlternative(context, sourceUrl, input, remaining, id, reuse)
+            : null) ??
+          ordinary
+      } else if (ranges?.has(ordinary.host) && !active) {
+        decision =
+          this.#rangeAlternative(
             context,
             sourceUrl,
             input,
-            ranking.filter((row) => !avoided.has(row.candidate.host)),
-            id,
-            reuse,
-          ) ?? ordinary)
-        : ordinary
+            ranking,
+            ranges,
+            avoided,
+            ordinary.host,
+          ) ?? ordinary
+      }
+    }
     if (preview || decision === reuse) return decision
-    this.session.noteDecision(id)
+    this.session.noteDecision(decision.id)
     this.#remember(decision.id)
     this.#emit({ type: 'route-planned', at: this.clock.now(), decision })
+    return decision
+  }
+
+  #rangeAlternative(
+    context: RouteIdentity,
+    source: string,
+    input: RankRoutesInput,
+    ranking: readonly RouteRankingEntry[],
+    ranges: ReadonlySet<string>,
+    avoided: ReadonlySet<string> | null,
+    from: string,
+  ): RouteDecision | null {
+    const candidates = ranking.filter(
+      (row) =>
+        row.eligible &&
+        !avoided?.has(row.candidate.host) &&
+        !ranges.has(row.candidate.host) &&
+        (context.kind === 'audio' || !recentCapacity(row) || adequateCapacity(row)),
+    )
+    if (!candidates.length) return null
+    const previous = this.#plans.get(context.representation)
+    const target = this.#chooseAlternative(context, source, input, candidates, this.#nextId())
+    if (!target || target.action === 'block') return null
+    const decision = { ...target, reason: 'range-alternative', ranking }
+    this.#rangeMoves.set(decision.id, {
+      identity: context,
+      previous,
+      decision,
+      revision: ++this.#routeSerial,
+      from,
+    })
+    while (this.#rangeMoves.size > 32)
+      this.#rangeMoves.delete(this.#rangeMoves.keys().next().value!)
     return decision
   }
 
@@ -3467,6 +3670,7 @@ export class RouteCoordinator implements RouteCoordinatorPort {
     input: RankRoutesInput,
     ranking: readonly RouteRankingEntry[],
     avoided: ReadonlySet<string> | null,
+    ranges: ReadonlySet<string> | null,
     active: RouteRankingEntry,
     previous: RouteDecision,
     owner: RequestContext,
@@ -3481,14 +3685,19 @@ export class RouteCoordinator implements RouteCoordinatorPort {
       this.#plans.get(context.representation) === previous &&
       this.vault.isCurrentIdentity(context)
     if (!facts || !state || adequateCapacity(active) || !current()) return null
-    // A cooling host is only considered after all other materializable improvements fail.
-    for (const returning of [false, true]) {
-      if (returning && !state.urgent) break
+    // Try all ordinary improvements, then an emergency return, before relaxing Range avoidance.
+    for (const tier of ['ordinary', 'return', 'range', 'range-return'] as const) {
+      const rangeReturn = tier === 'range' || tier === 'range-return'
+      const returning = tier === 'return' || tier === 'range-return'
+      if (tier !== 'ordinary' && !state.urgent) break
+      if (rangeReturn && !ranges) break
       const candidates = ranking.filter((row) => {
         if (
           !row.eligible ||
           row.candidate.host === owner.targetHost ||
-          avoided?.has(row.candidate.host)
+          avoided?.has(row.candidate.host) ||
+          !!ranges?.has(row.candidate.host) !== rangeReturn ||
+          (rangeReturn && !adequateCapacity(row))
         )
           return false
         const departure = this.#slow.returning(row.candidate.host, tick)
@@ -3509,7 +3718,8 @@ export class RouteCoordinator implements RouteCoordinatorPort {
         identity: context,
         facts,
         revision: ++this.#routeSerial,
-        emergency: returning || state.cooling,
+        rangeReturn,
+        emergency: rangeReturn || returning || state.cooling,
       })
       while (this.#moves.size > 32) this.#moves.delete(this.#moves.keys().next().value!)
       return decision
@@ -3726,7 +3936,7 @@ export class RouteCoordinator implements RouteCoordinatorPort {
   ): void {
     this.#remember(decision.id)
     // Only requestStarted can reserve a capacity proposal. A callback may already have superseded it.
-    if (decision.reason === 'slow-alternative') return
+    if (decision.reason === 'slow-alternative' || decision.reason === 'range-alternative') return
     if (context) {
       this.#savePlan(context.representation, decision)
       this.#requestedRepresentations.add(context.representation)

@@ -55,7 +55,7 @@ function createSummaryHookPrimitives() {
     requestStarted() {},
     dispatchAccepted() {},
     dispatchRejected() {},
-    noteXhrAudioRange() {},
+    noteMediaRange() {},
     async observe() {},
   } satisfies TransportRoutes
   const settings = {

@@ -63,7 +63,7 @@ async function fixture(
   t: TestContext,
   mode: boolean | TimeoutRetryCase = true,
   gate = false,
-  fetchResponse?: () => Promise<Response>,
+  fetchResponse?: (url: string) => Promise<Response>,
   startup?: StartupGate,
   probe?: RangeProbePort,
   readStartupSeeking?: () => boolean | null,
@@ -343,7 +343,7 @@ async function fixture(
   const nativeFetch: typeof fetch = async (input) => {
     const url = input instanceof Request ? input.url : String(input)
     fetchCalls.push(url)
-    if (fetchResponse) return await fetchResponse()
+    if (fetchResponse) return await fetchResponse(url)
     return new Response(url.includes('/playurl') ? JSON.stringify(payload()) : null, {
       status: 200,
     })
@@ -838,16 +838,27 @@ for (const terminal of ['synthetic timeout', 'redirected native timeout'] as con
   })
 }
 
-async function audioRangeFixture(t: TestContext, first = 'upos-hz-mirrorakam.akamaized.net') {
+async function mediaRangeFixture(
+  t: TestContext,
+  kind: 'audio' | 'video',
+  fetchResponse?: (url: string) => Promise<Response>,
+  first = 'upos-hz-mirrorakam.akamaized.net',
+) {
   const alternative = 'upos-hz-mirrorakamb.akamaized.net',
-    source = `https://${first}/upgcxcode/11/22/1000/1000-1-30280.m4s?test=synthetic`,
+    id = kind === 'audio' ? 30280 : 30080,
+    source = `https://${first}/upgcxcode/11/22/1000/1000-1-${id}.m4s?test=synthetic`,
     backup = source.replace(first, alternative)
-  const f = await fixture(t, {
-    native: true,
-    sourceUrl: originalUrl,
-    alternative,
-    storage: new SharedEvidenceStorage(),
-  })
+  const f = await fixture(
+    t,
+    {
+      native: true,
+      sourceUrl: kind === 'video' ? source : originalUrl,
+      alternative,
+      storage: new SharedEvidenceStorage(),
+    },
+    false,
+    fetchResponse,
+  )
   await f.settings.update({
     catalogOverrides: Object.fromEntries(TRUSTED_CATALOG.map((host) => [host, false])),
   })
@@ -855,8 +866,14 @@ async function audioRangeFixture(t: TestContext, first = 'upos-hz-mirrorakam.aka
     code: 0,
     data: {
       dash: {
-        video: payload().data.dash.video,
-        audio: [{ id: 30280, bandwidth: 128000, base_url: source, backup_url: [backup] }],
+        video:
+          kind === 'audio'
+            ? payload().data.dash.video
+            : [{ ...payload(source).data.dash.video[0]!, backup_url: [backup] }],
+        audio:
+          kind === 'audio'
+            ? [{ id, bandwidth: 128000, base_url: source, backup_url: [backup] }]
+            : [],
       },
     },
   }
@@ -873,7 +890,432 @@ async function audioRangeFixture(t: TestContext, first = 'upos-hz-mirrorakam.aka
     xhr.timeout = 16000
     xhr.setRequestHeader('Range', range)
   }
-  return { ...f, first, alternative, open }
+  return { ...f, first, alternative, source, open }
+}
+
+const audioRangeFixture = (t: TestContext, first?: string) =>
+  mediaRangeFixture(t, 'audio', undefined, first)
+
+for (const scenario of [
+  'mixed',
+  'open-ended',
+  'suffix',
+  'whole',
+  'if-range',
+  'redirect',
+] as const) {
+  test(`V233 Range ${scenario} request or response never changes XHR or Fetch preference`, async (t) => {
+    const f = await mediaRangeFixture(t, 'audio', async (url) => {
+      const result = new Response(null, { status: 200, headers: { 'content-length': '131072' } })
+      Object.defineProperties(result, {
+        url: { value: url },
+        redirected: { value: scenario === 'redirect' },
+      })
+      return result
+    })
+    const headers = new Headers()
+    if (scenario !== 'whole')
+      headers.set(
+        'Range',
+        scenario === 'mixed'
+          ? 'bytes=1-2,4-5'
+          : scenario === 'open-ended'
+            ? 'bytes=1-'
+            : scenario === 'suffix'
+              ? 'bytes=-50'
+              : 'bytes=1-4',
+      )
+    if (scenario === 'if-range') headers.set('If-Range', '"revision"')
+    const xhr = new f.NativeXhr()
+    xhr.open('GET', f.source)
+    headers.forEach((value, name) => xhr.setRequestHeader(name, value))
+    xhr.send()
+    xhr.receiveHeaders(
+      200,
+      { 'content-length': '131072' },
+      scenario === 'redirect' ? xhr.url + '&redirect' : xhr.url,
+    )
+    const result = await f.fakeWindow.fetch(f.source, { headers })
+    assert.equal(result.status, 200)
+    const retry = new f.NativeXhr()
+    f.open(retry, 'bytes=8192-16383')
+    retry.send()
+    assert.equal(new URL(f.fetchCalls[0]!).hostname, f.first)
+    assert.equal(new URL(retry.url).hostname, f.first)
+  })
+}
+
+for (const row of [
+  {
+    status: 206,
+    name: 'exact',
+    start: 0,
+    end: 65535,
+    length: 65536,
+    actual: 'bytes 0-65535/100000',
+  },
+  {
+    status: 206,
+    name: 'legal tail',
+    start: 100,
+    end: 65540,
+    length: 65400,
+    actual: 'bytes 100-65499/65500',
+  },
+  {
+    status: 206,
+    name: 'subrange',
+    start: 100,
+    end: 1000,
+    length: 50,
+    actual: 'bytes 200-249/65500',
+  },
+  { status: 206, name: 'missing range', start: 100, end: 200, length: 101, actual: null },
+  {
+    status: 206,
+    name: 'contradictory total',
+    start: 0,
+    end: 200,
+    length: 201,
+    actual: 'bytes 100-300/200',
+  },
+  { status: 200, name: 'small file', start: 0, end: 65536, length: 65536, actual: null },
+  { status: 200, name: 'unverified segment', start: 100, end: 65635, length: 65536, actual: null },
+  { status: 200, name: 'byte count alone', start: 1, end: 20, length: null, actual: null },
+] as const) {
+  test(`V233 Range ${row.status} ${row.name} keeps the legal source`, async (t) => {
+    const f = await mediaRangeFixture(t, 'video')
+    const xhr = new f.NativeXhr()
+    f.open(xhr, `bytes=${row.start}-${row.end}`)
+    xhr.send()
+    f.clock!.advance(50)
+    xhr.receiveHeaders(
+      row.status,
+      {
+        ...(row.length !== null && { 'content-length': String(row.length) }),
+        ...(row.actual && { 'content-range': row.actual }),
+      },
+      xhr.url,
+    )
+    f.clock!.advance(50)
+    xhr.completeNative(row.length ?? 131072)
+    await new Promise<void>((resolve) => setImmediate(resolve))
+    const retry = new f.NativeXhr()
+    f.open(retry, 'bytes=0-65535')
+    retry.send()
+    assert.equal(new URL(retry.url).hostname, f.first)
+    if (row.status === 200 && row.start > 0) assert.equal(f.evidence.get(f.first, 'video'), null)
+    if (row.name === 'exact' || row.name === 'small file')
+      assert.equal(f.evidence.get(f.first, 'video')?.samples[0]?.outcome, 'success')
+  })
+}
+
+for (const transport of ['XHR', 'Fetch']) {
+  test(`V233 Range truncated small 200 on ${transport} earns neither successful health nor avoidance`, async (t) => {
+    const headers = { 'content-length': '4096' }
+    const f = await mediaRangeFixture(t, 'video', async (url) => {
+      const result = new Response(new Uint8Array(1024), { status: 200, headers })
+      Object.defineProperty(result, 'url', { value: url })
+      return result
+    })
+    if (transport === 'Fetch') {
+      const response = await f.fakeWindow.fetch(f.source, { headers: { Range: 'bytes=0-65535' } })
+      assert.equal((await response.arrayBuffer()).byteLength, 1024)
+    } else {
+      const xhr = new f.NativeXhr()
+      f.open(xhr, 'bytes=0-65535')
+      xhr.send()
+      xhr.receiveHeaders(200, headers, xhr.url)
+      xhr.completeNative(1024)
+    }
+    await new Promise<void>((resolve) => setImmediate(resolve))
+    assert.deepEqual(f.routes.snapshot().mediaRanges ?? [], [])
+    assert.equal(f.evidence.get(f.first, 'video'), null)
+  })
+}
+
+for (const [transport, received] of [
+  ['Fetch', null],
+  ['Fetch', 9],
+  ['Fetch', 10],
+  ['XHR', 9],
+  ['XHR', 10],
+  ['XHR', 11],
+] as const) {
+  test(`V233 Range ${transport} receiving ${received ?? 'no body'} of 10 bytes requires exact delivery for delayed audio retry`, async (t) => {
+    const headers = { 'content-length': '10', 'content-range': 'bytes 0-9/4000' }
+    const f = await mediaRangeFixture(t, 'audio', async (url) => {
+      const result = new Response(received === null ? null : new Uint8Array(received), {
+        status: 206,
+        headers,
+      })
+      Object.defineProperty(result, 'url', { value: url })
+      return result
+    })
+    const note = f.routes.noteMediaRange.bind(f.routes)
+    let confirmed = 0
+    f.routes.noteMediaRange = (request, range, verdict) => {
+      if (verdict === 'complete') confirmed++
+      note(request, range, verdict)
+    }
+    if (transport === 'Fetch') {
+      const response = await f.fakeWindow.fetch(f.source, { headers: { Range: 'bytes=0-9' } })
+      assert.equal((await response.arrayBuffer()).byteLength, received ?? 0)
+    } else {
+      const xhr = new f.NativeXhr()
+      f.open(xhr, 'bytes=0-9')
+      xhr.send()
+      xhr.receiveHeaders(206, headers, xhr.url)
+      assert.equal(confirmed, 0)
+      xhr.completeNative(received)
+    }
+    assert.equal(confirmed, received === 10 ? 1 : 0)
+    const failed = new f.NativeXhr()
+    f.open(failed, 'bytes=10-19')
+    failed.send()
+    failed.receiveHeaders(200, { 'content-length': '4000' }, failed.url)
+    f.clock!.advance(6000)
+    const retry = new f.NativeXhr()
+    f.open(retry, 'bytes=10-19')
+    retry.send()
+    assert.equal(new URL(retry.url).hostname, received === 10 ? f.first : f.alternative)
+  })
+}
+
+test('V233 Range Fetch rechecks unverified headers at completion before another XHR', async (t) => {
+  const headers = new Headers()
+  const f = await mediaRangeFixture(t, 'video', async (url) => {
+    const response = new Response(new Uint8Array(131072), { status: 200 })
+    Object.defineProperties(response, { url: { value: url }, headers: { value: headers } })
+    return response
+  })
+  const response = await f.fakeWindow.fetch(f.source, { headers: { Range: 'bytes=200-44491' } })
+  headers.set('content-length', '131072')
+  assert.equal((await response.arrayBuffer()).byteLength, 131072)
+  const retry = new f.NativeXhr()
+  f.open(retry, 'bytes=44500-90000')
+  retry.send()
+  assert.equal(new URL(retry.url).hostname, f.alternative)
+  await new Promise<void>((resolve) => setImmediate(resolve))
+  assert.equal(f.evidence.get(f.first, 'video'), null)
+})
+
+test('V233 Range trusted load precedes synchronous reuse and leaves the new request intact', async (t) => {
+  const f = await mediaRangeFixture(t, 'video')
+  const xhr = new f.NativeXhr()
+  xhr.addEventListener(
+    'load',
+    () => {
+      f.open(xhr, 'bytes=45492-90493')
+      xhr.send()
+    },
+    { capture: true, once: true },
+  )
+  f.open(xhr, 'bytes=1000-45491')
+  xhr.send()
+  xhr.receiveHeaders(200, {}, xhr.url)
+  xhr.responseHeaders['content-length'] = '14937487'
+  xhr.completeNative(14937487)
+  assert.deepEqual(
+    xhr.sentUrls.map((url) => new URL(url).hostname),
+    [f.first, f.alternative],
+  )
+  assert.equal(xhr.readyState, 1)
+  assert.equal(xhr.sendInvoked, true)
+  assert.deepEqual(xhr.headers, [['Range', 'bytes=45492-90493']])
+  xhr.receiveHeaders(
+    206,
+    { 'content-length': '45002', 'content-range': 'bytes 45492-90493/14937487' },
+    xhr.url,
+  )
+  xhr.completeNative(45002)
+  await new Promise<void>((resolve) => setImmediate(resolve))
+  assert.equal(f.evidence.get(f.alternative, 'video')?.samples.length, 1)
+})
+
+test('V233 Range synthetic load cannot consume a video owner before the trusted terminal', async (t) => {
+  const f = await mediaRangeFixture(t, 'video')
+  const xhr = new f.NativeXhr()
+  await f.settings.update({ earlyRetryEnabled: false })
+  f.open(xhr, 'bytes=0-399999')
+  xhr.timeout = 19000
+  xhr.send()
+  const observe = f.routes.observe.bind(f.routes)
+  let observed = 0
+  f.routes.observe = async (observation) => {
+    observed++
+    await observe(observation)
+  }
+  xhr.receiveHeaders(200, {}, xhr.url)
+  xhr.responseHeaders['content-length'] = '14937487'
+  const forged = new ProgressEvent('progress')
+  Object.defineProperty(forged, 'loaded', { value: 14937487 })
+  xhr.dispatchEvent(forged)
+  xhr.dispatchEvent(new Event('readystatechange'))
+  xhr.dispatchEvent(new Event('load'))
+  xhr.dispatchEvent(new Event('timeout'))
+  await new Promise<void>((resolve) => setImmediate(resolve))
+  assert.equal(observed, 0)
+  assert.equal(f.evidence.get(f.first, 'video'), null)
+  assert.deepEqual(f.routes.snapshot().circuits, [])
+  assert.deepEqual(f.routes.snapshot().mediaRanges ?? [], [])
+  assert.equal(f.routes.networkProtected('video'), false)
+  xhr.completeNative(14937487)
+  await new Promise<void>((resolve) => setImmediate(resolve))
+  assert.equal(observed, 1)
+  assert.equal(f.evidence.get(f.first, 'video'), null)
+  assert.equal(f.routes.snapshot().mediaRanges?.[0]?.issue, 'oversized')
+  assert.equal(xhr.timeout, 19000)
+  assert.equal(xhr.nativeSends, 1)
+  const retry = new f.NativeXhr()
+  f.open(retry, 'bytes=0-399999')
+  retry.send()
+  assert.equal(new URL(retry.url).hostname, f.alternative)
+})
+
+test('V233 Range repeated XHR events and completion do not extend the first recorded deadline', async (t) => {
+  const f = await audioRangeFixture(t)
+  const xhr = new f.NativeXhr()
+  f.open(xhr, 'bytes=1000-45491')
+  xhr.send()
+  const headers = { 'content-length': '14937487' }
+  xhr.receiveHeaders(200, headers, xhr.url)
+  const before = f.routes.snapshot().mediaRanges?.[0]
+  assert.ok(before)
+  f.clock!.advance(6000)
+  xhr.receiveHeaders(200, headers, xhr.url)
+  xhr.completeNative(14937487)
+  const after = f.routes.snapshot().mediaRanges?.[0]
+  assert.equal(after?.remainingSeconds, before.remainingSeconds - 6)
+})
+
+test('V233 Range fixed video reports oversize without successful credit or another host', async (t) => {
+  const f = await mediaRangeFixture(t, 'video')
+  const fixedHost = TRUSTED_CATALOG[0]
+  await f.settings.update({ fixedHost, catalogOverrides: {} })
+  f.routes.invalidateForUserSetting()
+  const xhr = new f.NativeXhr()
+  f.open(xhr, 'bytes=1000-45491')
+  xhr.send()
+  xhr.receiveHeaders(200, { 'content-length': '14937487' }, xhr.url)
+  xhr.completeNative(14937487)
+  const retry = new f.NativeXhr()
+  f.open(retry, 'bytes=45492-90493')
+  retry.send()
+  assert.equal(new URL(xhr.url).hostname, fixedHost)
+  assert.equal(new URL(retry.url).hostname, fixedHost)
+  assert.equal(f.routes.snapshot().mediaRanges?.[0]?.action, 'fixed')
+  await new Promise<void>((resolve) => setImmediate(resolve))
+  assert.equal(f.evidence.get(fixedHost, 'video'), null)
+})
+
+test('V233 Range stale Fetch terminal cannot register after a content change', async (t) => {
+  const headers = new Headers()
+  const f = await mediaRangeFixture(t, 'video', async (url) => {
+    const response = new Response(new Uint8Array(131072), { status: 200 })
+    Object.defineProperties(response, { url: { value: url }, headers: { value: headers } })
+    return response
+  })
+  const response = await f.fakeWindow.fetch(f.source, { headers: { Range: 'bytes=200-44491' } })
+  f.advanceGeneration()
+  headers.set('content-length', '131072')
+  assert.equal((await response.arrayBuffer()).byteLength, 131072)
+  assert.deepEqual(f.routes.snapshot().mediaRanges ?? [], [])
+  assert.equal(f.evidence.get(f.first, 'video'), null)
+})
+
+test('V233 Range confirmed 206 offset on Fetch reroutes an XHR before body and preserves cancellation', async (t) => {
+  const cancellations: unknown[] = []
+  const f = await mediaRangeFixture(t, 'audio', async (url) => {
+    const response = new Response(
+      new ReadableStream({
+        cancel(reason) {
+          cancellations.push(reason)
+        },
+      }),
+      {
+        status: 206,
+        headers: { 'content-range': 'bytes 101-44500/100000', 'content-length': '44400' },
+      },
+    )
+    Object.defineProperty(response, 'url', { value: url })
+    return response
+  })
+  const response = await f.fakeWindow.fetch(f.source, { headers: { Range: 'bytes=100-44499' } })
+  const retry = new f.NativeXhr()
+  f.open(retry, 'bytes=44500-90000')
+  retry.send()
+  assert.equal(new URL(retry.url).hostname, f.alternative)
+  assert.equal(response.status, 206)
+  assert.equal(response.bodyUsed, false)
+  const reason = { source: 'website' }
+  await response.body!.cancel(reason)
+  assert.equal(cancellations.length, 1)
+  assert.equal(cancellations[0], reason)
+})
+
+for (const kind of ['audio', 'video'] as const) {
+  test(`V233 Range ${kind} XHR records an oversized 200 first readable at load`, async (t) => {
+    const f = await mediaRangeFixture(t, kind)
+    const xhr = new f.NativeXhr(),
+      retry = new f.NativeXhr()
+    f.open(xhr, 'bytes=1000-45491')
+    f.open(retry, 'bytes=45492-90493')
+    xhr.send()
+    assert.equal(new URL(xhr.url).hostname, f.first)
+    xhr.receiveHeaders(200, {}, xhr.url)
+    xhr.responseHeaders['content-length'] = '14937487'
+    xhr.completeNative(14937487)
+    retry.send()
+    assert.equal(new URL(retry.url).hostname, f.alternative)
+    assert.equal(xhr.nativeSends, 1)
+    assert.deepEqual(retry.sentTimeouts, [16000])
+    await new Promise<void>((resolve) => setImmediate(resolve))
+    assert.equal(f.evidence.get(f.first, kind), null)
+  })
+
+  test(`V233 Range ${kind} XHR avoids a confirmed out-of-range 206 before the body`, async (t) => {
+    const f = await mediaRangeFixture(t, kind)
+    const xhr = new f.NativeXhr(),
+      retry = new f.NativeXhr()
+    f.open(xhr, 'bytes=1000-80999')
+    xhr.send()
+    xhr.receiveHeaders(
+      206,
+      { 'content-length': '80000', 'content-range': 'bytes 1001-81000/1000000' },
+      xhr.url,
+    )
+    f.open(retry, 'bytes=81000-160999')
+    retry.send()
+    assert.equal(new URL(retry.url).hostname, f.alternative)
+    assert.equal(xhr.readyState, 2)
+    xhr.completeNative(80000)
+    await new Promise<void>((resolve) => setImmediate(resolve))
+    assert.equal(f.evidence.get(f.first, kind), null)
+  })
+
+  test(`V233 Range ${kind} Fetch avoids oversized 200 before body consumption and preserves the response`, async (t) => {
+    const f = await mediaRangeFixture(t, kind, async (url) => {
+      const response = new Response(new Uint8Array(131072), {
+        status: 200,
+        headers: { 'content-length': '131072' },
+      })
+      Object.defineProperty(response, 'url', { value: url })
+      return response
+    })
+    const response = await f.fakeWindow.fetch(
+      new Request(f.source, { headers: { Range: 'bytes=0-44491' } }),
+    )
+    assert.equal(response.status, 200)
+    assert.equal(response.bodyUsed, false)
+    assert.equal(new URL(f.fetchCalls[0]!).hostname, f.first)
+    const retry = await f.fakeWindow.fetch(f.source, { headers: { Range: 'bytes=44492-89493' } })
+    assert.equal(new URL(f.fetchCalls[1]!).hostname, f.alternative)
+    assert.equal((await response.arrayBuffer()).byteLength, 131072)
+    await retry.body!.cancel('website')
+    await new Promise<void>((resolve) => setImmediate(resolve))
+    assert.equal(f.evidence.get(f.first, kind), null)
+  })
 }
 
 for (const terminal of ['network', 'timeout']) {
@@ -949,9 +1391,14 @@ test('V2228 audio Range: the oversized response indicator exposes no endpoint ad
   xhr.send()
   assert.equal(new URL(xhr.sentUrls[0]!).hostname, f.first)
   xhr.receiveHeaders(200, { 'content-length': '13449406' }, xhr.url)
-  const snapshot = f.transport.snapshot()
-  assert.equal('lastOversizedAudioHost' in snapshot, false)
-  assert.equal(snapshot.lastOversizedAudio, true)
+  assert.equal('lastOversizedAudioHost' in f.transport.snapshot(), false)
+  const ranges = f.routes.snapshot().mediaRanges
+  assert.ok(ranges)
+  assert.equal(ranges.length, 1)
+  assert.equal(ranges[0]?.issue, 'oversized')
+  assert.equal(ranges[0]?.kind, 'audio')
+  assert.deepEqual(Object.keys(ranges[0]!).sort(), ['action', 'issue', 'kind', 'remainingSeconds'])
+  assert.doesNotMatch(JSON.stringify(ranges), /2001:db8|https?:|13449406|500000|545436/)
 })
 
 for (const row of [

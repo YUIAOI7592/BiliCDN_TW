@@ -1,4 +1,5 @@
 import { type MonitorSnapshot } from '../application/playback/monitor-contracts.ts'
+import { type RouteTransferSnapshot } from '../application/routing/route-contracts.ts'
 export const plain = (
   value: unknown,
   labels: Readonly<Record<string, string>>,
@@ -6,6 +7,18 @@ export const plain = (
 ): string => {
   const key = String(value)
   return Object.hasOwn(labels, key) ? (labels[key] ?? fallback) : fallback
+}
+
+export const mediaRangeLabels = Object.freeze({
+  oversized: '分段回應超量',
+  'unverified-200': '分段交付未確認',
+  'outside-range': '回應超出請求範圍',
+})
+
+export function transferLabel(row: RouteTransferSnapshot): string {
+  return row.outcome === 'success' && row.mediaRangeIssue
+    ? plain(row.mediaRangeIssue, mediaRangeLabels)
+    : plain(row.outcome, { success: '成功', failure: '失敗', abort: '已取消' })
 }
 
 export const earlyRetryLabels = Object.freeze({

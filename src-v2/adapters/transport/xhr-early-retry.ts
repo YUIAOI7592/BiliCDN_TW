@@ -145,7 +145,11 @@ export class XhrEarlyRetry implements InFlightVideoPort {
   }
   #response(flight: Flight): boolean {
     const xhr = flight.xhr
-    if (!this.#owns(flight) || !this.routes?.earlyRetryRequestCurrent(flight.meta.request!))
+    if (
+      flight.meta.rangeInvalid ||
+      !this.#owns(flight) ||
+      !this.routes?.earlyRetryRequestCurrent(flight.meta.request!)
+    )
       return false
     try {
       if (
@@ -419,6 +423,7 @@ export class XhrEarlyRetry implements InFlightVideoPort {
         })()
         action.state =
           kind === 'success' &&
+          !meta.rangeInvalid &&
           direct &&
           flight?.total !== null &&
           flight?.loaded === action.flight.end - action.flight.start + 1

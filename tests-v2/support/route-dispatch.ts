@@ -14,6 +14,7 @@ export function prepare(
   kind: MediaKind = 'video',
   timingBasis?: TimingBasis,
   expectedBytes: number | null = null,
+  range = false,
 ) {
   const applied: AppliedRouteDecision = f.routes.apply(
     url,
@@ -22,10 +23,12 @@ export function prepare(
     false,
     expectedBytes,
     timingBasis,
+    range && expectedBytes ? { start: 0, end: expectedBytes - 1, length: expectedBytes } : null,
   )
   assert.ok(applied.url && applied.context)
   const identity = applied.context
   const request: RequestContext = {
+    ...(applied.mediaRangeEligible && { mediaRangeEligible: true }),
     ...(timingBasis ? { timingBasis } : {}),
     expectedBytes,
     requestId: requestId(`rigor-${serial}`),

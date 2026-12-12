@@ -7,6 +7,7 @@ import {
 } from '../../domain/playurl-model.ts'
 import {
   type LastMediaRequest,
+  type MediaRangeIssue,
   type TransportStats,
   type PlayurlTransportSummary,
   type ApiEndpointSummary,
@@ -115,7 +116,6 @@ export class TransportContext {
     blocked: 0,
   }
   #lastMedia: LastMediaRequest | null = null
-  #lastOversizedAudio: RequestContext | null = null
   #lastBlocked: TransportStats['lastBlocked'] = null
   #lastPlayurl: PlayurlTransportSummary | null = null
   #lastApiEndpoint: ApiEndpointSummary | null = null
@@ -169,7 +169,9 @@ export class TransportContext {
   // Request-start subscribers and native getters can revoke the prepared target.
   fixedDispatchCurrent(request: RequestContext, applied: AppliedRouteDecision): boolean {
     return (
-      (!this.settings.get().fixedHost && applied.decision.reason !== 'slow-alternative') ||
+      (!this.settings.get().fixedHost &&
+        applied.decision.reason !== 'slow-alternative' &&
+        applied.decision.reason !== 'range-alternative') ||
       this.routes.fixedDispatchCurrent(request, applied)
     )
   }
@@ -232,18 +234,9 @@ export class TransportContext {
     })
   }
   snapshot(): TransportStats {
-    const oversized = this.#lastOversizedAudio,
-      state = this.session.get()
     return Object.freeze({
       ...this.#stats,
       lastMediaRequest: this.#lastMedia ? Object.freeze({ ...this.#lastMedia }) : null,
-      ...(oversized &&
-      oversized.generation === state.generation &&
-      oversized.epoch === state.epoch &&
-      oversized.routePolicyRevision === this.routes.policyRevision() &&
-      !this.settings.get().disabled
-        ? { lastOversizedAudio: true as const }
-        : {}),
       lastBlocked: this.#lastBlocked,
       lastPlayurl: this.#lastPlayurl,
       lastApiEndpoint: this.#lastApiEndpoint,
@@ -283,7 +276,7 @@ export class TransportContext {
         expectedBytes:
           Number.isSafeInteger(expectedBytes) && (expectedBytes ?? 0) > 0 ? expectedBytes : null,
         ...(timingBasis ? { timingBasis } : {}),
-        ...(applied.audioRangeEligible ? { audioRangeEligible: true as const } : {}),
+        ...(applied.mediaRangeEligible ? { mediaRangeEligible: true as const } : {}),
       }),
     )
     this.#lastMedia = {
@@ -322,11 +315,6 @@ export class TransportContext {
     }
   }
 
-  noteOversizedAudio(request: RequestContext): void {
-    if ((this.#lastOversizedAudio?.dispatchSequence ?? 0) <= (request.dispatchSequence ?? 0))
-      this.#lastOversizedAudio = request
-  }
-
   // Evidence writes run independently of the website's transport, including failed writes.
   observeInBackground(task: Promise<void>): void {
     void task.catch(() => undefined)
@@ -343,6 +331,7 @@ export class TransportContext {
     outcome: 'success' | 'abort' | 'failure',
     failureKind?: FailureKind,
     measurement?: FrozenMeasurement,
+    mediaRangeIssue?: MediaRangeIssue,
   ): Promise<void> {
     const finalUrl = response?.url || ''
     if (measurement && response) {
@@ -358,8 +347,8 @@ export class TransportContext {
       }
       measurement = { ...measurement, speedEligible: measurement.speedEligible && valid }
     }
-    await this.routes.observe(
-      this.observation(
+    await this.routes.observe({
+      ...this.observation(
         request,
         applied,
         finalUrl,
@@ -372,7 +361,8 @@ export class TransportContext {
         !!response && !response.redirected && sameUrl(finalUrl, targetUrl),
         measurement,
       ),
-    )
+      ...(mediaRangeIssue ? { mediaRangeIssue } : {}),
+    })
   }
 
   observation(

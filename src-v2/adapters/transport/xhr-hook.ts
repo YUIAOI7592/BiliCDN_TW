@@ -115,10 +115,11 @@ export class XhrHookAdapter {
         signal: relayLifetime.signal,
       })
       if (rangeReaders)
-        originalAdd.call(xhr, 'readystatechange', relayRangeHeaders, {
-          capture: true,
-          signal: relayLifetime.signal,
-        })
+        for (const type of ['readystatechange', 'load'])
+          originalAdd.call(xhr, type, relayRangeHeaders, {
+            capture: true,
+            signal: relayLifetime.signal,
+          })
       withRelay.add(xhr)
     }
     const addEventListener = function (
@@ -128,7 +129,10 @@ export class XhrHookAdapter {
     ): void {
       if (
         listener != null &&
-        (type === 'timeout' || type === 'readystatechange' || typeof type !== 'string')
+        (type === 'timeout' ||
+          type === 'readystatechange' ||
+          type === 'load' ||
+          typeof type !== 'string')
       ) {
         try {
           nativeReadyState.call(this)
@@ -259,7 +263,7 @@ export class XhrHookAdapter {
           .map(([, value]) => value)
           .join(','),
       )
-      const audioRange =
+      const mediaRange =
         rangeReaders &&
         meta.async &&
         meta.method === 'GET' &&
@@ -322,7 +326,7 @@ export class XhrHookAdapter {
                       false,
                       range?.length ?? null,
                       'xhr-terminal',
-                      audioRange !== null,
+                      mediaRange,
                     )
                   : self.routes.inspectOriginal(meta.originalUrl)
               applied = retry.select(this, meta) ?? applied
@@ -381,7 +385,7 @@ export class XhrHookAdapter {
           () => xhrMeta.get(this) === meta,
           () => nativeAccepted,
           responseUrlGetter,
-          audioRange,
+          mediaRange,
           rangeReaders,
         )
         const load = (event: Event): void => {
@@ -407,7 +411,7 @@ export class XhrHookAdapter {
         this.addEventListener('load', load)
         this.addEventListener('error', error)
         meta.onTimeout = timeout
-        if (audioRange && meta.request?.audioRangeEligible) meta.onRangeHeaders = noteRangeHeaders
+        if (mediaRange && meta.request?.mediaRangeEligible) meta.onRangeHeaders = noteRangeHeaders
         originalAdd.call(this, 'timeout', timeout, true)
         this.addEventListener('abort', abort)
         meta.cleanup = () => {

@@ -15,7 +15,7 @@ export interface TransportRoutes extends Pick<
   | 'requestStarted'
   | 'dispatchAccepted'
   | 'dispatchRejected'
-  | 'noteXhrAudioRange'
+  | 'noteMediaRange'
   | 'observe'
 > {}
 export interface TransportSessionPort extends Pick<SessionPort, 'get' | 'isGeneration'> {}
