@@ -1,20 +1,7 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { TRUSTED_CATALOG } from '../../../src-v2/domain/catalog.ts'
-import { ui, readSummary, setOverviewCapacity } from './control-center-resources.ts'
-
-function bothPages(f: ReturnType<typeof ui>, check: (text: string) => void) {
-  for (const tab of ['總覽', 'CDN']) {
-    f.button(tab).emit('click')
-    check(
-      f.doc
-        .flatten()
-        .filter((e) => e.tag !== 'option' && e.tag !== 'style')
-        .map((e) => e.textContent)
-        .join('\n'),
-    )
-  }
-}
+import { bothPages, ui, readSummary, setOverviewCapacity } from './control-center-resources.ts'
 
 test('V231 UI: slow service and bounded replacement progress are visible on both pages', (t) => {
   const f = ui(t)

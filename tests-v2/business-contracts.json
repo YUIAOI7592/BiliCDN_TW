@@ -486,6 +486,73 @@
       ]
     },
     {
+      "id": "route-auto-stability",
+      "rule": "同表示的普通影片請求依連續兩筆實傳及新鮮緩衝判斷。緩衝充足時兩筆及安全吞吐均須低於需求八成，重疊舊請求不得引發快速回切。",
+      "tests": [
+        ["application", "V232 Auto: 2x 8 Mbps overlap=true xhr-terminal native=true"],
+        ["application", "V232 Auto: 2x 2.72 Mbps overlap=true fetch-consumer native=false"],
+        ["application", "V232 Auto: 2x 2.74 Mbps overlap=true xhr-terminal native=false"],
+        ["application", "V232 Auto: 1x 2.72 Mbps overlap=true fetch-consumer native=true"],
+        ["application", "V232 capacity: 5 then null Mbps, buffer 14, backup 20"],
+        ["application", "V232 capacity: 8 then 7.99 Mbps, buffer 14, backup 20"],
+        ["application", "V232 capacity: 7.99 then 7.99 Mbps, buffer 14, backup 20"],
+        ["application", "V232 capacity: 9 then 9 Mbps, buffer 10, backup 20"],
+        ["application", "V232 capacity: 9 then 9 Mbps, buffer 8, backup 11.24"],
+        ["application", "V232 capacity: 9 then 9 Mbps, buffer 8, backup 11.25"],
+        ["application", "V232 capacity: a flat eight second buffer keeps the slow host until real pressure"],
+        ["application", "V232 capacity: open and a stale or missing buffer cannot switch but a fresh send can"],
+        ["application", "V232 capacity: a slower completion vetoes an otherwise sufficient alternative"]
+      ]
+    },
+    {
+      "id": "route-capacity-acceptance",
+      "rule": "容量換站以原生接受為準。拒派、同步例外及重入失效不得誤記。Fetch 在取得 Promise 後確認，XHR 在原生 send 正常返回後確認。",
+      "tests": [
+        ["adapters", "V232 Fetch accepts the returned Promise before headers and does not revoke on rejection"],
+        ["adapters", "V232 Fetch releases a synchronous native refusal and preserves the thrown object"],
+        ["adapters", "V232 XHR accepts once after native send returns, never on open or a thrown send"],
+        ["adapters", "V232 XHR releases only the obsolete dispatch when request start reopens and sends"],
+        ["adapters", "V232 Fetch rejects a dispatch revoked by the last fixed policy read"],
+        ["adapters", "V232 XHR rejects a dispatch revoked by the last fixed policy read"],
+        ["application", "V232 capacity: a reentrant acceptance owns the only switch despite stale callbacks"],
+        ["application", "V232 capacity: a stale planned switch cannot replace an accepted inner dispatch native=false"],
+        ["application", "V232 capacity: a stale planned switch cannot replace an accepted inner dispatch native=true"],
+        ["application", "V232 capacity: a rejected provisional change cannot consume cooldown or suppress the next eligible send"]
+      ]
+    },
+    {
+      "id": "route-capacity-cooldown",
+      "rule": "容量換站共用 30 秒冷卻、60 秒回切限制。暫停或倍率改變不得解除，真實故障仍可使用唯一合法備援。",
+      "tests": [
+        ["application", "V232 capacity: accepted switch at +29999ms return=false"],
+        ["application", "V232 capacity: accepted switch at +30000ms return=false"],
+        ["application", "V232 capacity: accepted switch at +59999ms return=true"],
+        ["application", "V232 capacity: accepted switch at +60000ms return=true"],
+        ["application", "V232 capacity: pause and rate changes clear slow samples but keep an accepted switch"],
+        ["application", "V232 capacity: timeout can escape to the only legal cooling host"],
+        ["application", "V232 capacity: http-5xx can escape to the only legal cooling host"]
+      ]
+    },
+    {
+      "id": "route-capacity-emergency",
+      "rule": "冷卻中低於六秒且緩衝下降時只允許一次緊急改選。優先合格第三站，提前回原站須有離站後才開始且確認有效的新證據。緩衝連續三次回到十秒以上並滿三十秒才恢復額度。",
+      "tests": [
+        ["application", "V232 emergency: falling to 6s during cooldown"],
+        ["application", "V232 emergency: falling to 5.99s during cooldown"],
+        ["application", "V232 emergency: revoking playback before dispatch releases the emergency opportunity"],
+        ["application", "V232 emergency: one sample on the new host and stale pressure cannot bypass cooldown"],
+        ["application", "V232 emergency: return evidence fresh"],
+        ["application", "V232 emergency: return evidence late"],
+        ["application", "V232 emergency: return evidence small"],
+        ["application", "V232 emergency: return evidence ineligible"],
+        ["application", "V232 emergency: return evidence revoked"],
+        ["application", "V232 emergency: return evidence alternative"],
+        ["application", "V232 emergency: late ordinary success improves old capacity without granting early return"],
+        ["application", "V232 emergency: rearm requires both thirty seconds and three recovered samples delayed=false"],
+        ["application", "V232 emergency: rearm requires both thirty seconds and three recovered samples delayed=true"]
+      ]
+    },
+    {
       "id": "route-backup-diversity",
       "rule": "足夠且合格的備援以家族分散，同家族的充裕容量仍優先於未知或不足的新家族。",
       "tests": [
@@ -1449,6 +1516,15 @@
         ["control-center", "V221 control center exposes only overview, CDN and settings without diagnostic actions"],
         ["control-center", "CC39-UI three tabs separate CDN from three retained settings"],
         ["control-center", "CC39-UI opened view consumes existing notifications and releases all subscriptions"]
+      ]
+    },
+    {
+      "id": "ui-route-stability",
+      "rule": "總覽與 CDN 共用當前容量選路、冷卻、緊急改選與背景測速，區分影片回應及探測目標。",
+      "tests": [
+        ["control-center", "V232 UI: both pages separate video supply from an active background probe"],
+        ["control-center", "V232 UI: both pages show observation, cooldown and emergency use without stale guidance"],
+        ["control-center", "V232 UI: marginal capacity and pressure explain the current strategy"]
       ]
     },
     {

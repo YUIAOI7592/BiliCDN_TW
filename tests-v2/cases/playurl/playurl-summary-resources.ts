@@ -53,6 +53,8 @@ function createSummaryHookPrimitives() {
       throw Error('Unexpected media inspection')
     },
     requestStarted() {},
+    dispatchAccepted() {},
+    dispatchRejected() {},
     noteXhrAudioRange() {},
     async observe() {},
   } satisfies TransportRoutes

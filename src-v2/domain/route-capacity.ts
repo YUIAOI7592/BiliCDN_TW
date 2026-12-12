@@ -7,12 +7,15 @@ import {
 } from './route-completion.ts'
 export const ROUTE_HEADROOM = 1
 export const EARLY_RETRY_HEADROOM = 1.35
+export const STABLE_BUFFER_SEC = 10
+export const EMERGENCY_BUFFER_SEC = 6
+export const SLOW_RATIO = 0.8
 
 export function capacityGrade(ratio: number | null) {
   if (ratio === null || !Number.isFinite(ratio) || ratio <= 0) return 'unknown'
   if (ratio >= EARLY_RETRY_HEADROOM) return 'ample'
   if (ratio >= ROUTE_HEADROOM) return 'adequate'
-  if (ratio >= 0.8) return 'marginal'
+  if (ratio >= SLOW_RATIO) return 'marginal'
   if (ratio >= 0.5) return 'slow'
   return 'critical'
 }
@@ -40,6 +43,43 @@ export function improvesSlowRoute(current: TimedCapacity, next: TimedCapacity): 
       next.estimatedCompletionMs === null ||
       next.estimatedCompletionMs <= current.estimatedCompletionMs * 0.8)
   )
+}
+
+export function bufferTrend(
+  samples: readonly { readonly playableBufferSec: number; readonly sampledTick: number }[],
+): 'pressure' | 'recovered' | 'steady' {
+  const first = samples[0],
+    last = samples[2]
+  if (!first || !last || last.sampledTick - first.sampledTick < 2000) return 'steady'
+  if (samples.every((s) => s.playableBufferSec >= STABLE_BUFFER_SEC)) return 'recovered'
+  return last.playableBufferSec < STABLE_BUFFER_SEC &&
+    first.playableBufferSec - last.playableBufferSec >= 1
+    ? 'pressure'
+    : 'steady'
+}
+
+/** Only ordinary video improvements consume the cooldown. Failure routing never calls this. */
+export function capacityMove(
+  current: TimedCapacity,
+  next: TimedCapacity,
+  state: { pressured: boolean; severe: boolean; cooling: boolean; urgent: boolean },
+  returning: boolean,
+  revalidated: boolean,
+): 'ordinary' | 'emergency' | null {
+  if (
+    current.demandRatio === null ||
+    current.demandRatio >= ROUTE_HEADROOM ||
+    !improvesSlowRoute(current, next)
+  )
+    return null
+  if (
+    !state.pressured &&
+    (!state.severe || current.demandRatio >= SLOW_RATIO || !adequateCapacity(next))
+  )
+    return null
+  if (!state.cooling && !returning) return 'ordinary'
+  if (!state.urgent || (returning && (!revalidated || !adequateCapacity(next)))) return null
+  return 'emergency'
 }
 export function recentCapacity(row: Pick<CapacityFacts, 'capacityConfidence'>): boolean {
   return row.capacityConfidence === 'sufficient' || row.capacityConfidence === 'provisional'

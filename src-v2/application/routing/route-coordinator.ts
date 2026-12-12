@@ -46,7 +46,7 @@ import {
 import {
   adequateCapacity,
   EARLY_RETRY_HEADROOM,
-  improvesSlowRoute,
+  capacityMove,
   recentCapacity,
 } from '../../domain/route-capacity.ts'
 import { startupCapacityPool, startupSelection } from '../../domain/startup-policy.ts'
@@ -121,6 +121,16 @@ import {
 } from './transport-result.ts'
 import { type RuntimeIdPort } from '../../platform/runtime-id-port.ts'
 
+interface CapacityProposal {
+  readonly decision: RouteDecision
+  readonly previous: RouteDecision
+  readonly owner: RequestContext
+  readonly identity: RouteIdentity
+  readonly facts: RoutePlaybackFacts
+  readonly revision: number
+  readonly emergency: boolean
+}
+
 export class RouteCoordinator implements RouteCoordinatorPort {
   #circuits = new CircuitObservations()
   #connection = new ConnectionRecovery()
@@ -164,6 +174,14 @@ export class RouteCoordinator implements RouteCoordinatorPort {
   #pendingXhrTimeouts = new PendingXhrTimeouts()
   #audioRanges = new AudioRangeHistory()
   #slow = new SlowTransfers()
+  #acceptedVideo: RequestContext | undefined
+  #moves = new Map<DecisionId, CapacityProposal>()
+
+  #resetCapacity(): void {
+    this.#slow.reset()
+    this.#moves.clear()
+    this.#acceptedVideo = undefined
+  }
 
   constructor(
     private readonly clock: Clock,
@@ -182,7 +200,7 @@ export class RouteCoordinator implements RouteCoordinatorPort {
 
   resetEpoch(): void {
     this.#connection.reset(true)
-    this.#slow.reset()
+    this.#resetCapacity()
     this.#audioRanges.reset()
     this.#circuits.reset('content-changed')
     this.#retryEvidence.reset()
@@ -213,7 +231,7 @@ export class RouteCoordinator implements RouteCoordinatorPort {
   }
   invalidateForUserSetting(): void {
     this.#connection.reset(false)
-    this.#slow.reset()
+    this.#resetCapacity()
     this.#audioRanges.reset()
     this.#circuits.invalidate('policy-changed')
     this.#playbackFacts = null
@@ -240,6 +258,17 @@ export class RouteCoordinator implements RouteCoordinatorPort {
   fixedDispatchCurrent(request: RequestContext, applied: AppliedRouteDecision): boolean {
     const { context, decision } = applied
     if (!this.#decisionAllowed(decision, context, request.kind)) return false
+    if (decision.reason === 'slow-alternative') {
+      const owner = this.#ownership.owner(request)
+      const move = this.#moves.get(decision.id)
+      return (
+        !!owner &&
+        !this.settings.get().fixedHost &&
+        this.#circuitOwnerCurrent(owner) &&
+        this.#requested.get('video') === owner &&
+        (!move || this.#moveCurrent(move, owner))
+      )
+    }
     const state = this.session.get()
     return (
       request.routePolicyRevision === this.#policyRevision &&
@@ -252,10 +281,100 @@ export class RouteCoordinator implements RouteCoordinatorPort {
   }
 
   prepareRequest(request: RequestContext): RequestContext {
-    return this.#ownership.prepare(
-      request,
-      (representation) => this.#planRevisions.get(representation) ?? 0,
+    const move = request.decisionId && this.#moves.get(request.decisionId)
+    return this.#ownership.prepare(request, (representation) =>
+      move ? move.revision : (this.#planRevisions.get(representation) ?? 0),
     )
+  }
+
+  #moveCurrent(move: CapacityProposal, owner: RequestContext): boolean {
+    const tick = this.#circuitTick()
+    return (
+      tick !== null &&
+      !this.networkProtected('video') &&
+      this.#slow.sustained(tick) &&
+      this.#slow.state(tick) !== null &&
+      this.#playbackFacts === move.facts &&
+      this.#acceptedVideo === move.owner &&
+      this.#moves.get(move.decision.id) === move &&
+      this.#requested.get('video') === owner &&
+      owner.routeRevision === move.revision &&
+      this.#plans.get(move.identity.representation) === move.decision &&
+      this.vault.isCurrentIdentity(move.identity)
+    )
+  }
+
+  dispatchAccepted(request: RequestContext): void {
+    const owner = this.#ownership.owner(request)
+    if (
+      !owner ||
+      owner.kind !== 'video' ||
+      !owner.representation ||
+      this.#requested.get('video') !== owner ||
+      this.#acceptedVideo === owner
+    )
+      return
+    const move = owner.decisionId && this.#moves.get(owner.decisionId)
+    const tick = move ? this.#circuitTick() : null
+    if (
+      owner.routePolicyRevision !== this.#policyRevision ||
+      owner.authorityRevision !== this.vault.identity(owner.representation)?.authorityRevision ||
+      this.#requested.get('video') !== owner ||
+      this.#acceptedVideo === owner ||
+      this.#planRevisions.get(owner.representation) !== owner.routeRevision
+    )
+      return
+    const previous = this.#acceptedVideo
+    this.#acceptedVideo = owner
+    this.#slow.started(owner, previous)
+    if (
+      move &&
+      tick !== null &&
+      previous === move.owner &&
+      previous.targetHost !== owner.targetHost &&
+      this.#moves.get(move.decision.id) === move &&
+      this.#plans.get(owner.representation) === move.decision
+    )
+      this.#slow.switched(previous.targetHost, tick, move.emergency)
+    this.#moves.clear()
+  }
+
+  dispatchRejected(request: RequestContext): void {
+    const owner = this.#ownership.owner(request)
+    if (
+      !owner ||
+      owner.kind !== 'video' ||
+      !owner.representation ||
+      this.#requested.get('video') !== owner ||
+      this.#acceptedVideo === owner
+    )
+      return
+    const move = owner.decisionId && this.#moves.get(owner.decisionId)
+    if (!move) {
+      // A route-planned subscriber may have dispatched another request before this
+      // rejected caller even obtained its sequence. Keep the actual accepted owner.
+      const accepted = this.#acceptedVideo
+      if (
+        accepted?.representation === owner.representation &&
+        accepted.selectionRevision === owner.selectionRevision &&
+        accepted.routeRevision === this.#planRevisions.get(owner.representation) &&
+        accepted.decisionId === this.#plans.get(owner.representation)?.id &&
+        accepted.authorityRevision === this.vault.identity(owner.representation)?.authorityRevision
+      )
+        this.#requested.set('video', accepted)
+      return
+    }
+    if (
+      this.#acceptedVideo !== move.owner ||
+      this.#plans.get(owner.representation) !== move.decision ||
+      this.#planRevisions.get(owner.representation) !== move.revision ||
+      this.vault.identity(owner.representation) !== move.identity
+    )
+      return
+    this.#moves.delete(move.decision.id)
+    this.#plans.set(owner.representation, move.previous)
+    this.#planRevisions.set(owner.representation, move.owner.routeRevision!)
+    this.#requested.set('video', move.owner)
   }
 
   #controlCurrent(observation: TransportObservation): boolean {
@@ -324,16 +443,18 @@ export class RouteCoordinator implements RouteCoordinatorPort {
       }
     }
     if (stamped.kind === 'video') {
-      const plan = stamped.representation ? this.#plans.get(stamped.representation) : null
-      this.#slow.started(
-        stamped,
-        current,
-        plan?.reason === 'slow-alternative' &&
-          plan.id === stamped.decisionId &&
-          current?.targetHost !== stamped.targetHost
-          ? this.#circuitTick()
-          : null,
-      )
+      // Reserve the target only during native dispatch. A synchronous rejection rolls it back.
+      const move = stamped.decisionId && this.#moves.get(stamped.decisionId)
+      if (
+        move &&
+        move.owner === this.#acceptedVideo &&
+        move.identity === this.vault.identity(move.identity.representation) &&
+        this.#plans.get(move.identity.representation) === move.previous &&
+        this.#planRevisions.get(move.identity.representation) === move.owner.routeRevision
+      ) {
+        this.#plans.set(move.identity.representation, move.decision)
+        this.#planRevisions.set(move.identity.representation, move.revision)
+      }
     }
     if (stamped.kind === 'audio') {
       const identity = stamped.representation ? this.vault.identity(stamped.representation) : null
@@ -2061,7 +2182,9 @@ export class RouteCoordinator implements RouteCoordinatorPort {
     outcome: 'success' | 'failure',
     failureKind: FailureKind | null,
     workCurrent: () => boolean = () => true,
-    measurement?: Pick<TransportObservation, 'timingBasis' | 'speedEligible'>,
+    measurement?: Pick<TransportObservation, 'timingBasis' | 'speedEligible'> & {
+      readonly startedTick?: number | null
+    },
   ): Promise<boolean> {
     const context = applied.context
     if (!context || applied.decision.action !== 'rewrite') return false
@@ -2102,6 +2225,27 @@ export class RouteCoordinator implements RouteCoordinatorPort {
     )
     if (saved.status === 'unconfirmed') throw saved.error ?? Error('Evidence write unconfirmed')
     if (saved.status !== 'committed') return false
+    const started = measurement?.startedTick
+    if (
+      context.kind === 'video' &&
+      started != null &&
+      measurement?.timingBasis === 'probe-reader' &&
+      measurement.speedEligible === true &&
+      bytes >= 64 * 1024 &&
+      Number.isSafeInteger(bytes) &&
+      elapsedMs > 0 &&
+      Number.isFinite(elapsedMs)
+    ) {
+      const now = this.#circuitTick()
+      if (
+        now !== null &&
+        this.#acceptedVideo?.representation === context.representation &&
+        this.#acceptedVideo.authorityRevision === context.authorityRevision &&
+        !this.networkProtected('video') &&
+        valid()
+      )
+        this.#slow.revalidate(applied.decision.host, started, now)
+    }
     if (
       context.kind === 'video' &&
       valid() &&
@@ -2177,10 +2321,12 @@ export class RouteCoordinator implements RouteCoordinatorPort {
       return
     this.#connection.protect(identity, tick, this.#ownership.dispatchSequence, this.clock.now())
     if (identity.kind === 'video') {
+      const pending = this.#requested.get('video')
+      if (pending?.decisionId && this.#moves.has(pending.decisionId)) this.dispatchRejected(pending)
       this.#retryPermits.clear()
       this.#retryEvidence.reset()
       this.#pendingXhrTimeouts.clear()
-      this.#slow.reset()
+      this.#resetCapacity()
     }
   }
 
@@ -2890,7 +3036,26 @@ export class RouteCoordinator implements RouteCoordinatorPort {
         ),
     )
     const selection = this.#ownership.selection
+    const owner = this.#acceptedVideo
+    const tick = this.#circuitTick()
+    const stable =
+      tick !== null &&
+      owner?.representation &&
+      owner.representation === activeRepresentation &&
+      !this.settings.get().fixedHost &&
+      this.#slowOwnerCurrent(owner.representation, owner.targetHost, 'record')
+        ? this.#slow.state(tick)
+        : null
     return Object.freeze({
+      stability: stable
+        ? Object.freeze({
+            samples: stable.samples,
+            cooldownSeconds: stable.cooldownSeconds,
+            emergencyUsed: stable.emergencyUsed,
+            observing: stable.observing,
+            pressured: stable.pressured,
+          })
+        : null,
       connection: this.#connection.status(this.#circuitTick()),
       insufficient: !!session.representation && this.slowChallengeNeeded(session.representation),
       currentCapacity,
@@ -3043,7 +3208,11 @@ export class RouteCoordinator implements RouteCoordinatorPort {
     )
       return
     const demand = this.#demandFor(request.representation, 'video')
-    this.#slow.record(request, sample.throughputMbps < demand.requiredMbps, terminalTick)
+    if (
+      this.#acceptedVideo?.routeRevision === request.routeRevision &&
+      this.#acceptedVideo?.decisionId === request.decisionId
+    )
+      this.#slow.record(request, sample.throughputMbps / demand.requiredMbps, terminalTick)
   }
 
   #slowOwnerCurrent(
@@ -3075,8 +3244,7 @@ export class RouteCoordinator implements RouteCoordinatorPort {
       this.#requested.get('video') === request &&
       this.#plans.get(representation)?.id === request.decisionId &&
       facts.playbackRate === this.#effectiveRate &&
-      (action === 'record' || this.#slow.sustained(tick)) &&
-      (action !== 'switch' || this.#slow.pressured(tick))
+      (action === 'record' || this.#slow.sustained(tick))
     )
   }
 
@@ -3197,64 +3365,68 @@ export class RouteCoordinator implements RouteCoordinatorPort {
       boundary,
       failedHost,
     }
-    const ranked = rankRoutes(input, this.clock.now())
-    const automaticTick =
-      boundary === 'request' &&
-      context.kind === 'video' &&
-      !settings.fixedHost &&
-      !preview &&
-      currentRoute
-        ? this.#circuitTick()
-        : null
-    // Cooldown changes preference only. It must not block recovery or the sole legal route.
-    const ranking =
-      automaticTick !== null &&
-      ranked.some((row) => row.eligible && row.candidate.host === currentRoute?.host)
-        ? ranked.filter(
-            (row) =>
-              row.candidate.host === currentRoute?.host ||
-              !this.#slow.cooling(row.candidate.host, automaticTick),
-          )
-        : ranked
-    const reusable =
-      reuse &&
-      this.#decisionAllowed(reuse, context, demand.kind) &&
-      retainedRoute(input, ranking)?.candidate.host === reuse.host
-        ? reuse
-        : null
+    const ranking = rankRoutes(input, this.clock.now())
+    const auto =
+      boundary === 'request' && context.kind === 'video' && !settings.fixedHost && !preview
+    const tick = auto ? this.#circuitTick() : null
     const pending =
       audioRange && !settings.fixedHost
         ? this.#audioRanges.avoided(context, this.#circuitTick())
-        : sourceUrl &&
-            boundary === 'request' &&
-            timingBasis === 'xhr-terminal' &&
-            context.kind === 'video' &&
-            this.#pendingXhrTimeouts.size
+        : auto && sourceUrl && timingBasis === 'xhr-terminal' && this.#pendingXhrTimeouts.size
           ? this.#pendingXhrTimeoutHosts(context)
           : null
+    const waiting = auto ? this.#connection.waiting('video', tick) : undefined
+    const avoided =
+      waiting?.identity === context ? new Set([...(pending ?? []), waiting.host]) : pending
+    const allowed = reuse && this.#decisionAllowed(reuse, context, demand.kind) ? reuse : null
+    const active =
+      allowed && ranking.find((row) => row.eligible && row.candidate.host === allowed.host)
+    const last = this.#acceptedVideo
     let improvement: RouteDecision | null = null
-    if (reusable && !pending?.has(reusable.host ?? '')) {
-      // XHR open() does not have the final Range. Decide only at ordinary dispatch.
+    if (
+      auto &&
+      allowed &&
+      active &&
+      !avoided?.has(active.candidate.host) &&
+      last?.representation === context.representation &&
+      last.authorityRevision === context.authorityRevision &&
+      last.routePolicyRevision === this.#policyRevision
+    ) {
+      // Retain any already-selected recovery/player route. Never optimize a preview or XHR open.
       if (
-        automaticTick !== null &&
-        sourceUrl &&
-        timingBasis &&
-        timingBasis !== 'probe-reader' &&
-        this.#slow.sustained(automaticTick) &&
-        this.#slow.pressured(automaticTick)
+        last.decisionId !== allowed.id ||
+        !sourceUrl ||
+        !timingBasis ||
+        timingBasis === 'probe-reader' ||
+        tick === null ||
+        this.networkProtected('video')
       )
-        improvement = this.#slowAlternative(context, sourceUrl, input, ranking, pending)
-      if (!improvement) return reusable
+        return allowed
+      improvement = this.#capacityAlternative(
+        context,
+        sourceUrl,
+        input,
+        ranking,
+        avoided,
+        active,
+        allowed,
+        last,
+        tick,
+      )
+      if (!improvement) return allowed
     }
+    const reusable =
+      allowed && retainedRoute(input, ranking)?.candidate.host === allowed.host ? allowed : null
+    if (!improvement && reusable && !avoided?.has(reusable.host ?? '')) return reusable
     const id = improvement?.id ?? (preview ? decisionId('output-preview') : this.#nextId())
     const ordinary = improvement ?? reusable ?? chooseRoute(input, this.clock, id, ranking)
     const decision =
-      sourceUrl && ordinary.action !== 'block' && ordinary.host && pending?.has(ordinary.host)
+      sourceUrl && ordinary.action !== 'block' && ordinary.host && avoided?.has(ordinary.host)
         ? (this.#chooseAlternative(
             context,
             sourceUrl,
             input,
-            ranking.filter((row) => !pending.has(row.candidate.host)),
+            ranking.filter((row) => !avoided.has(row.candidate.host)),
             id,
             reuse,
           ) ?? ordinary)
@@ -3266,30 +3438,60 @@ export class RouteCoordinator implements RouteCoordinatorPort {
     return decision
   }
 
-  #slowAlternative(
+  #capacityAlternative(
     context: RouteIdentity,
     source: string,
     input: RankRoutesInput,
     ranking: readonly RouteRankingEntry[],
     avoided: ReadonlySet<string> | null,
+    active: RouteRankingEntry,
+    previous: RouteDecision,
+    owner: RequestContext,
+    tick: number,
   ): RouteDecision | null {
-    const active = ranking.find((row) => row.eligible && row.candidate.host === input.current?.host)
-    if (
-      !active ||
-      adequateCapacity(active) ||
-      !this.#slowOwnerCurrent(context.representation, active.candidate.host, 'switch')
-    )
-      return null
-    const candidates = ranking.filter(
-      (row) => row.eligible && !avoided?.has(row.candidate.host) && improvesSlowRoute(active, row),
-    )
-    if (!candidates.length) return null
-    const better = this.#chooseAlternative(context, source, input, candidates, this.#nextId())
-    return better &&
-      better.action !== 'block' &&
-      this.#slowOwnerCurrent(context.representation, active.candidate.host, 'switch')
-      ? { ...better, reason: 'slow-alternative', ranking }
-      : null
+    const facts = this.#playbackFacts
+    const state = this.#slow.state(tick)
+    const current = () =>
+      this.#slowOwnerCurrent(context.representation, owner.targetHost, 'switch') &&
+      this.#acceptedVideo === owner &&
+      this.#playbackFacts === facts &&
+      this.#plans.get(context.representation) === previous &&
+      this.vault.isCurrentIdentity(context)
+    if (!facts || !state || adequateCapacity(active) || !current()) return null
+    // A cooling host is only considered after all other materializable improvements fail.
+    for (const returning of [false, true]) {
+      if (returning && !state.urgent) break
+      const candidates = ranking.filter((row) => {
+        if (
+          !row.eligible ||
+          row.candidate.host === owner.targetHost ||
+          avoided?.has(row.candidate.host)
+        )
+          return false
+        const departure = this.#slow.returning(row.candidate.host, tick)
+        return (
+          !!departure === returning &&
+          capacityMove(active, row, state, returning, !!departure?.revalidated) !== null
+        )
+      })
+      if (!candidates.length) continue
+      const better = this.#chooseAlternative(context, source, input, candidates, this.#nextId())
+      if (!better || better.action === 'block') continue
+      if (!current()) return null
+      const decision = { ...better, reason: 'slow-alternative', ranking }
+      this.#moves.set(decision.id, {
+        decision,
+        previous,
+        owner,
+        identity: context,
+        facts,
+        revision: ++this.#routeSerial,
+        emergency: returning || state.cooling,
+      })
+      while (this.#moves.size > 32) this.#moves.delete(this.#moves.keys().next().value!)
+      return decision
+    }
+    return null
   }
 
   #chooseAlternative(
@@ -3462,6 +3664,7 @@ export class RouteCoordinator implements RouteCoordinatorPort {
     const current = this.vault.identity(representation),
       prior = this.#planIdentities.get(representation)
     if (prior && prior !== current) {
+      if (this.#acceptedVideo?.representation === representation) this.#resetCapacity()
       this.#plans.delete(representation)
       this.#planIdentities.delete(representation)
       this.#unlockedNative.delete(representation)
@@ -3499,6 +3702,8 @@ export class RouteCoordinator implements RouteCoordinatorPort {
     streamKey: string | null,
   ): void {
     this.#remember(decision.id)
+    // Only requestStarted can reserve a capacity proposal. A callback may already have superseded it.
+    if (decision.reason === 'slow-alternative') return
     if (context) {
       this.#savePlan(context.representation, decision)
       this.#requestedRepresentations.add(context.representation)

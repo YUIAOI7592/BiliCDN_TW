@@ -8,7 +8,7 @@ import { DEFAULT_UNAVAILABLE_HOSTS, TRUSTED_CATALOG } from '../domain/catalog.ts
 import { type ControlCommandPort } from '../application/control-ports.ts'
 import { createRow } from './elements.ts'
 import { settingToggle } from './setting-controls.ts'
-import { measurementLabel, restrictionLabel } from './labels.ts'
+import { restrictionLabel } from './labels.ts'
 import { circuitPresentation } from './circuit-presentation.ts'
 import { routePresentation } from './overview-presentation.ts'
 export function renderCdn(
@@ -90,7 +90,7 @@ export function renderCdn(
           ' Mbps · ' +
           display.marginHint +
           (display.ratio === null ? '' : ' · 需求餘裕 ' + display.ratio.toFixed(2) + ' 倍')
-    measurement.textContent = measurementLabel(model.measurement.state, model.measurement.reason)
+    measurement.textContent = display.measurement
     if (!pending) mode.value = model.settings.fixedHost ?? ''
     native.refresh(model)
     for (const node of nodes) {

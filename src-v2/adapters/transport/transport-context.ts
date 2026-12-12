@@ -168,7 +168,10 @@ export class TransportContext {
   }
   // Request-start subscribers and native getters can revoke the prepared target.
   fixedDispatchCurrent(request: RequestContext, applied: AppliedRouteDecision): boolean {
-    return !this.settings.get().fixedHost || this.routes.fixedDispatchCurrent(request, applied)
+    return (
+      (!this.settings.get().fixedHost && applied.decision.reason !== 'slow-alternative') ||
+      this.routes.fixedDispatchCurrent(request, applied)
+    )
   }
   blocked(method: string, url: string, reason: string): void {
     this.#stats.blocked++
@@ -301,6 +304,15 @@ export class TransportContext {
   noteNativeCall(request: RequestContext | null): void {
     if (request && this.#lastMedia?.requestId === request.requestId)
       this.#lastMedia.nativeCalled = true
+  }
+
+  noteDispatch(request: RequestContext, accepted: boolean): void {
+    try {
+      if (accepted) this.routes.dispatchAccepted(request)
+      else this.routes.dispatchRejected(request)
+    } catch {
+      // Bookkeeping cannot replace a native return value or exception.
+    }
   }
 
   noteResponse(request: RequestContext | null, status: number): void {

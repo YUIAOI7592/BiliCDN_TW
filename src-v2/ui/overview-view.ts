@@ -6,13 +6,7 @@ import {
 } from './control-contracts.ts'
 import { createButton } from './elements.ts'
 import { describeStatus } from './status-summary.ts'
-import {
-  monitorPlaybackLabel,
-  measurementLabel,
-  startupLabel,
-  plain,
-  earlyRetryLabels,
-} from './labels.ts'
+import { monitorPlaybackLabel, startupLabel, plain, earlyRetryLabels } from './labels.ts'
 import { overviewPresentation } from './overview-presentation.ts'
 function text(tag: string, className: string, value = ''): HTMLElement {
   const node = document.createElement(tag)
@@ -109,8 +103,7 @@ export function renderOverview(
         : '尚無起播量測')
     const range = model.measurement.range
     measurement.textContent =
-      '主動量測 · ' +
-      measurementLabel(model.measurement.state, model.measurement.reason) +
+      display.measurement +
       (range
         ? ' · ' +
           (range.mode === 'middle' ? '中段' : '首段') +

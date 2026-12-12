@@ -1,8 +1,8 @@
 import { observedPlaybackDemand } from '../domain/playback-demand.ts'
-import { capacityGrade } from '../domain/route-capacity.ts'
+import { capacityGrade, STABLE_BUFFER_SEC, EMERGENCY_BUFFER_SEC } from '../domain/route-capacity.ts'
 import { catalogRestrictions } from '../domain/route-policy.ts'
 import { type ControlCenterSnapshot } from './control-contracts.ts'
-import { attributionLabel, plain, restrictionLabel } from './labels.ts'
+import { attributionLabel, measurementLabel, plain, restrictionLabel } from './labels.ts'
 const positive = (value: number | null | undefined): value is number =>
   value != null && Number.isFinite(value) && value > 0
 
@@ -66,6 +66,56 @@ function supplyNotice(model: ControlCenterSnapshot): string {
   return routes.insufficient ? '供片速度不足 · 目前已測節點均未達播放需求' : ''
 }
 
+function stabilityNotice(model: ControlCenterSnapshot, grade: ReturnType<typeof capacityGrade>) {
+  const { routes, settings, monitor } = model
+  const state = routes.stability
+  if (!state || settings.fixedHost || routes.connection || monitor.recoveryActive) return ''
+  const buffer = monitor.video.playableBufferSec
+  const notes: string[] = []
+  if (state.pressured)
+    notes.push(buffer < EMERGENCY_BUFFER_SEC ? '緩衝即將耗盡' : '可播緩衝持續下降')
+  if (state.emergencyUsed) notes.push('已使用緊急換站')
+  if (state.observing) notes.push(`新節點觀察中 · 有效傳輸 ${state.samples} / 2`)
+  if (state.cooldownSeconds > 0) notes.push(`換站冷卻剩餘 ${state.cooldownSeconds} 秒`)
+  if (!state.observing && !state.pressured && !routes.insufficient) {
+    if (grade === 'marginal')
+      notes.push(
+        buffer >= STABLE_BUFFER_SEC
+          ? '供片餘裕偏低 · 緩衝充足，繼續觀察'
+          : '供片餘裕偏低 · 觀察緩衝變化',
+      )
+    else if (grade === 'adequate' || grade === 'ample') notes.push('維持目前節點')
+    else if (grade === 'slow' || grade === 'critical') notes.push('供片速度不足 · 觀察換站條件')
+  }
+  return notes.join(' · ')
+}
+
+function measurementNotice(model: ControlCenterSnapshot, currentHost?: string) {
+  const { measurement, routes, session, settings } = model
+  const { state, reason, host } = measurement
+  if (settings.disabled || session.disabled) return '腳本已停用'
+  if (state !== 'running' || !/^(?:candidate-[123]|slow-candidate-[12])$/.test(reason))
+    return '主動量測 · ' + measurementLabel(state, reason)
+  if (settings.fixedHost) return '嚴格固定，暫停測速'
+  if (routes.connection) return '等待網路恢復，暫停測速'
+  const latest = routes.latest.video
+  const delivery =
+    currentHost &&
+    routes.attribution === 'confirmed' &&
+    latest?.outcome === 'success' &&
+    latest.attributionStatus === 'matched' &&
+    latest.generation === session.generation &&
+    latest.epoch === session.epoch &&
+    latest.representation === session.representation &&
+    latest.decisionId === routes.activePlan?.id &&
+    latest.targetHost === currentHost &&
+    latest.responseHost === currentHost
+      ? '影片供片 · ' + currentHost + '\n'
+      : ''
+  const target = host && /^[a-z0-9.-]+\.[a-z]+$/i.test(host) ? ' · ' + host : ''
+  return delivery + '背景測速' + target + ' · ' + measurementLabel(state, reason)
+}
+
 /** Overview and CDN use one current snapshot, without accumulating previous estimates. */
 export function routePresentation(model: ControlCenterSnapshot) {
   const routes = model.routes,
@@ -113,7 +163,8 @@ export function routePresentation(model: ControlCenterSnapshot) {
         : capacity.sampleStatus === 'expired'
           ? '目前路線的速度樣本已過期'
           : '目前路線尚無有效速度樣本'
-  const grade = plain(capacityGrade(ratio), {
+  const level = capacityGrade(ratio)
+  const grade = plain(level, {
     ample: '充裕',
     adequate: '足速',
     marginal: '偏慢',
@@ -122,7 +173,15 @@ export function routePresentation(model: ControlCenterSnapshot) {
     unknown: '未知',
   })
   return {
-    supply: supplyNotice(model),
+    supply: [
+      supplyNotice(model),
+      capacity && routes.attribution === 'confirmed'
+        ? stabilityNotice(model, historical ? 'unknown' : level)
+        : '',
+    ]
+      .filter(Boolean)
+      .join(' · '),
+    measurement: measurementNotice(model, capacity?.host),
     route: model.settings.disabled
       ? '網站自行選擇 CDN'
       : model.settings.fixedHost

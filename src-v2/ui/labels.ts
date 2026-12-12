@@ -78,7 +78,7 @@ export const recoveryReasonLabel = (reason: unknown): string =>
 
 export const measurementLabel = (state: unknown, reason: unknown): string => {
   const why = String(reason)
-  if (why.startsWith('candidate-')) return '正在測試 CDN 速度'
+  if (/^candidate-[123]$/.test(why)) return '測試中 ' + why.at(-1) + ' / 3'
   if (why.startsWith('http-')) return `測試網址收到 HTTP ${why.slice(5)}，沒有取得有效速度`
   return plain(
     why,

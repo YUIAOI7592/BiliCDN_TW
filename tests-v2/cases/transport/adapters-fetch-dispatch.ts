@@ -12,7 +12,10 @@ import { parseMediaUrl } from '../../../src-v2/domain/url-policy.ts'
 import { SessionStore } from '../../../src-v2/state/session-store.ts'
 import { TransportAdapter } from '../../../src-v2/adapters/transport/transport.ts'
 import { type AppliedRouteDecision } from '../../../src-v2/application/routing/route-contracts.ts'
-import { type TransportObservation } from '../../../src-v2/domain/transport-model.ts'
+import {
+  type RequestContext,
+  type TransportObservation,
+} from '../../../src-v2/domain/transport-model.ts'
 import { testScope } from '../../support/scope.ts'
 
 async function createFetchRequestResources() {
@@ -32,13 +35,22 @@ async function createFetchRequestResources() {
     sourceHost: 'upos-sz-mirrorali.bilivideo.com',
   }
   const observations: TransportObservation[] = []
+  const dispatch: string[] = []
   const routeStub = {
     prepareRequest: requestDispatch(),
     fixedDispatchCurrent: () => false,
     policyRevision(): number {
       return 0
     },
-    requestStarted(): void {},
+    requestStarted(request: RequestContext): void {
+      dispatch.push(`start:${request.dispatchSequence}`)
+    },
+    dispatchAccepted(request: RequestContext): void {
+      dispatch.push(`accept:${request.dispatchSequence}`)
+    },
+    dispatchRejected(request: RequestContext): void {
+      dispatch.push(`reject:${request.dispatchSequence}`)
+    },
     noteXhrAudioRange(): void {},
     isCatalogOnly(): boolean {
       return false
@@ -211,6 +223,7 @@ async function createFetchRequestResources() {
   return {
     passDecision,
     observations,
+    dispatch,
     routeStub,
     get transformed() {
       return transformed
@@ -260,7 +273,13 @@ async function createFetchRequestResources() {
   }
 }
 
-async function createTransportFixture(t: TestContext, beforeInstall?: (xhr: object) => void) {
+async function createTransportFixture(
+  t: TestContext,
+  beforeInstall?: (
+    xhr: object,
+    resources: Awaited<ReturnType<typeof createFetchRequestResources>>,
+  ) => void,
+) {
   const scope = testScope(t)
   installProgressEvent(scope)
   const now = 2_000_000_000_000,
@@ -293,7 +312,7 @@ async function createTransportFixture(t: TestContext, beforeInstall?: (xhr: obje
       () => now,
     ),
   )
-  beforeInstall?.(resources.FakeXhr.prototype)
+  beforeInstall?.(resources.FakeXhr.prototype, resources)
   transport.install()
   return Object.assign(resources, {
     scope,
@@ -741,6 +760,111 @@ async function checkDisabledModePassesSiteFetchThrough2(t: TestContext): Promise
     TRUSTED_CATALOG[0],
     'Fetch Request input dispatch uses the selected host',
   )
+}
+
+test('V232 Fetch accepts the returned Promise before headers and does not revoke on rejection', async (t) => {
+  const headers = deferred<Response>()
+  const base = await createTransportFixture(t, (_, resources) => {
+    resources.fakeWindow.fetch = function () {
+      assert.equal(this, resources.fakeWindow)
+      resources.dispatch.push('native')
+      return headers.promise
+    }
+  })
+  const failure = new TypeError('network')
+  const result = base.fakeWindow.fetch(base.gatedUrl)
+  const immediate = base.dispatch.slice()
+  headers.reject(failure)
+  await assert.rejects(result, (error) => error === failure)
+  assert.deepEqual(immediate, ['start:1', 'native', 'accept:1'])
+  assert.deepEqual(base.dispatch, immediate)
+  assert.deepEqual(
+    base.observations.map((x) => x.outcome),
+    ['failure'],
+  )
+})
+
+test('V232 Fetch releases a synchronous native refusal and preserves the thrown object', async (t) => {
+  const failure = new TypeError('refused')
+  const base = await createTransportFixture(t, (_, resources) => {
+    resources.fakeWindow.fetch = () => {
+      resources.dispatch.push('native')
+      throw failure
+    }
+  })
+  await assert.rejects(base.fakeWindow.fetch(base.gatedUrl), (error) => error === failure)
+  assert.deepEqual(base.dispatch, ['start:1', 'native', 'reject:1'])
+  assert.deepEqual(
+    base.observations.map((x) => x.outcome),
+    ['abort'],
+  )
+})
+
+test('V232 XHR accepts once after native send returns, never on open or a thrown send', async (t) => {
+  const failure = new TypeError('refused')
+  let fail = true
+  const base = await createTransportFixture(t, (_, resources) => {
+    const proto = resources.FakeXhr.prototype
+    const send = proto.send
+    proto.send = function () {
+      resources.dispatch.push('native')
+      if (fail) throw failure
+      send.call(this)
+      resources.dispatch.push('return')
+    }
+  })
+  const xhr = new base.FakeXhr()
+  xhr.open('GET', base.gatedUrl)
+  xhr.open('GET', base.gatedUrl)
+  assert.deepEqual(base.dispatch, [])
+  assert.throws(
+    () => xhr.send(),
+    (error) => error === failure,
+  )
+  assert.deepEqual(base.dispatch, ['start:1', 'native', 'reject:1'])
+  fail = false
+  xhr.open('GET', base.gatedUrl)
+  xhr.send()
+  assert.equal(xhr.nativeSends, 1)
+  assert.deepEqual(base.dispatch.slice(3), ['start:2', 'native', 'return', 'accept:2'])
+})
+
+test('V232 XHR releases only the obsolete dispatch when request start reopens and sends', async (t) => {
+  const base = await createTransportFixture(t)
+  const xhr = new base.FakeXhr()
+  const started = base.routeStub.requestStarted
+  base.routeStub.requestStarted = (request) => {
+    started(request)
+    if (request.dispatchSequence === 1) {
+      xhr.open('GET', base.gatedUrl)
+      xhr.send()
+    }
+  }
+  xhr.open('GET', base.gatedUrl)
+  xhr.send()
+  assert.equal(xhr.nativeSends, 1)
+  assert.deepEqual(base.dispatch, ['start:1', 'start:2', 'accept:2', 'reject:1'])
+})
+
+for (const api of ['Fetch', 'XHR']) {
+  test(`V232 ${api} rejects a dispatch revoked by the last fixed policy read`, async (t) => {
+    const base = await createTransportFixture(t)
+    const settings = base.settingsStub.get
+    base.settingsStub.get = () => ({
+      ...settings(),
+      fixedHost: base.dispatch.length ? TRUSTED_CATALOG[0] : null,
+    })
+    if (api === 'Fetch') {
+      await assert.rejects(base.fakeWindow.fetch(base.gatedUrl), /host-lock/)
+      assert.equal(base.nativeFetchCalls, 0)
+    } else {
+      const xhr = new base.FakeXhr()
+      xhr.open('GET', base.gatedUrl)
+      xhr.send()
+      assert.equal(xhr.nativeSends, 0)
+    }
+    assert.deepEqual(base.dispatch, ['start:1', 'reject:1'])
+  })
 }
 
 test('Fetch and XHR hook assignments are verified [1]', { timeout: 5000 }, async (t) => {

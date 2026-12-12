@@ -7,6 +7,19 @@ import { ControlCenter } from '../../../src-v2/ui/control-center.ts'
 import { TRUSTED_CATALOG } from '../../../src-v2/domain/catalog.ts'
 import { representationId } from '../../../src-v2/domain/model.ts'
 
+export function bothPages(f: ReturnType<typeof ui>, check: (text: string) => void) {
+  for (const tab of ['總覽', 'CDN']) {
+    f.button(tab).emit('click')
+    check(
+      f.doc
+        .flatten()
+        .filter((e) => e.tag !== 'option' && e.tag !== 'style')
+        .map((e) => e.textContent)
+        .join('\n'),
+    )
+  }
+}
+
 export function setOverviewCapacity(
   f: ReturnType<typeof ui>,
   safeMbps: number | null,

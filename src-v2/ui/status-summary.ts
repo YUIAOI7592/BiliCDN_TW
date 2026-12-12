@@ -9,7 +9,6 @@ import {
   monitorPlaybackLabel,
   recoveryLabel,
   recoveryReasonLabel,
-  measurementLabel,
   startupLabel,
   attributionLabel,
   restrictionLabel,
@@ -28,11 +27,13 @@ export function describeStatus(model: ControlCenterSnapshot, now: number): strin
     : settings.fixedHost
       ? `嚴格固定 ${settings.fixedHost}（無法使用時等待）`
       : `自動挑選 CDN（${sourceMode}）`
+  const display = overviewPresentation(model, now)
   const recovery = model.recovery,
     measurement = model.measurement
-  summary = `腳本：${settings.disabled ? '已停用' : '已啟用'}｜CDN：${mode}\n選定路線：${affinity}（實際請求見下方）\n播放：${monitorPlaybackLabel(monitor)}｜已緩衝約 ${monitor.video.playableBufferSec.toFixed(1)} 秒可播放內容｜${monitor.video.effectiveRate} 倍速\n播放器：${recoveryLabel(recovery.state)}｜測速：${measurementLabel(measurement.state, measurement.reason)}`
+  summary = `腳本：${settings.disabled ? '已停用' : '已啟用'}｜CDN：${mode}\n選定路線：${affinity}（實際請求見下方）\n播放：${monitorPlaybackLabel(monitor)}｜已緩衝約 ${monitor.video.playableBufferSec.toFixed(1)} 秒可播放內容｜${monitor.video.effectiveRate} 倍速\n播放器：${recoveryLabel(recovery.state)}`
   if (recovery.state === 'failed' || recovery.state === 'recovered-paused')
     summary += `｜${recoveryReasonLabel(recovery.reason)}`
+  summary += '\n' + display.measurement
   if (measurement.startup) {
     const startup = measurement.startup
     summary += `\n起播前測試：${startup.state === 'complete' && startup.reason === 'qualified-early' ? '已測試並選好起播路線' : startupLabel(startup.state, startup.reason, startup.result)}`
@@ -94,7 +95,6 @@ export function describeStatus(model: ControlCenterSnapshot, now: number): strin
   const routes = model.routes,
     latest = routes.latest
   for (const row of routes.circuits) summary += `\n${row.host}：${circuitPresentation(row)}`
-  const display = overviewPresentation(model, now)
   if (display.supply) summary += '\n' + display.supply
   const activePlan = routes.activePlan
   if (activePlan?.host)

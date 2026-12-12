@@ -267,7 +267,7 @@ export class XhrHookAdapter {
           ? range
           : null
       let nativeAccepted = false
-      const perform = (): void => {
+      const dispatch = (): void => {
         if (!waiting(this, meta)) return
         const { nativeReady, reopen } = createXhrPreparation(this, meta, waiting, {
           open: originalOpen,
@@ -468,12 +468,21 @@ export class XhrHookAdapter {
           throw error
         }
         nativeAccepted = true
+        if (meta.request) self.noteDispatch(meta.request, true)
         try {
           retry.accepted(this, meta)
           retry.register(this, meta)
         } catch {
           // A successful native send is final even when optional bookkeeping fails.
           retry.cancel()
+        }
+      }
+      const perform = (): void => {
+        try {
+          dispatch()
+        } finally {
+          // Preparation, reentrant open/abort and a thrown send all retire this owner only.
+          if (meta.request && !nativeAccepted) self.noteDispatch(meta.request, false)
         }
       }
       if (

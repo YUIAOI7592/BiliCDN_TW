@@ -7,7 +7,7 @@ import {
 } from '../../src-v2/domain/transport-model.ts'
 import { type TimingBasis } from '../../src-v2/domain/measurement-time.ts'
 import { type AppliedRouteDecision } from '../../src-v2/application/routing/route-contracts.ts'
-export function start(
+export function prepare(
   f: ReturnType<typeof fixture>,
   url: string,
   serial: number,
@@ -49,6 +49,12 @@ export function start(
   }
   f.routes.requestStarted(request)
   return { applied, request }
+}
+
+export function start(...args: Parameters<typeof prepare>) {
+  const work = prepare(...args)
+  args[0].routes.dispatchAccepted(work.request)
+  return work
 }
 
 export async function finish(

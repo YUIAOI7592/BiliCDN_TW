@@ -1006,7 +1006,7 @@ export class MeasurementController implements MeasurementPort {
     const controller = new AbortController()
     const cancel = (): void => controller.abort(round.signal.reason)
     round.signal.addEventListener('abort', cancel, { once: true })
-    const started = slow ? readMonotonic(this.monotonicNow) : null
+    const started = readMonotonic(this.monotonicNow)
     const stopTimeout = this.scheduler.timeout(
       () => controller.abort('timeout'),
       slow ? LIMITED_PROBE_MS : TIMEOUT_MS,
@@ -1109,7 +1109,7 @@ export class MeasurementController implements MeasurementPort {
       ok ? 'success' : 'failure',
       failure,
       () => workCurrent() && applied.isCurrent() && workCurrent(),
-      result,
+      { ...result, startedTick: started },
     )
     if (!workCurrent()) return
     if (ok && !saved && !applied.isCurrent()) {

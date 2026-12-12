@@ -1,20 +1,30 @@
 import { type RoutePlaybackFacts } from '../../domain/playback-demand.ts'
 import { type RequestContext } from '../../domain/transport-model.ts'
+import {
+  bufferTrend,
+  EMERGENCY_BUFFER_SEC,
+  SLOW_RATIO,
+  STABLE_BUFFER_SEC,
+} from '../../domain/route-capacity.ts'
 
 const SLOW_WINDOW_MS = 30_000
 const SWITCH_GAP_MS = 30_000
 const RETURN_GAP_MS = 60_000
 
-/** Local playback evidence. Neither stored host history nor probes can start a slow streak. */
+/** Only a successful, currently owned dispatch can start a new observation period. */
 export class SlowTransfers {
   #receipts = new WeakSet<RequestContext>()
-  #samples: { id: string; tick: number }[] = []
+  #samples: { id: string; tick: number; ratio: number }[] = []
   #buffers: RoutePlaybackFacts[] = []
-  #switches: { host: string; tick: number }[] = []
+  #switches: { host: string; tick: number; revalidated: boolean }[] = []
+  #emergency: number | null = null
+  #observing = false
 
   reset(): void {
     this.invalidate()
     this.#switches = []
+    this.#emergency = null
+    this.#observing = false
   }
 
   invalidate(): void {
@@ -23,33 +33,42 @@ export class SlowTransfers {
     this.#buffers = []
   }
 
-  started(
-    request: RequestContext,
-    previous: RequestContext | undefined,
-    switchTick: number | null,
-  ): void {
-    if (
-      previous?.selectionRevision !== request.selectionRevision ||
-      previous?.targetHost !== request.targetHost
+  started(request: RequestContext, previous: RequestContext | undefined): void {
+    if (previous?.selectionRevision !== request.selectionRevision) this.reset()
+    else if (
+      previous?.targetHost !== request.targetHost ||
+      previous?.routeRevision !== request.routeRevision
     ) {
-      if (previous && switchTick !== null) {
-        this.#switches.push({ host: previous.targetHost, tick: switchTick })
-        this.#switches = this.#switches.slice(-2)
-      }
       this.invalidate()
+      this.#observing = previous?.targetHost !== request.targetHost
     }
     if (request.attributionStatus === 'matched') this.#receipts.add(request)
   }
 
-  record(request: RequestContext, belowDemand: boolean, tick: number): void {
-    if (!this.#receipts.delete(request)) return
-    if (!belowDemand) {
-      this.#samples = []
-      return
-    }
+  switched(host: string, tick: number, emergency: boolean): void {
+    this.#switches = this.#switches.filter((s) => tick - s.tick < RETURN_GAP_MS && s.host !== host)
+    this.#switches.push({ host, tick, revalidated: false })
+    // At most two ordinary and two emergency departures in a rolling minute.
+    this.#switches = this.#switches.slice(-4)
+    if (emergency) this.#emergency = tick
+  }
+
+  revalidate(host: string, started: number, now: number): void {
+    const item = this.returning(host, now)
+    if (item && started > item.tick && started <= now) item.revalidated = true
+  }
+
+  returning(host: string, now: number) {
+    return this.#switches.find((item) => item.host === host && now - item.tick < RETURN_GAP_MS)
+  }
+
+  record(request: RequestContext, ratio: number, tick: number): void {
+    if (!this.#receipts.delete(request) || !Number.isFinite(ratio) || ratio <= 0) return
     if (this.#samples.some((s) => s.id === request.requestId)) return
-    this.#samples.push({ id: request.requestId, tick })
+    this.#samples.push({ id: request.requestId, tick, ratio })
+    this.#samples.sort((a, b) => a.tick - b.tick)
     this.#samples = this.#samples.slice(-2)
+    if (this.#samples.length === 2) this.#observing = false
   }
 
   playback(facts: RoutePlaybackFacts): void {
@@ -66,32 +85,39 @@ export class SlowTransfers {
     else if (last?.sampledTick === facts.sampledTick) return
     this.#buffers.push(facts)
     this.#buffers = this.#buffers.slice(-3)
+
+    if (
+      this.#emergency !== null &&
+      facts.sampledTick - this.#emergency >= SWITCH_GAP_MS &&
+      bufferTrend(this.#buffers) === 'recovered'
+    )
+      this.#emergency = null
   }
 
-  sustained(now: number | null): boolean {
+  sustained(now: number | null, limit = 1): boolean {
     return (
       now !== null &&
       this.#samples.length === 2 &&
-      this.#samples.every((s) => now >= s.tick && now - s.tick <= SLOW_WINDOW_MS)
+      this.#samples.every((s) => s.ratio < limit && now >= s.tick && now - s.tick <= SLOW_WINDOW_MS)
     )
   }
 
-  pressured(now: number): boolean {
-    const first = this.#buffers[0],
-      last = this.#buffers[2]
-    return (
-      !!first &&
-      !!last &&
-      last.sampledTick - first.sampledTick >= 2000 &&
-      now >= last.sampledTick &&
-      now - last.sampledTick <= 2000 &&
-      first.playableBufferSec - last.playableBufferSec >= 1 &&
-      last.playableBufferSec < 10 &&
-      this.#switches.every((item) => now - item.tick >= SWITCH_GAP_MS)
-    )
-  }
-
-  cooling(host: string, now: number): boolean {
-    return this.#switches.some((item) => item.host === host && now - item.tick < RETURN_GAP_MS)
+  state(now: number) {
+    const last = this.#buffers.at(-1)
+    if (!last || now < last.sampledTick || now - last.sampledTick > 2000) return null
+    const pressured = bufferTrend(this.#buffers) === 'pressure'
+    const previous = this.#switches.at(-1)
+    const remaining = previous ? Math.max(0, previous.tick + SWITCH_GAP_MS - now) : 0
+    return {
+      pressured,
+      severe: last.playableBufferSec >= STABLE_BUFFER_SEC && this.sustained(now, SLOW_RATIO),
+      cooling: remaining > 0,
+      urgent:
+        pressured && last.playableBufferSec < EMERGENCY_BUFFER_SEC && this.#emergency === null,
+      samples: this.#samples.length,
+      observing: this.#observing,
+      cooldownSeconds: Math.ceil(remaining / 1000),
+      emergencyUsed: this.#emergency !== null,
+    }
   }
 }

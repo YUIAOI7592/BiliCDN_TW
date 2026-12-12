@@ -13,6 +13,8 @@ export interface TransportRoutes extends Pick<
   | 'prepareRequest'
   | 'fixedDispatchCurrent'
   | 'requestStarted'
+  | 'dispatchAccepted'
+  | 'dispatchRejected'
   | 'noteXhrAudioRange'
   | 'observe'
 > {}

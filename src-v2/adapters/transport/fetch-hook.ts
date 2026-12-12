@@ -77,17 +77,18 @@ export class FetchHookAdapter {
     const wrapped: typeof fetch = async function (this: Window & typeof globalThis, input, init) {
       self.count('enteredFetch')
       let activeRequest: RequestContext | null = null
-      const native = async (source: RequestInfo | URL, originalInit = true): Promise<Response> => {
-        self.count('nativeCalled')
-        self.noteNativeCall(activeRequest)
-        const response = (await Reflect.apply(
-          original,
-          this,
-          originalInit ? [source, init] : [source],
-        )) as Response
+      const observeResponse = async (pending: Promise<Response>): Promise<Response> => {
+        const response = await pending
         self.count('responseObserved')
         self.noteResponse(activeRequest, response.status)
         return response
+      }
+      const native = (source: RequestInfo | URL, originalInit = true): Promise<Response> => {
+        self.count('nativeCalled')
+        self.noteNativeCall(activeRequest)
+        const pending = Reflect.apply(original, this, originalInit ? [source, init] : [source])
+        if (activeRequest) self.noteDispatch(activeRequest, true)
+        return observeResponse(pending)
       }
       if (self.settings.get().disabled) return await native(input)
       // The same platform-normalized Request supplies policy inputs and native dispatch.
@@ -207,18 +208,26 @@ export class FetchHookAdapter {
         'fetch-consumer',
       )
       activeRequest = request
-      self.routes.requestStarted(request)
-      let response: Response
-      const startedTick = self.tick()
-      if (!self.fixedDispatchCurrent(request, applied)) {
-        self.blocked(method, originalUrl, 'host-lock')
+      let startedTick: number | null, pending: Promise<Response>
+      try {
+        self.routes.requestStarted(request)
+        startedTick = self.tick()
+        if (!self.fixedDispatchCurrent(request, applied)) {
+          self.blocked(method, originalUrl, 'host-lock')
+          throw new TypeError('BiliCDN blocked media request: host-lock')
+        }
+        pending = native(outbound, false)
+      } catch (error) {
+        // No native Promise was returned. A later rejection belongs to the transfer.
+        self.noteDispatch(request, false)
         self.observeInBackground(
           self.observeFetch(request, applied, applied.url, null, startedAt, 0, 0, 'abort'),
         )
-        throw new TypeError('BiliCDN blocked media request: host-lock')
+        throw error
       }
+      let response: Response
       try {
-        response = await native(outbound, false)
+        response = await pending
       } catch (error) {
         const signal = sourceRequest.signal
         const aborted =

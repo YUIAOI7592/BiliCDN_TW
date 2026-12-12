@@ -160,6 +160,13 @@ export interface ConnectionStatus {
   readonly nextSec: number | null
 }
 export interface RouteSnapshot {
+  readonly stability?: Readonly<{
+    samples: number
+    cooldownSeconds: number
+    emergencyUsed: boolean
+    observing: boolean
+    pressured: boolean
+  }> | null
   readonly connection?: ConnectionStatus | null
   readonly insufficient?: boolean
   readonly circuits: readonly CircuitObservationSnapshot[]
@@ -243,6 +250,8 @@ export interface RouteCoordinatorPort {
   prepareRequest(request: RequestContext): RequestContext
   fixedDispatchCurrent(request: RequestContext, applied: AppliedRouteDecision): boolean
   requestStarted(request: RequestContext): void
+  dispatchAccepted(request: RequestContext): void
+  dispatchRejected(request: RequestContext): void
   noteXhrAudioRange(
     request: RequestContext,
     range: ClosedByteRange,
@@ -361,7 +370,9 @@ export interface RouteCoordinatorPort {
     outcome: 'success' | 'failure',
     failureKind: FailureKind | null,
     workCurrent?: () => boolean,
-    measurement?: Pick<TransportObservation, 'timingBasis' | 'speedEligible'>,
+    measurement?: Pick<TransportObservation, 'timingBasis' | 'speedEligible'> & {
+      readonly startedTick?: number | null
+    },
   ): Promise<boolean>
   observe(observation: TransportObservation): Promise<void>
   snapshot(): RouteSnapshot
