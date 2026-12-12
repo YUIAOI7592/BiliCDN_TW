@@ -1,5 +1,6 @@
 // Stable suite selector. Keep import order aligned with the recorded case inventory.
 import '../cases/ui/v227-capacity-ui.ts'
+import '../cases/ui/v231-route-state.ts'
 import '../cases/ui/v226-ui-state.ts'
 import '../cases/ui/control-center-capacity.ts'
 import '../cases/ui/control-center-attribution.ts'

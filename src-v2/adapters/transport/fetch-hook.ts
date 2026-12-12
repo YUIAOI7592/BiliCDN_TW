@@ -210,6 +210,13 @@ export class FetchHookAdapter {
       self.routes.requestStarted(request)
       let response: Response
       const startedTick = self.tick()
+      if (!self.fixedDispatchCurrent(request, applied)) {
+        self.blocked(method, originalUrl, 'host-lock')
+        self.observeInBackground(
+          self.observeFetch(request, applied, applied.url, null, startedAt, 0, 0, 'abort'),
+        )
+        throw new TypeError('BiliCDN blocked media request: host-lock')
+      }
       try {
         response = await native(outbound, false)
       } catch (error) {

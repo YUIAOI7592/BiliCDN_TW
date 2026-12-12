@@ -1,6 +1,8 @@
 import { observedPlaybackDemand } from '../domain/playback-demand.ts'
+import { capacityGrade } from '../domain/route-capacity.ts'
+import { catalogRestrictions } from '../domain/route-policy.ts'
 import { type ControlCenterSnapshot } from './control-contracts.ts'
-import { attributionLabel, plain } from './labels.ts'
+import { attributionLabel, plain, restrictionLabel } from './labels.ts'
 const positive = (value: number | null | undefined): value is number =>
   value != null && Number.isFinite(value) && value > 0
 
@@ -19,10 +21,54 @@ function currentDemand(model: ControlCenterSnapshot): number | null {
   return observedPlaybackDemand('video', rep.bandwidth, video.playbackRate)?.requiredMbps ?? null
 }
 
-/** Derive this refresh only; display fallbacks never change routing or retain history. */
-export function overviewPresentation(model: ControlCenterSnapshot, now: number) {
-  const video = model.monitor.video,
-    routes = model.routes,
+function supplyNotice(model: ControlCenterSnapshot): string {
+  const { settings, routes } = model
+  if (settings.disabled || model.session.disabled) return ''
+  const fixed = settings.fixedHost,
+    connection = routes.connection
+  if (fixed) {
+    const blocked = model.restrictions.find((row) => row.host === fixed)
+    const catalog = catalogRestrictions(settings.catalogOverrides)
+    const isolated = routes.circuits.find((row) => row.host === fixed && row.phase === 'isolated')
+    if (blocked) {
+      const kind = blocked.kind === 'all' ? '影音' : blocked.kind === 'video' ? '影片' : '音訊'
+      return '固定節點受' + kind + '限制 · ' + restrictionLabel(blocked.type) + ' · 等待解除限制'
+    }
+    if (catalog.disabledCatalogHosts.has(fixed)) return '固定節點已手動停用 · 等待重新啟用'
+    if (catalog.defaultUnavailableHosts.has(fixed)) return '固定節點預設不使用 · 等待啟用'
+    if (isolated && !connection)
+      return (
+        '固定節點' +
+        (isolated.kind === 'video' ? '影片' : '音訊') +
+        '熔斷 L' +
+        isolated.level +
+        ' · 等待隔離結束'
+      )
+    if (!connection && routes.activePlan?.action === 'block')
+      return '固定節點目前沒有合法路線 · 等待指定節點恢復'
+  }
+  if (connection) {
+    const kind = connection.kind === 'video' ? '影片' : '音訊'
+    if (connection.phase === 'restored') return kind + '連線已恢復 · 等待速度確認'
+    const waiting = fixed
+      ? '固定節點無法連線 · 等待指定節點恢復'
+      : '網路異常保護中 · 暫停新增網路熔斷'
+    const next =
+      connection.phase === 'exhausted'
+        ? '試連次數已用完，等待新請求或手動播放'
+        : connection.nextSec === null
+          ? '等待試連時機'
+          : connection.nextSec === 0
+            ? '準備試連'
+            : connection.nextSec + ' 秒後試連'
+    return kind + ' · ' + waiting + ' · ' + next
+  }
+  return routes.insufficient ? '供片速度不足 · 目前已測節點均未達播放需求' : ''
+}
+
+/** Overview and CDN use one current snapshot, without accumulating previous estimates. */
+export function routePresentation(model: ControlCenterSnapshot) {
+  const routes = model.routes,
     plan = routes.activePlan
   const candidate = routes.currentCapacity
   const capacity =
@@ -67,6 +113,56 @@ export function overviewPresentation(model: ControlCenterSnapshot, now: number) 
         : capacity.sampleStatus === 'expired'
           ? '目前路線的速度樣本已過期'
           : '目前路線尚無有效速度樣本'
+  const grade = plain(capacityGrade(ratio), {
+    ample: '充裕',
+    adequate: '足速',
+    marginal: '偏慢',
+    slow: '慢速',
+    critical: '嚴重不足',
+    unknown: '未知',
+  })
+  return {
+    supply: supplyNotice(model),
+    route: model.settings.disabled
+      ? '網站自行選擇 CDN'
+      : model.settings.fixedHost
+        ? '嚴格固定 · ' + model.settings.fixedHost
+        : '自動 CDN · ' + (plan?.host ?? model.session.affinity?.host ?? '尚未確認'),
+    capacityConfidence: confidence,
+    historical,
+    estimatedCompletionMs: capacity?.estimatedCompletionMs ?? null,
+    predictionReason: capacity?.predictionReason ?? 'unknown-size',
+    safeMbps,
+    ratio,
+    requiredMbps,
+    speedHint:
+      safeMbps !== null
+        ? capacity!.host +
+          ' · ' +
+          (capacity!.evidenceOrigin === 'current-transport'
+            ? '目前內容傳輸'
+            : capacity!.evidenceOrigin === 'current-probe'
+              ? '目前內容探測'
+              : '歷史影片樣本') +
+          '的保守估計 · ' +
+          evidenceLabel
+        : missing,
+    marginHint:
+      ratio !== null && requiredMbps !== null
+        ? (historical ? '歷史估計 · ' : confidence === 'provisional' ? '單筆試用 · ' : '') +
+          '需求 ' +
+          requiredMbps.toFixed(2) +
+          ' Mbps · ' +
+          grade
+        : safeMbps !== null
+          ? '尚無有效需求估計'
+          : missing,
+  }
+}
+
+export function overviewPresentation(model: ControlCenterSnapshot, now: number) {
+  const video = model.monitor.video,
+    routes = model.routes
   const dimensions =
     video.available &&
     Number.isInteger(video.width) &&
@@ -113,36 +209,8 @@ export function overviewPresentation(model: ControlCenterSnapshot, now: number) 
     }
   })
   return {
+    ...routePresentation(model),
     format,
-    capacityConfidence: confidence,
-    historical,
-    estimatedCompletionMs: capacity?.estimatedCompletionMs ?? null,
-    predictionReason: capacity?.predictionReason ?? 'unknown-size',
-    safeMbps,
-    ratio,
-    requiredMbps,
     transfers,
-    speedHint:
-      safeMbps !== null
-        ? capacity!.host +
-          ' · ' +
-          (capacity!.evidenceOrigin === 'current-transport'
-            ? '目前內容傳輸'
-            : capacity!.evidenceOrigin === 'current-probe'
-              ? '目前內容探測'
-              : '歷史影片樣本') +
-          '的保守估計 · ' +
-          evidenceLabel
-        : missing,
-    marginHint:
-      ratio !== null && requiredMbps !== null
-        ? (historical ? '歷史估計 · ' : confidence === 'provisional' ? '單筆試用 · ' : '') +
-          '需求 ' +
-          requiredMbps.toFixed(2) +
-          ' Mbps · ' +
-          (ratio >= 1 ? '達到安全餘裕' : '未達安全餘裕')
-        : safeMbps !== null
-          ? '尚無有效需求估計'
-          : missing,
   }
 }

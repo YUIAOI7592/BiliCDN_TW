@@ -8,8 +8,9 @@ import { DEFAULT_UNAVAILABLE_HOSTS, TRUSTED_CATALOG } from '../domain/catalog.ts
 import { type ControlCommandPort } from '../application/control-ports.ts'
 import { createRow } from './elements.ts'
 import { settingToggle } from './setting-controls.ts'
-import { restrictionLabel } from './labels.ts'
+import { measurementLabel, restrictionLabel } from './labels.ts'
 import { circuitPresentation } from './circuit-presentation.ts'
+import { routePresentation } from './overview-presentation.ts'
 export function renderCdn(
   commands: ControlCommandPort,
   frame: ControlViewFrame,
@@ -20,7 +21,7 @@ export function renderCdn(
   mode.setAttribute('aria-label', 'CDN 選擇方式')
   mode.append(
     new Option('自動挑選 CDN', ''),
-    ...TRUSTED_CATALOG.map((host) => new Option('固定：' + host, host)),
+    ...TRUSTED_CATALOG.map((host) => new Option('嚴格固定 · ' + host, host)),
   )
   let currentModel = initialModel
   mode.value = currentModel.settings.fixedHost ?? ''
@@ -41,7 +42,7 @@ export function renderCdn(
     (value) => commands.updateSettings({ considerNativeSources: value }),
     actions,
     initialModel,
-    '預設啟用。開啟時，B 站當次授權的來源可以參與選路；禁止規則仍有效。',
+    '預設啟用。自動模式可使用 B 站當次授權的來源。嚴格固定時只使用指定節點。',
   )
   const list = document.createElement('div')
   list.className = 'grid'
@@ -61,13 +62,35 @@ export function renderCdn(
     return { host, toggle, restrictions }
   })
   list.append(...nodes.map((n) => n.toggle.row))
+  const status = document.createElement('section'),
+    route = document.createElement('h3'),
+    supply = document.createElement('p'),
+    capacity = document.createElement('p'),
+    measurement = document.createElement('p')
+  status.className = 'panel activity'
+  supply.className = 'supply'
+  measurement.className = 'detail'
+  status.append(route, supply, capacity, measurement)
   frame.body.append(
-    createRow('CDN 選擇方式', mode, '固定與自動模式都會遵守授權及禁止規則。'),
+    status,
+    createRow('CDN 選擇方式', mode, '嚴格固定時，節點過慢或斷線也不換站。指定節點受限時會等待。'),
     native.row,
     list,
   )
   const refresh: ControlViewBinding['refresh'] = (model) => {
     currentModel = model
+    const display = routePresentation(model)
+    route.textContent = display.route
+    supply.textContent = display.supply
+    capacity.textContent =
+      display.safeMbps === null
+        ? display.speedHint
+        : '安全吞吐 ' +
+          display.safeMbps.toFixed(2) +
+          ' Mbps · ' +
+          display.marginHint +
+          (display.ratio === null ? '' : ' · 需求餘裕 ' + display.ratio.toFixed(2) + ' 倍')
+    measurement.textContent = measurementLabel(model.measurement.state, model.measurement.reason)
     if (!pending) mode.value = model.settings.fixedHost ?? ''
     native.refresh(model)
     for (const node of nodes) {

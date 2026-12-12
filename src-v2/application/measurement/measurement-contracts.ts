@@ -18,6 +18,8 @@ export interface MeasurementStatus {
   readonly seeking: boolean
   readonly recovering: boolean
   readonly disabled: boolean
+  /** Live player ownership for extra work that can outlast the monitor sample. */
+  readonly playbackCurrent?: (minimumBufferSec?: number) => boolean
 }
 export interface MeasurementSnapshot {
   readonly state: 'idle' | 'waiting' | 'running' | 'complete' | 'failed' | 'cancelled'
@@ -48,20 +50,28 @@ export interface MeasurementRangeMetadataPort extends Pick<
   'catalogSourceHandle' | 'resolve' | 'rangeSize' | 'recordRangeSize'
 > {}
 
-export interface MeasurementRoutes extends Pick<
-  RouteCoordinatorPort,
-  | 'startupOptions'
-  | 'startupCapacity'
-  | 'startupDemand'
-  | 'completionBudget'
-  | 'startupFallback'
-  | 'noteStartupProbeResult'
-  | 'recordStartupSuccess'
-  | 'proposeChallenge'
-  | 'commitChallenge'
-  | 'isCatalogOnly'
-  | 'recordChallenge'
-> {
+export interface MeasurementRoutes
+  extends
+    Pick<
+      RouteCoordinatorPort,
+      | 'startupOptions'
+      | 'startupCapacity'
+      | 'startupDemand'
+      | 'completionBudget'
+      | 'startupFallback'
+      | 'noteStartupProbeResult'
+      | 'recordStartupSuccess'
+      | 'proposeChallenge'
+      | 'commitChallenge'
+      | 'isCatalogOnly'
+      | 'recordChallenge'
+    >,
+    Partial<
+      Pick<
+        RouteCoordinatorPort,
+        'networkProtected' | 'networkProbe' | 'startupDisconnected' | 'slowChallengeNeeded'
+      >
+    > {
   commitStartupChoice(
     ...args: Parameters<RouteCoordinatorPort['commitStartupChoice']>
   ): { readonly host: string | null } | null

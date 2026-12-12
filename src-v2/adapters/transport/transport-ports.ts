@@ -11,6 +11,7 @@ export interface TransportRoutes extends Pick<
   | 'apply'
   | 'inspectOriginal'
   | 'prepareRequest'
+  | 'fixedDispatchCurrent'
   | 'requestStarted'
   | 'noteXhrAudioRange'
   | 'observe'
@@ -18,7 +19,7 @@ export interface TransportRoutes extends Pick<
 export interface TransportSessionPort extends Pick<SessionPort, 'get' | 'isGeneration'> {}
 export interface TransportSettings {
   get(): Pick<SettingsState, 'disabled' | 'blockHttpDns'> &
-    Partial<Pick<SettingsState, 'earlyRetryEnabled'>>
+    Partial<Pick<SettingsState, 'earlyRetryEnabled' | 'fixedHost'>>
 }
 export interface StartupGate extends Pick<
   MeasurementPort,

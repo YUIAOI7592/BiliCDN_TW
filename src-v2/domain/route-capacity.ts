@@ -7,10 +7,39 @@ import {
 } from './route-completion.ts'
 export const ROUTE_HEADROOM = 1
 export const EARLY_RETRY_HEADROOM = 1.35
+
+export function capacityGrade(ratio: number | null) {
+  if (ratio === null || !Number.isFinite(ratio) || ratio <= 0) return 'unknown'
+  if (ratio >= EARLY_RETRY_HEADROOM) return 'ample'
+  if (ratio >= ROUTE_HEADROOM) return 'adequate'
+  if (ratio >= 0.8) return 'marginal'
+  if (ratio >= 0.5) return 'slow'
+  return 'critical'
+}
+
 export interface CapacityFacts {
   readonly capacityConfidence: CapacityConfidence
   readonly safeThroughputMbps: number | null
   readonly demandRatio: number | null
+}
+
+interface TimedCapacity extends CapacityFacts {
+  readonly estimatedCompletionMs: number | null
+}
+
+/** Compare only like-for-like predictions, otherwise the conservative speeds suffice. */
+export function improvesSlowRoute(current: TimedCapacity, next: TimedCapacity): boolean {
+  return (
+    recentCapacity(current) &&
+    recentCapacity(next) &&
+    current.safeThroughputMbps !== null &&
+    current.safeThroughputMbps > 0 &&
+    next.safeThroughputMbps !== null &&
+    next.safeThroughputMbps >= 1.25 * current.safeThroughputMbps &&
+    (current.estimatedCompletionMs === null ||
+      next.estimatedCompletionMs === null ||
+      next.estimatedCompletionMs <= current.estimatedCompletionMs * 0.8)
+  )
 }
 export function recentCapacity(row: Pick<CapacityFacts, 'capacityConfidence'>): boolean {
   return row.capacityConfidence === 'sufficient' || row.capacityConfidence === 'provisional'

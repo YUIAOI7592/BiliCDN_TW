@@ -26,7 +26,7 @@ export interface XhrMeta {
   requestContext: PlayurlRequestContext
   transformedText: string | null
   transformedJson: unknown
-  catalogOnlyAtTransform: boolean | null
+  policyAtTransform: string | null
   request: RequestContext | null
   generation: GenerationId
   epoch: EpochId
@@ -74,11 +74,12 @@ export function createXhrRequestState(
   return { waiting, finishLocal, rejectLocal }
 }
 
-export function resetXhrTransform(meta: XhrMeta, strict: boolean): void {
-  if (meta.catalogOnlyAtTransform !== strict) {
+export function resetXhrTransform(meta: XhrMeta, self: TransportContext, strict: boolean): void {
+  const policy = `${self.routes.policyRevision()}:${self.settings.get().fixedHost ?? strict}`
+  if (meta.policyAtTransform !== policy) {
     meta.transformedText = null
     meta.transformedJson = undefined
-    meta.catalogOnlyAtTransform = strict
+    meta.policyAtTransform = policy
   }
 }
 
@@ -153,10 +154,7 @@ export function createXhrCompletion(
     self.noteOversizedAudio(rangeRequest)
   }
   const timeoutTarget =
-    meta.async &&
-    meta.method === 'GET' &&
-    meta.request?.kind === 'video' &&
-    meta.request.attributionStatus === 'matched'
+    meta.async && meta.method === 'GET' && meta.request?.attributionStatus === 'matched'
       ? meta.request.targetHost
       : null
   // A native timeout can clear responseURL after a redirect was visible at headers.
@@ -267,21 +265,25 @@ export function createXhrCompletion(
       meta.measurement,
     )
     const trustedTerminal = event?.isTrusted === true
-    const nativeXhrTimeout =
-      nativeTimeout &&
-      outcome === 'failure' &&
+    const ownedTerminal =
       trustedTerminal &&
       event.target === xhr &&
-      timeoutTarget !== null &&
-      status === 0 &&
-      timeoutHeadersMatch !== false &&
-      timeoutSourceMatches() &&
+      (outcome !== 'success' || (nativeBytes > 0 && nativeBytes === meta.bytes)) &&
+      (outcome !== 'failure' ||
+        (timeoutTarget !== null && timeoutHeadersMatch !== false && timeoutSourceMatches())) &&
       meta.phase === 'sent' &&
       accepted() &&
       current()
+    const nativeXhrTimeout =
+      nativeTimeout &&
+      outcome === 'failure' &&
+      status === 0 &&
+      meta.request.kind === 'video' &&
+      ownedTerminal
     self.observeInBackground(
       self.routes.observe({
-        circuitVerified: trustedTerminal && nativeBytes === meta.bytes && nativeBytes >= 65536,
+        trustedTerminal: ownedTerminal,
+        circuitVerified: ownedTerminal && nativeBytes >= 65536,
         ...observation,
         ...(rangeVerdict && rangeVerdict !== 'complete' && rangeVerdict !== 'ordinary'
           ? { audioRangeIssue: rangeVerdict }

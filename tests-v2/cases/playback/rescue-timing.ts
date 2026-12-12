@@ -14,7 +14,12 @@ import { testScope } from '../../support/scope.ts'
 import { currentResumePlayer, idleControls } from '../../support/player.ts'
 import { monitorRoutes, monitorMeasurement, monitorRecovery } from '../../support/controllers.ts'
 
-function fixture(t: TestContext, rate: number, realRecovery: boolean) {
+function fixture(
+  t: TestContext,
+  rate: number,
+  realRecovery: boolean,
+  network?: { protected: boolean; restored: boolean },
+) {
   const scope = testScope(t),
     clock = new FakeClock(),
     rep = representationId('video:rescue')
@@ -64,7 +69,15 @@ function fixture(t: TestContext, rate: number, realRecovery: boolean) {
       effects.push('play')
     },
   } satisfies PlayerPort)
-  const recovery = realRecovery ? new RecoveryController(player, clock.now) : null
+  const recovery = realRecovery
+    ? new RecoveryController(
+        player,
+        clock.now,
+        undefined,
+        undefined,
+        () => network?.protected === true,
+      )
+    : null
   const port =
     recovery ??
     monitorRecovery({
@@ -103,7 +116,9 @@ function fixture(t: TestContext, rate: number, realRecovery: boolean) {
         routePolicyRevision: 0,
         authorityRevision: 1,
       }),
-      recoveryEligible: () => true,
+      networkProtected: (kind) => kind === 'video' && network?.protected === true,
+      networkRestored: (kind) => kind === 'video' && network?.restored === true,
+      recoveryEligible: () => !network?.protected,
       recover() {
         effects.push('fallback')
         recovery?.armRouteFailure('route-failure', video)
@@ -156,6 +171,42 @@ function fixture(t: TestContext, rate: number, realRecovery: boolean) {
     },
   }
 }
+test('V231 monitor: network protection retains the stall origin and reloads the restored route only once', (t) => {
+  const network = { protected: true, restored: false }
+  const f = fixture(t, 1, true, network)
+  f.tick()
+  f.advance(6000)
+  f.advance(6000)
+  assert.equal(f.monitor.snapshot().stall?.action, 'waiting')
+  assert.deepEqual(f.effects, [])
+  network.protected = false
+  network.restored = true
+  f.advance(1000)
+  assert.deepEqual(f.effects, [])
+  f.advance(1000)
+  assert.deepEqual(f.effects, ['reload'])
+  assert.equal(f.recovery!.snapshot().reloadCount, 1)
+})
+
+test('V231 monitor: protection after arming saves the reload and natural progress ends the stall', (t) => {
+  const network = { protected: false, restored: false }
+  const f = fixture(t, 1, true, network)
+  f.tick()
+  f.advance(6000)
+  assert.deepEqual(f.effects, ['fallback'])
+  network.protected = true
+  f.advance(6000)
+  f.advance(1000)
+  assert.equal(f.recovery!.snapshot().reloadCount, 0)
+  network.protected = false
+  network.restored = true
+  f.set({ currentTime: 123, frames: 160 })
+  f.advance(1000)
+  f.set({ currentTime: 124, frames: 190 })
+  f.advance(1000)
+  assert.deepEqual(f.effects, ['fallback'])
+})
+
 for (const rate of [1, 2]) {
   test(`I-T05 later dead-core route intent retains its four-second deadline rate=${rate}`, (t) => {
     const f = fixture(t, rate, true)

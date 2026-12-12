@@ -34,6 +34,7 @@ async function createFetchRequestResources() {
   const observations: TransportObservation[] = []
   const routeStub = {
     prepareRequest: requestDispatch(),
+    fixedDispatchCurrent: () => false,
     policyRevision(): number {
       return 0
     },

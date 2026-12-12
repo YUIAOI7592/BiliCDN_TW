@@ -39,10 +39,15 @@ export interface MonitorSnapshot {
   }
 }
 
-export interface MonitorRoutes extends Pick<
-  RouteCoordinatorPort,
-  'observePlaybackRate' | 'firstMediaAt'
-> {
+export interface MonitorRoutes
+  extends
+    Pick<RouteCoordinatorPort, 'observePlaybackRate' | 'firstMediaAt'>,
+    Partial<
+      Pick<
+        RouteCoordinatorPort,
+        'networkStalled' | 'networkProtected' | 'networkRestored' | 'retryConnection'
+      >
+    > {
   latestRequested(
     kind: 'video' | 'audio',
   ): Pick<

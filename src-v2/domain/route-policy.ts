@@ -21,7 +21,7 @@ export const orderedRestrictions = (facts: RestrictionFacts) =>
   ])
 
 export type HardRestriction =
-  'black' | 'dead' | 'catalog-disabled' | 'default-unavailable' | 'circuit-open'
+  'black' | 'dead' | 'catalog-disabled' | 'default-unavailable' | 'host-lock' | 'circuit-open'
 export interface CatalogRestrictions {
   readonly disabledCatalogHosts: ReadonlySet<string>
   readonly defaultUnavailableHosts: ReadonlySet<string>
@@ -52,6 +52,7 @@ export function hardRestriction(
     readonly blackHosts: ReadonlySet<string>
     readonly deadHosts: ReadonlySet<string>
     readonly overrides: Readonly<Record<string, boolean>>
+    readonly fixedHost?: string | null
     readonly circuitUntil: number
   },
   now: number,
@@ -62,6 +63,7 @@ export function hardRestriction(
       dead: input.deadHosts.has(host),
       catalogDisabled: input.overrides[host] === false,
       defaultUnavailable: DEFAULT_UNAVAILABLE_HOSTS.has(host) && input.overrides[host] !== true,
+      hostLocked: !!input.fixedHost && input.fixedHost !== host,
       circuitOpen: input.circuitUntil > now,
     })[0] as HardRestriction | undefined) ?? null
   )

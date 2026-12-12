@@ -68,7 +68,7 @@ for (const [end, level] of [
 test('V2211 routing: pending failure advances the circuit level and cooldown', async (t) => {
   const f = await createObservation(t),
     { pending } = await endpointWithPending(f)
-  await finish(f, pending, true)
+  await finish(f, pending, 'http-5xx')
   assert.equal(f.evidence.get(f.host, 'video')!.circuitLevel, 2)
   assert.equal(f.evidence.get(f.host, 'video')!.circuitUntil, f.clock.now() + 1800000)
 })
@@ -120,8 +120,8 @@ test('V2211 routing: pause keeps subsequent downloading from accumulating recove
 test('V2211 routing: repeated completion cannot punish one dispatched request twice', async (t) => {
   const f = await createObservation(t)
   const request = start(f, f.url, 1)
-  await finish(f, request, true)
-  await finish(f, request, true)
+  await finish(f, request, 'http-5xx')
+  await finish(f, request, 'http-5xx')
   assert.equal(f.evidence.get(f.host, 'video')!.circuitLevel, 2)
 })
 test('V2211 routing: observation capacity overflow discards credit without cancelling requests', async (t) => {

@@ -27,6 +27,12 @@ export type CircuitDowngradeResult = EvidenceResult<
 >
 
 export interface EvidencePort {
+  tryReconnect?(
+    host: string,
+    kind: MediaKind,
+    stamp: CircuitControlStamp,
+    valid: () => boolean,
+  ): Promise<CircuitDowngradeResult>
   control(host: string, kind: MediaKind): CircuitControlRead
   commit(
     host: string,

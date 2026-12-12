@@ -53,6 +53,7 @@ const payload = (sourceUrl = originalUrl) => ({
 
 interface TimeoutRetryCase {
   readonly native: boolean
+  readonly fixed?: boolean
   readonly sourceUrl: string
   readonly storage: SharedEvidenceStorage
   readonly alternative: string
@@ -270,9 +271,19 @@ async function fixture(
       this.status = status
       this.dispatchEvent(new NativeNetworkEvent('readystatechange'))
     }
+    failNative() {
+      this.#cancelNativeTimeout?.()
+      this.#state = 4
+      this.sendInvoked = false
+      this.status = 0
+      this.responseURL = ''
+      this.dispatchEvent(new NativeNetworkEvent('readystatechange'))
+      this.dispatchEvent(new NativeNetworkEvent('error'))
+      this.dispatchEvent(new NativeNetworkEvent('loadend'))
+    }
     completeNative(bytes: number) {
       const progress = new ProgressEvent('progress', { loaded: bytes })
-      Object.defineProperty(progress, 'isTrusted', { value: true })
+      Object.defineProperties(progress, { isTrusted: { value: true }, loaded: { value: bytes } })
       this.#state = 3
       this.dispatchEvent(progress)
       this.#cancelNativeTimeout?.()
@@ -299,7 +310,7 @@ async function fixture(
     ...(timeoutCase
       ? {
           earlyRetryEnabled: native,
-          fixedHost: native ? null : sourceHost,
+          fixedHost: timeoutCase.fixed ? sourceHost : null,
           catalogOverrides: Object.fromEntries(
             TRUSTED_CATALOG.map((host) => [
               host,
@@ -412,13 +423,96 @@ async function fixture(
 const blockedUrl = 'https://httpdns.bilivideo.com/bilicdn-browser-contract'
 const ordinaryUrl = 'https://example.invalid/synthetic-control'
 
-async function timeoutRetryFixture(t: TestContext, native: boolean) {
+for (const native of [false, true]) {
+  test(`V231 strict fixed Fetch and preopened XHR use only the live host native=${native}`, async (t) => {
+    const f = await fixture(t, native)
+    const first = TRUSTED_CATALOG[0],
+      second = TRUSTED_CATALOG[4]
+    await f.settings.update({ fixedHost: first })
+    f.routes.invalidateForUserSetting()
+    const xhr = new f.NativeXhr()
+    xhr.open('GET', originalUrl)
+    xhr.setRequestHeader('Range', 'bytes=0-65535')
+    xhr.timeout = 7300
+    await f.fakeWindow.fetch(originalUrl)
+    assert.equal(new URL(f.fetchCalls[0]!).hostname, first)
+    await f.settings.update({ fixedHost: second })
+    f.routes.invalidateForUserSetting()
+    xhr.send()
+    assert.equal(new URL(xhr.sentUrls[0]!).hostname, second)
+    assert.deepEqual(xhr.sentTimeouts, [7300])
+    assert.deepEqual(xhr.headers, [['Range', 'bytes=0-65535']])
+    await f.settings.update({ catalogOverrides: { [second]: false } })
+    f.routes.invalidateForUserSetting()
+    const blocked = new f.NativeXhr()
+    blocked.open('GET', originalUrl)
+    blocked.send()
+    await assert.rejects(f.fakeWindow.fetch(originalUrl), /blocked media request/)
+    assert.equal(blocked.nativeSends, 0)
+    assert.equal(xhr.nativeSends, 1)
+    assert.equal(f.fetchCalls.length, 1)
+    await f.settings.update({ disabled: true })
+    await f.fakeWindow.fetch(originalUrl)
+    assert.equal(f.fetchCalls.at(-1), originalUrl)
+  })
+}
+
+for (const transport of ['Fetch', 'XHR']) {
+  test(`V231 strict fixed ${transport} rejects a stale route after synchronous dispatch reentry`, async (t) => {
+    const f = await fixture(t)
+    await f.settings.update({ fixedHost: TRUSTED_CATALOG[0] })
+    f.routes.invalidateForUserSetting()
+    const previous = f.settings.get()
+    f.scope.defer(
+      f.routes.subscribe((event) => {
+        if (event.type !== 'request-started') return
+        f.settings.get = () => ({ ...previous, fixedHost: TRUSTED_CATALOG[4] })
+        f.routes.invalidateForUserSetting()
+      }),
+    )
+    if (transport === 'Fetch') {
+      await assert.rejects(f.fakeWindow.fetch(originalUrl), /blocked media request/)
+      assert.equal(f.fetchCalls.length, 0)
+    } else {
+      const xhr = new f.NativeXhr()
+      let errors = 0
+      xhr.open('GET', originalUrl)
+      xhr.addEventListener('error', () => errors++)
+      xhr.send()
+      await Promise.resolve()
+      assert.equal(xhr.nativeSends, 0)
+      assert.equal(errors, 1)
+    }
+  })
+}
+
+for (const type of ['text', 'json'] as const) {
+  test(`V231 strict fixed XHR ${type} getters recheck the host after a settings change`, async (t) => {
+    const f = await fixture(t)
+    const xhr = new f.NativeXhr()
+    xhr.open('GET', apiUrl)
+    xhr.responseType = type
+    xhr.send()
+    xhr.complete()
+    for (const fixedHost of [TRUSTED_CATALOG[0], TRUSTED_CATALOG[4]]) {
+      await f.settings.update({ fixedHost })
+      f.routes.invalidateForUserSetting()
+      const value = (type === 'json' ? xhr.response : JSON.parse(xhr.responseText)) as ReturnType<
+        typeof payload
+      >
+      assert.equal(new URL(value.data.dash.video[0]!.base_url).hostname, fixedHost)
+      assert.deepEqual(value.data.dash.video[0]!.backup_url, [])
+    }
+  })
+}
+
+async function timeoutRetryFixture(t: TestContext, native: boolean, fixed = false) {
   const first = native ? 'upos-hz-mirrorakam.akamaized.net' : TRUSTED_CATALOG[0]
   const alternative = 'upos-sz-mirrorbos.bilivideo.com'
   const source = new URL(originalUrl)
   source.hostname = first
   const storage = new SharedEvidenceStorage()
-  const f = await fixture(t, { native, sourceUrl: source.href, alternative, storage })
+  const f = await fixture(t, { native, fixed, sourceUrl: source.href, alternative, storage })
   if (native) {
     const chosen = f.routes
       .startupOptions(source.href)
@@ -487,7 +581,12 @@ for (const reuse of [true, false]) {
     assert.deepEqual(retry.sentTimeouts, reuse ? [10, 3000] : [3000])
     assert.deepEqual(retry.headers, [['Range', f.range]])
     assert.equal(f.evidence.get(f.first, 'video'), null)
+    f.clock.advance(100)
+    retry.receiveHeaders(206, { 'content-range': 'bytes 65536-131071/262144' }, retry.url)
+    f.clock.advance(50)
+    retry.completeNative(65536)
     await f.finishWrite()
+    await new Promise<void>((resolve) => setImmediate(resolve))
     assert.equal(
       f.evidence.get(f.first, 'video')?.samples.filter((s) => s.failureKind === 'timeout').length,
       1,
@@ -562,9 +661,11 @@ test('V2227 XHR listener registration keeps native conversion, removal, borrowed
 })
 
 for (const native of [true, false]) {
-  const scenario = native ? 'Native immediate website retry' : 'fixed Catalog preopened 3ms retry'
-  test(`pending XHR timeout routes the ${scenario} away from its failed host before persistence`, async (t) => {
-    const f = await timeoutRetryFixture(t, native)
+  const scenario = native
+    ? 'routes the Native immediate website retry away from its failed host before persistence'
+    : 'keeps the fixed Catalog preopened 3ms retry on its specified host'
+  test(`pending XHR timeout ${scenario}`, async (t) => {
+    const f = await timeoutRetryFixture(t, native, !native)
     const { first, alternative, clock, range, open } = f
     const failed = open(13_000)
     failed.send()
@@ -609,20 +710,29 @@ for (const native of [true, false]) {
     assert.deepEqual(retry.headers, [['Range', range]])
     assert.deepEqual(retry.sentAt, [started + (native ? 13_000 : 13_003)])
     assert.equal(retry.nativeSends, 1)
-    assert.equal(new URL(retry.sentUrls[0]!).hostname, alternative)
+    assert.equal(new URL(retry.sentUrls[0]!).hostname, native ? alternative : first)
+    clock.advance(100)
+    retry.receiveHeaders(206, { 'content-range': 'bytes 65536-131071/262144' }, retry.url)
+    clock.advance(50)
+    retry.completeNative(65536)
     await f.finishWrite()
+    await new Promise<void>((resolve) => setImmediate(resolve))
     const evidence = f.evidence.get(first, 'video')
-    assert.equal(evidence?.samples.filter((s) => s.failureKind === 'timeout').length, 1)
-    assert.ok(evidence.circuitUntil > clock.now())
+    assert.equal(
+      evidence?.samples.filter((s) => s.failureKind === 'timeout').length,
+      native ? 1 : 0,
+    )
+    assert.equal(evidence.circuitUntil > clock.now(), native)
     assert.equal(f.settings.get().fixedHost, native ? null : first)
   })
 }
 
-test('V2227 an unreadable evidence record releases the timed-out request and the next can save', async (t) => {
+test('V2227 an unreadable evidence record releases the failed request and the next can save', async (t) => {
   const f = await timeoutRetryFixture(t, false)
   const first = f.open(10)
   first.send()
-  f.clock.advance(10)
+  first.receiveHeaders(503, {}, first.url)
+  first.completeNative(0)
   const read = f.storage.readResult.bind(f.storage)
   let refused = 0
   f.storage.readResult = function <T>(key: string, fallback: T) {
@@ -642,10 +752,11 @@ test('V2227 an unreadable evidence record releases the timed-out request and the
   const next = f.open(10)
   next.send()
   assert.equal(new URL(next.sentUrls[0]!).hostname, f.first)
-  f.clock.advance(10)
+  next.receiveHeaders(503, {}, next.url)
+  next.completeNative(0)
   await f.finishWrite()
   assert.equal(
-    f.evidence.get(f.first, 'video')?.samples.filter((s) => s.failureKind === 'timeout').length,
+    f.evidence.get(f.first, 'video')?.samples.filter((s) => s.failureKind === 'http-5xx').length,
     1,
   )
 })
@@ -710,6 +821,45 @@ async function audioRangeFixture(t: TestContext, first = 'upos-hz-mirrorakam.aka
     xhr.setRequestHeader('Range', range)
   }
   return { ...f, first, alternative, open }
+}
+
+for (const terminal of ['network', 'timeout']) {
+  test(`V231 fixed audio ${terminal} waits for real progress before restoring the connection`, async (t) => {
+    const f = await audioRangeFixture(t)
+    const fixedHost = TRUSTED_CATALOG[0]
+    await f.settings.update({ fixedHost, catalogOverrides: {} })
+    f.routes.invalidateForUserSetting()
+    const dispatch = () => {
+      const xhr = new f.NativeXhr()
+      f.open(xhr, 'bytes=0-16383')
+      xhr.send()
+      assert.equal(new URL(xhr.sentUrls[0]!).hostname, fixedHost)
+      return xhr
+    }
+    const failed = dispatch()
+    if (terminal === 'network') failed.failNative()
+    else f.clock!.advance(16_000)
+    assert.equal(f.routes.networkProtected('audio'), true)
+    assert.equal(f.routes.networkProtected('video'), false)
+    for (const synthetic of [true, false]) {
+      const retry = dispatch()
+      f.clock!.advance(10)
+      retry.receiveHeaders(206, { 'content-range': 'bytes 0-16383/131072' }, retry.url)
+      f.clock!.advance(50)
+      if (synthetic) {
+        const forged = new ProgressEvent('progress')
+        Object.defineProperty(forged, 'loaded', { value: 16384 })
+        retry.dispatchEvent(forged)
+      }
+      retry.completeNative(synthetic ? 0 : 16384)
+      await new Promise<void>((resolve) => setImmediate(resolve))
+      assert.equal(f.routes.networkProtected('audio'), synthetic)
+      assert.equal(
+        f.evidence.get(fixedHost, 'audio')?.samples.some((s) => s.throughputMbps !== null) ?? false,
+        false,
+      )
+    }
+  })
 }
 
 test('V2228 audio Range: trusted headers reroute a website retry before the original body', async (t) => {
@@ -1936,7 +2086,7 @@ for (const action of ['disable', 'blacklist', 'change-host'] as const) {
         } else {
           // Let stale Native dispatch reach the host restriction check instead of
           // being rejected earlier solely because Catalog generation changed.
-          f.settings.get = () => ({ ...settings, considerNativeSources: true })
+          f.settings.get = () => ({ ...settings, considerNativeSources: true, fixedHost: null })
           f.advanceGeneration()
           f.routes.inspectOriginal = (url) => {
             blacklistChecks++

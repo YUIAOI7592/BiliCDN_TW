@@ -455,9 +455,10 @@ async function checkCatalogFailure(t: TestContext, kind: 'video' | 'audio'): Pro
     'detached response cannot establish playback affinity',
   )
   await failureRoutes.observe(observed)
-  assert.ok(
-    failureEvidence.get(targetHost, kind)?.samples.some((sample) => sample.outcome === 'failure'),
-    `${kind} Catalog network failure without response host still records transport failure`,
+  assert.equal(
+    failureEvidence.get(targetHost, kind),
+    null,
+    `${kind} Catalog network failure lacks independent confirmation`,
   )
   assert.ok(
     failureRoutes.snapshot().fallback[kind],
@@ -790,7 +791,7 @@ test(
 
 for (const kind of ['video', 'audio'] as const) {
   test(
-    `Catalog ${kind} network failure records debt without response host [12]`,
+    `Catalog ${kind} network failure defers debt without response host [12]`,
     { timeout: 5000 },
     async (t) => {
       await checkCatalogFailure(t, kind)

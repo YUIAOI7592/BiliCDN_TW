@@ -69,6 +69,7 @@ export const start = (): void => {
         routes.recoveryEligible(request) &&
         routes.latestRequested('video')?.representation === request.representation
     },
+    () => routes.networkProtected('video'),
   )
   const nativeFetch = unsafeWindow.fetch.bind(unsafeWindow)
   const measurement = new MeasurementController(
@@ -169,7 +170,13 @@ export const start = (): void => {
   })
   const panel = new PlayerPanel(center, settings, session, monitor)
 
+  const connection = (event: Event): void => {
+    if (event.isTrusted) routes.noteConnectivity(event.type === 'online')
+  }
   try {
+    routes.noteConnectivity(typeof navigator === 'undefined' || navigator.onLine !== false)
+    window.addEventListener('online', connection)
+    window.addEventListener('offline', connection)
     transport.install()
     runtime.install()
     webRtc.install()
@@ -177,6 +184,8 @@ export const start = (): void => {
   } catch {
     // Without content lifecycle tracking, withdraw all installed product hooks.
     for (const release of [
+      () => window.removeEventListener('online', connection),
+      () => window.removeEventListener('offline', connection),
       () => lifecycle.dispose(),
       () => runtime.dispose(),
       () => transport.dispose(),

@@ -166,6 +166,10 @@ export class TransportContext {
       return 'catalog-unavailable'
     return null
   }
+  // Request-start subscribers and native getters can revoke the prepared target.
+  fixedDispatchCurrent(request: RequestContext, applied: AppliedRouteDecision): boolean {
+    return !this.settings.get().fixedHost || this.routes.fixedDispatchCurrent(request, applied)
+  }
   blocked(method: string, url: string, reason: string): void {
     this.#stats.blocked++
     this.#lastBlocked = Object.freeze({ method, host: hostOf(url), reason })

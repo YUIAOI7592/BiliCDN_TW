@@ -35,6 +35,7 @@ import {
 import { type SchedulerPort } from '../scheduler-contracts.ts'
 const COOLDOWN_MS = 10 * 60_000
 const TIMEOUT_MS = 3000
+const LIMITED_PROBE_MS = 2000
 const healthProbeLimit = (demand: PlaybackDemand): number =>
   demand.highDemand ? 768 * 1024 : 384 * 1024
 const startupDemandRatio = (safeMbps: number, demand: PlaybackDemand | null): number =>
@@ -44,13 +45,30 @@ const nextCursor = (cursor: number): number =>
 const cancellationReason = (signal: AbortSignal): unknown =>
   'reason' in signal ? signal.reason : new DOMException('Aborted', 'AbortError')
 
+/** A late body reader or storage lock cannot retain a cancelled probe slot. */
+async function untilCancelled<T>(signal: AbortSignal, work: Promise<T>): Promise<T | null> {
+  let stop!: () => void
+  const cancelled = new Promise<null>((resolve) => {
+    stop = () => resolve(null)
+    if (signal.aborted) stop()
+    else signal.addEventListener('abort', stop, { once: true })
+  })
+  try {
+    return await Promise.race([work, cancelled])
+  } finally {
+    signal.removeEventListener('abort', stop)
+  }
+}
+
 interface MeasurementWork {
   readonly controller: AbortController
   readonly marker: number
+  readonly slow: boolean
 }
 
 interface HealthRound {
   readonly id: string
+  readonly slow: boolean
   generation: string | null
   priorityUnavailable: boolean
 }
@@ -65,6 +83,7 @@ interface RoundRange {
 export class MeasurementController implements MeasurementPort {
   #disposed = false
   #running: MeasurementWork | null = null
+  #connection: AbortController | null = null
   #failedAt: number | null = null
   #planning: object | null = null
   #preferNative = false
@@ -152,9 +171,12 @@ export class MeasurementController implements MeasurementPort {
   }
   cancel(reason: string): void {
     const running = this.#running
+    const connection = this.#connection
     this.#planning = null
     this.#running = null
+    this.#connection = null
     running?.controller.abort(reason)
+    connection?.abort(reason)
   }
   willGateStartup(url: string): boolean {
     const marker = this.#marker
@@ -173,7 +195,13 @@ export class MeasurementController implements MeasurementPort {
   }
 
   #startupCurrent(marker: number): boolean {
-    return !this.#disposed && marker === this.#marker && this.#startupLease.phase !== 'closed'
+    return (
+      !this.#networkProtected() &&
+      !this.#connection &&
+      !this.#disposed &&
+      marker === this.#marker &&
+      this.#startupLease.phase !== 'closed'
+    )
   }
 
   #startupSeeking(): boolean {
@@ -325,7 +353,7 @@ export class MeasurementController implements MeasurementPort {
     )
       return
     lease.phase = 'probing'
-    const current = () => this.#startupLease === lease && this.#marker === marker && !this.#disposed
+    const current = () => this.#startupCurrent(marker) && this.#startupLease === lease
     const results: ProbeResult[] = []
     const { startedTick, deadlineTick } = lease
     let timer: (() => void) | null = null
@@ -400,7 +428,7 @@ export class MeasurementController implements MeasurementPort {
       controller.signal.removeEventListener('abort', aborted)
       controller.abort('startup-complete')
     }
-    if (marker !== this.#marker) return
+    if (!current()) return
     if (releaseReason === 'clock-invalid') {
       this.#startupState = Object.freeze({
         ...this.#startupState,
@@ -470,6 +498,15 @@ export class MeasurementController implements MeasurementPort {
         )
       : this.routes.commitStartupChoice(url, null, 'startup-exhausted')
     if (!current()) return
+    if (
+      result === 'none' &&
+      options.candidates[0] &&
+      (releaseReason === 'deadline' ||
+        results.some((r) => r.reason === 'network' || r.reason === 'timeout'))
+    ) {
+      this.routes.startupDisconnected?.(options.candidates[0].context)
+      if (this.#startupLease !== lease || marker !== this.#marker || this.#disposed) return
+    }
     this.#startupQualifiedHosts = Object.freeze(
       [...valid].sort(compare).map((result) => result.candidate.host),
     )
@@ -506,7 +543,7 @@ export class MeasurementController implements MeasurementPort {
             result.bytes,
             result.elapsedMs,
             result.ttfbMs,
-            () => !this.#disposed && marker === this.#marker,
+            () => !this.#networkProtected() && !this.#disposed && marker === this.#marker,
             result,
           )
           .catch(() => undefined)
@@ -554,10 +591,120 @@ export class MeasurementController implements MeasurementPort {
     return evaluatedProbeResult(candidate, result, rangeValid, metrics)
   }
 
+  #networkProtected(): boolean {
+    return (
+      this.routes.networkProtected?.('video') === true ||
+      this.routes.networkProtected?.('audio') === true
+    )
+  }
+
+  #connectionAllowed(status: MeasurementStatus): boolean {
+    return (
+      status.generationActive &&
+      status.visible &&
+      !status.disabled &&
+      !this.settings?.get().disabled &&
+      this.isActuallyVisible() &&
+      status.playbackCurrent?.() !== false
+    )
+  }
+
+  async #checkConnection(status: MeasurementStatus): Promise<void> {
+    const controller = new AbortController(),
+      marker = this.#marker
+    this.#connection = controller
+    const started = readMonotonic(this.monotonicNow)
+    let stop: (() => void) | undefined
+    let accepted = false
+    const owned = () =>
+      this.#connection === controller && !this.#disposed && marker === this.#marker
+    const valid = () => {
+      if (!owned() || !this.#connectionAllowed(status) || !this.#networkProtected()) return false
+      const tick = readMonotonic(this.monotonicNow)
+      return (
+        started !== null &&
+        tick !== null &&
+        tick >= started &&
+        tick - started < LIMITED_PROBE_MS &&
+        !controller.signal.aborted &&
+        owned()
+      )
+    }
+    let host: string | null = null
+    try {
+      if (!valid()) return
+      const candidate = this.routes.networkProbe?.()
+      if (!candidate || !candidate.isCurrent() || !valid()) return
+      host = candidate.host
+      const limit = STARTUP_CACHED_REACHABILITY_BYTES
+      this.#snapshot = Object.freeze({ state: 'running', reason: 'connection-check', host })
+      stop = this.scheduler.timeout(() => controller.abort('timeout'), LIMITED_PROBE_MS)
+      if (!valid() || !candidate.isCurrent() || !owned()) return
+      const result = await untilCancelled(
+        controller.signal,
+        this.probe.read({
+          url: candidate.url,
+          host,
+          limit,
+          signal: controller.signal,
+          completionReason: 'connection-check-complete',
+        }),
+      )
+      if (
+        result?.status === 206 &&
+        result.directRange &&
+        result.payloadValid === true &&
+        result.bytes === limit &&
+        result.receivedBytes === limit &&
+        result.range?.startByte === 0 &&
+        result.range.endByte === limit - 1 &&
+        Number.isSafeInteger(result.range.totalBytes) &&
+        result.range.totalBytes >= limit &&
+        candidate.isCurrent() &&
+        valid()
+      )
+        accepted = (await untilCancelled(controller.signal, candidate.accept(valid))) === true
+    } catch {
+      // A rejected read or unavailable shared control cannot establish connectivity.
+    } finally {
+      stop?.()
+      if (owned()) {
+        this.#connection = null
+        this.#snapshot = Object.freeze({
+          state: accepted ? 'complete' : host ? 'failed' : 'waiting',
+          reason: accepted
+            ? 'connection-restored'
+            : host
+              ? 'connection-unavailable'
+              : 'network-protected',
+          host,
+        })
+      }
+    }
+  }
+
   tick(status: MeasurementStatus): void {
     if (this.#disposed) return
     this.#lastStatus = status
-    const unsafe = this.#unsafeReason(status)
+    if (this.#networkProtected()) {
+      if (this.#running || this.#planning) this.cancel('network-protected')
+      if (this.#startupLease.phase === 'reserved' || this.#startupLease.phase === 'probing')
+        this.#closeStartup('network-protected')
+      if (!this.#connectionAllowed(status)) {
+        this.cancel('playback-inactive')
+        this.#snapshot = Object.freeze({
+          state: 'waiting',
+          reason: 'network-protected',
+          host: null,
+        })
+      } else if (!this.#connection && !this.#disposed && this.#lastStatus === status)
+        void this.#checkConnection(status)
+      return
+    }
+    if (this.#connection) this.cancel('network-ended')
+    const slow =
+      this.#running?.slow ?? (status.playableBufferSec >= 12 && status.playableBufferSec < 30)
+    const unsafe = this.#unsafeReason(status, slow, !!this.#running)
     if (this.#running && unsafe) {
       this.cancel(unsafe)
       this.#snapshot = Object.freeze({ ...this.#snapshot, state: 'cancelled', reason: unsafe })
@@ -573,10 +720,10 @@ export class MeasurementController implements MeasurementPort {
       return
     }
     if (this.#failedAt !== null && this.now() - this.#failedAt < COOLDOWN_MS) return
-    void this.#tryStart(status)
+    void this.#tryStart(status, slow)
   }
 
-  async #tryStart(status: MeasurementStatus): Promise<void> {
+  async #tryStart(status: MeasurementStatus, slow: boolean): Promise<void> {
     if (!status.representation || !status.demand || this.#running || this.#planning) return
     const planning = {}
     this.#planning = planning
@@ -584,6 +731,7 @@ export class MeasurementController implements MeasurementPort {
     const planningMarker = this.#marker
     const round: HealthRound = {
       id: this.ids?.next('challenge') ?? '',
+      slow,
       generation: null,
       priorityUnavailable: false,
     }
@@ -597,7 +745,7 @@ export class MeasurementController implements MeasurementPort {
         const current = this.#lastStatus
         if (
           !current ||
-          this.#unsafeReason(current) ||
+          this.#unsafeReason(current, slow) ||
           current.representation !== status.representation ||
           !current.demand
         )
@@ -628,7 +776,7 @@ export class MeasurementController implements MeasurementPort {
       const current = this.#lastStatus
       if (
         !current ||
-        this.#unsafeReason(current) ||
+        this.#unsafeReason(current, slow) ||
         current.representation !== status.representation
       )
         return
@@ -651,7 +799,7 @@ export class MeasurementController implements MeasurementPort {
       this.#preferNative = !this.#preferNative
       const controller = new AbortController(),
         marker = this.#marker
-      running = { controller, marker }
+      running = { controller, marker, slow }
       this.#running = running
       await this.#runRound(planned, status, controller, marker, cursor, round)
     } catch {
@@ -683,7 +831,13 @@ export class MeasurementController implements MeasurementPort {
     valid: () => boolean,
     allowNative = true,
   ): CommittedChallenge | null {
-    if (!valid() || this.#unsafeReason(status) || !status.representation || !status.demand)
+    if (
+      !valid() ||
+      this.#unsafeReason(status, round.slow) ||
+      !status.representation ||
+      !status.demand ||
+      (round.slow && lock?.exclusive !== true)
+    )
       return null
     const coordination = this.ids ? this.meta.coordination?.(lock) : null
     if (round.generation !== null && coordination && coordination.generation !== round.generation)
@@ -768,9 +922,10 @@ export class MeasurementController implements MeasurementPort {
     let catalogCount = 0,
       nativeCount = 0
     let next: CommittedChallenge | null = first
-    for (let index = 0; index < 3 && next?.url && !controller.signal.aborted; index++) {
+    const limit = round.slow ? 2 : 3
+    for (let index = 0; index < limit && next?.url && !controller.signal.aborted; index++) {
       const current = this.#lastStatus ?? status
-      const unsafe = this.#unsafeReason(current)
+      const unsafe = this.#unsafeReason(current, round.slow)
       if (unsafe || marker !== this.#marker || current.representation !== status.representation) {
         controller.abort(unsafe ?? 'representation-changed')
         break
@@ -789,7 +944,7 @@ export class MeasurementController implements MeasurementPort {
       else catalogCount++
       this.#snapshot = Object.freeze({
         state: 'running',
-        reason: 'candidate-' + (index + 1),
+        reason: (round.slow ? 'slow-candidate-' : 'candidate-') + (index + 1),
         // Preserve the injected clock read before publishing the running snapshot.
         host: (this.now(), applied.decision.host),
         range: {
@@ -797,9 +952,9 @@ export class MeasurementController implements MeasurementPort {
           sizeKnown: range?.sizeKnown ?? false,
         },
       })
-      await this.#runCandidate(applied, status.demand!, controller, marker, range)
+      await this.#runCandidate(applied, status.demand!, controller, marker, range, round.slow)
       if (
-        index === 2 ||
+        index + 1 === limit ||
         controller.signal.aborted ||
         marker !== this.#marker ||
         this.#running?.controller !== controller
@@ -843,6 +998,7 @@ export class MeasurementController implements MeasurementPort {
     round: AbortController,
     marker: number,
     range: RoundRange | null,
+    slow: boolean,
   ): Promise<void> {
     // Retain the injected clock evaluation before demand and probe setup.
     this.now()
@@ -850,7 +1006,11 @@ export class MeasurementController implements MeasurementPort {
     const controller = new AbortController()
     const cancel = (): void => controller.abort(round.signal.reason)
     round.signal.addEventListener('abort', cancel, { once: true })
-    const stopTimeout = this.scheduler.timeout(() => controller.abort('timeout'), TIMEOUT_MS)
+    const started = slow ? readMonotonic(this.monotonicNow) : null
+    const stopTimeout = this.scheduler.timeout(
+      () => controller.abort('timeout'),
+      slow ? LIMITED_PROBE_MS : TIMEOUT_MS,
+    )
     let result
     const source = range ? this.rangeMetadata?.resolve(range.handle, range.identity) : null
     const usesRange =
@@ -860,6 +1020,8 @@ export class MeasurementController implements MeasurementPort {
       mediaIdentity(source) === mediaIdentity(applied.url!)
     const startByte = usesRange ? range!.startByte : 0
     const workCurrent = (): boolean =>
+      !this.#networkProtected() &&
+      (!slow || (!!this.#lastStatus && !this.#unsafeReason(this.#lastStatus, true, true))) &&
       !this.#disposed &&
       marker === this.#marker &&
       this.#running?.controller === round &&
@@ -873,8 +1035,27 @@ export class MeasurementController implements MeasurementPort {
         round.abort('hidden')
         return
       }
-      if (!workCurrent() || controller.signal.aborted) return
-      result = await this.probe.read({
+      if (
+        !workCurrent() ||
+        controller.signal.aborted ||
+        (slow &&
+          (started === null || !this.#lastStatus || this.#unsafeReason(this.#lastStatus, true)))
+      )
+        return
+      // The final live buffer read may reenter and revoke the selected route.
+      if (
+        slow &&
+        (!applied.isCurrent() ||
+          marker !== this.#marker ||
+          controller.signal.aborted ||
+          round.signal.aborted ||
+          this.#running?.controller !== round ||
+          this.#disposed)
+      ) {
+        round.abort('source-changed')
+        return
+      }
+      const pending = this.probe.read({
         url: applied.url,
         host: applied.decision.host,
         limit,
@@ -882,12 +1063,32 @@ export class MeasurementController implements MeasurementPort {
         signal: controller.signal,
         completionReason: 'sample-complete',
       })
+      result = slow ? await untilCancelled(controller.signal, pending) : await pending
     } finally {
       stopTimeout()
       round.signal.removeEventListener('abort', cancel)
     }
     if (!workCurrent() || (controller.signal.aborted && controller.signal.reason !== 'timeout'))
       return
+    if (!result) {
+      if (workCurrent())
+        this.#snapshot = Object.freeze({ ...this.#snapshot, state: 'failed', reason: 'timeout' })
+      return
+    }
+    if (slow) {
+      const end = readMonotonic(this.monotonicNow)
+      if (
+        started === null ||
+        end === null ||
+        end < started ||
+        end - started >= LIMITED_PROBE_MS ||
+        controller.signal.aborted
+      ) {
+        if (workCurrent())
+          this.#snapshot = Object.freeze({ ...this.#snapshot, state: 'failed', reason: 'timeout' })
+        return
+      }
+    }
     if (
       usesRange &&
       range &&
@@ -933,7 +1134,8 @@ export class MeasurementController implements MeasurementPort {
     })
   }
 
-  #unsafeReason(status: MeasurementStatus): string | null {
+  #unsafeReason(status: MeasurementStatus, slow = false, inFlight = false): string | null {
+    if (this.#networkProtected()) return 'network-protected'
     if (status.disabled || this.settings?.get().disabled) return 'disabled'
     if (!status.generationActive || !status.representation || !status.demand)
       return 'no-representation'
@@ -942,10 +1144,21 @@ export class MeasurementController implements MeasurementPort {
     if (status.recovering) return 'recovering'
     if (
       !['progress', 'duplicate', 'insufficient'].includes(status.progressObservation) ||
-      !stableProgress(status.stableProgressTicks, status.stableProgressMs, 20)
+      !stableProgress(status.stableProgressTicks, status.stableProgressMs, slow ? 5 : 20)
     )
       return 'awaiting-progress'
-    if (status.playableBufferSec < 30) return 'low-buffer'
+    if (
+      !Number.isFinite(status.playableBufferSec) ||
+      status.playableBufferSec < (slow ? (inFlight ? 10 : 12) : 30)
+    )
+      return 'low-buffer'
+    if (
+      slow &&
+      ((!inFlight && status.playableBufferSec >= 30) ||
+        status.playbackCurrent?.(inFlight ? 10 : 12) === false ||
+        !this.routes.slowChallengeNeeded?.(status.representation))
+    )
+      return 'slow-challenge-not-needed'
     return null
   }
 }

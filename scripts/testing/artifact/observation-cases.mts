@@ -125,16 +125,18 @@ async function observationFailure(
       assert.equal(xhr.readyState, 4)
     }
     await setImmediate()
+    if (['Fetch read failure', 'Fetch native rejection', 'XHR error'].includes(transport)) {
+      assert.equal(attempts, 0, 'an isolated network failure cannot incriminate the fixed host')
+      const confirmed = page.xhr()
+      openMedia(confirmed, url, 3000)
+      confirmed.send()
+      assert.equal(new URL(page.wire.at(-1)!.url).hostname, first)
+      confirmed.complete('origin failure', 503)
+      await setImmediate()
+    }
     assert.equal(attempts, 1)
     assert.deepEqual(attemptedHosts, ['video:' + first])
-    const cause = {
-      'Fetch EOF': 'http-5xx',
-      'Fetch successful EOF': null,
-      'Fetch read failure': 'body',
-      'Fetch native rejection': 'network',
-      'XHR load': 'http-5xx',
-      'XHR error': 'network',
-    }[transport]
+    const cause = transport === 'Fetch successful EOF' ? null : 'http-5xx'
     assert.deepEqual(attemptedSamples, [cause ? 'failure' : 'success', cause])
     assert.equal(readbacks, 1, 'the product reread authoritative storage after its write attempt')
     assert.equal(page.memory.has(evidence), false)

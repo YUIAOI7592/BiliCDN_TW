@@ -20,11 +20,11 @@ export function catalogOverrides(allowed: readonly string[]): Record<string, boo
   const hosts = [first, alternative, ...otherEnabled.map((host) => host + '.bilivideo.com')]
   return Object.fromEntries(hosts.map((host) => [host, allowed.includes(host)]))
 }
-export function setup(page: ArtifactPage, artifact: Artifact) {
+export function setup(page: ArtifactPage, artifact: Artifact, fixed = true) {
   const url = page.mediaUrl('video', first)
   page.remoteSettings({
     considerNativeSources: false,
-    fixedHost: first,
+    fixedHost: fixed ? first : null,
     catalogOverrides: catalogOverrides([first, alternative]),
   })
   page.manualXhr = true
@@ -56,7 +56,7 @@ export function setup(page: ArtifactPage, artifact: Artifact) {
   page.start(artifact)
   return url
 }
-export async function acceptManifest(page: ArtifactPage, url: string) {
+export async function acceptManifest(page: ArtifactPage, url: string, fixed = true) {
   const website = page.window.fetch as typeof fetch
   const response = await website(api)
   const payload = (await response.json()) as {
@@ -65,12 +65,15 @@ export async function acceptManifest(page: ArtifactPage, url: string) {
   assert.equal(
     payload.data.dash.video[0]?.base_url,
     url,
-    'website obtained the fixed A primary from playurl',
+    'website obtained A as its primary from playurl',
   )
-  assert.ok(
-    payload.data.dash.video[0]?.backup_url.includes(page.mediaUrl('video', alternative)),
-    'the same accepted playurl offers B as a legal backup',
-  )
+  const backups = payload.data.dash.video[0]?.backup_url
+  if (fixed) assert.deepEqual(backups, [], 'strict mode must not give the player alternate hosts')
+  else
+    assert.ok(
+      backups?.includes(page.mediaUrl('video', alternative)),
+      'Auto offers B as a legal backup',
+    )
 }
 export function openMedia(xhr: ModelXhr, url: string, timeout: number) {
   xhr.open('GET', url)

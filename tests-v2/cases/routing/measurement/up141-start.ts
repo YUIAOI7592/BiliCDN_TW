@@ -33,7 +33,8 @@ function startup(t: TestContext, cached = false) {
   const pending: ReturnType<typeof deferred<RangeProbeResult>>[] = [],
     signals: AbortSignal[] = []
   const recorded: string[] = [],
-    decisions: string[] = []
+    decisions: string[] = [],
+    disconnected: string[] = []
   const controller = scope.own(
     new MeasurementController(
       measurementRoutes({
@@ -42,6 +43,10 @@ function startup(t: TestContext, cached = false) {
           demand: { kind: 'video', requiredMbps: 1, highDemand: false },
           originalHost: '',
         }),
+        startupDisconnected: (context) => {
+          assert.equal(context, identity)
+          disconnected.push(context.kind)
+        },
         commitStartupChoice: (_url, candidate) => {
           if (!candidate) return null
           decisions.push(candidate.host)
@@ -76,8 +81,21 @@ function startup(t: TestContext, cached = false) {
     directRange: true,
     reason: 'measured',
   })
-  return { f, controller, url, pending, signals, recorded, decisions, measured }
+  return { f, controller, url, pending, signals, recorded, decisions, measured, disconnected }
 }
+
+test('V231 measurement: startup network exhaustion opens only the matching reconnect path without new budget', async (t) => {
+  const f = startup(t)
+  const first = f.controller.prepareStartup(f.url)
+  for (const work of f.pending)
+    work.resolve({ ...f.measured(0), directRange: false, status: null, reason: 'network' })
+  await first
+  assert.deepEqual(f.disconnected, ['video'])
+  assert.equal(f.controller.snapshot().startup?.result, 'none')
+  await f.controller.prepareStartup(f.url)
+  assert.equal(f.pending.length, 2)
+  assert.deepEqual(f.recorded, [])
+})
 
 test('UP141-START qualified Catalog releases 2500ms before hanging tail and seals late learning', async (t) => {
   const f = startup(t)

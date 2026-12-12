@@ -198,7 +198,7 @@ export class XhrHookAdapter {
         requestContext: playurlRequestContext(originalUrl, location.href),
         transformedText: null,
         transformedJson: undefined,
-        catalogOnlyAtTransform: null,
+        policyAtTransform: null,
         request: null,
         generation: self.session.get().generation,
         epoch: self.session.get().epoch,
@@ -418,13 +418,27 @@ export class XhrHookAdapter {
           this.removeEventListener('timeout', timeout, true)
           this.removeEventListener('abort', abort)
         }
+        meta.startedTick = self.tick()
+        if (!waiting(this, meta)) {
+          meta.cleanup()
+          return
+        }
+        if (
+          meta.request &&
+          meta.applied &&
+          !self.fixedDispatchCurrent(meta.request, meta.applied)
+        ) {
+          self.blocked(meta.method, meta.originalUrl, 'host-lock')
+          settle('abort')
+          rejectLocal(this, meta)
+          return
+        }
         self.count('nativeCalled')
         self.noteNativeCall(meta.request)
         meta.phase = 'sent'
         if (meta.playurl)
           meta.requestContext = self.apiDispatch(meta.originalUrl, meta.requestContext)
         try {
-          meta.startedTick = self.tick()
           Reflect.apply(originalSend, this, [body ?? null])
         } catch (error) {
           // Native did not accept dispatch. Release attribution without blaming the
@@ -638,7 +652,7 @@ export class XhrHookAdapter {
             : raw
         }
         const strict = self.routes.isCatalogOnly()
-        resetXhrTransform(meta, strict)
+        resetXhrTransform(meta, self, strict)
         if (this.responseType === 'json') {
           return transformXhrJson(self, meta, raw, strict, () => this.status)
         }
@@ -670,7 +684,7 @@ export class XhrHookAdapter {
           return self.routes.isCatalogOnly() ? blockedPlayurlText() : raw
         }
         const strict = self.routes.isCatalogOnly()
-        resetXhrTransform(meta, strict)
+        resetXhrTransform(meta, self, strict)
         return transformXhrText(self, meta, raw, strict, () => this.status)
       }
       Object.defineProperty(proto, 'responseText', {

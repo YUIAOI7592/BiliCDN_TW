@@ -108,6 +108,7 @@ function fixture(t: TestContext) {
   } satisfies TransportSettings
   const routes = {
     prepareRequest: requestDispatch(),
+    fixedDispatchCurrent: () => false,
     policyRevision: () => 0,
     isCatalogOnly: () => policy.strict,
     recognizesMedia: () => false,

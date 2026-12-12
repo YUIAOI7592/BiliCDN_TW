@@ -463,9 +463,10 @@ async function checkFallbackObservation(t: TestContext): Promise<void> {
     status: 0,
     completedAt: base.now + 2,
   })
-  assert.ok(
-    base.outputEvidence.get(TRUSTED_CATALOG[3], 'video')?.circuitUntil! > base.now,
-    'no-response network failure still attributed to sent target',
+  assert.equal(
+    base.outputEvidence.get(TRUSTED_CATALOG[3], 'video'),
+    null,
+    'a network failure without a later independent success cannot commit a circuit',
   )
   await base.outputSettings.update({
     catalogOverrides: Object.fromEntries(TRUSTED_CATALOG.map((host) => [host, false])),

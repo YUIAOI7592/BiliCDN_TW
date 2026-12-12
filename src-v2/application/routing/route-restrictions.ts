@@ -35,6 +35,7 @@ export function restrictedHost(
     {
       ...restriction,
       overrides: settings.catalogOverrides,
+      fixedHost: settings.fixedHost,
       circuitUntil: evidence?.circuitUntil ?? 0,
     },
     input.clock.now(),

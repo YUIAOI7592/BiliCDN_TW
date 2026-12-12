@@ -102,6 +102,8 @@ export interface RequestContext {
 
 export interface TransportObservation {
   readonly audioRangeIssue?: AudioRangeIssue
+  /** XHR completion belongs to an accepted native request, including zero-byte errors. */
+  readonly trustedTerminal?: boolean
   /** Trusted website timeout on the current, accepted video GET XHR. */
   readonly nativeXhrTimeout?: true
   /** XHR native terminal and trusted byte evidence; independent of early-retry eligibility. */

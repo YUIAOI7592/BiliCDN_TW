@@ -54,6 +54,7 @@ export function renderOverview(
     return { kind, host, meta }
   })
   const selected = text('p', 'detail'),
+    supply = text('p', 'supply'),
     activity = text('section', 'panel activity')
   const startup = text('p', 'event'),
     measurement = text('p', 'event'),
@@ -70,11 +71,10 @@ export function renderOverview(
     details.replaceChildren(...(expanded ? [summary] : []))
     if (expanded) summary.textContent = describeStatus(currentModel, now())
   })
-  frame.body.append(hero, metrics, routes, selected, activity, expand, details)
+  frame.body.append(hero, supply, metrics, routes, selected, activity, expand, details)
   const refresh = (model: ControlCenterSnapshot): void => {
     currentModel = model
-    const video = model.monitor.video,
-      plan = model.routes.activePlan
+    const video = model.monitor.video
     const display = overviewPresentation(model, now())
     status.textContent = model.settings.disabled
       ? '腳本已停用'
@@ -96,11 +96,8 @@ export function renderOverview(
       entry.host.textContent = transfer.host
       entry.meta.textContent = transfer.detail
     }
-    selected.textContent =
-      '選定路線：' +
-      (model.session.affinity?.host ?? plan?.host ?? '尚未確認') +
-      ' · ' +
-      (model.settings.fixedHost ? '固定 CDN' : '自動 CDN')
+    selected.textContent = '選定路線 · ' + display.route
+    supply.textContent = display.supply
     const start = model.measurement.startup
     startup.textContent =
       '起播：' +
@@ -112,7 +109,7 @@ export function renderOverview(
         : '尚無起播量測')
     const range = model.measurement.range
     measurement.textContent =
-      '健康探測：' +
+      '主動量測 · ' +
       measurementLabel(model.measurement.state, model.measurement.reason) +
       (range
         ? ' · ' +

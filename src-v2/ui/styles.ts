@@ -20,6 +20,7 @@ h2,h3,p{margin:0}h2{font-size:21px;font-weight:600}h3{font-size:15px;font-weight
 .metric{padding:17px 18px;min-width:0}.number{display:flex;align-items:baseline;gap:6px;margin:7px 0}.value{font-size:30px;font-weight:500;letter-spacing:-.8px;font-variant-numeric:tabular-nums}.unit,.detail{font-size:12px;color:var(--muted)}
 .routes{display:grid;grid-template-columns:repeat(2,minmax(0,1fr))}.route{padding:18px;min-width:0}.route+.route{border-left:1px solid var(--line)}.route-host{font-size:16px;margin:9px 0;overflow-wrap:anywhere}
 .activity{padding:16px 18px;display:grid;gap:10px}.event{font-size:12px;color:var(--muted)}
+.activity h3,.detail,.supply{overflow-wrap:anywhere}.supply{font-weight:600;color:var(--blue)}.supply:empty{display:none}
 .grid{display:grid;gap:8px}.row{display:flex;align-items:center;gap:16px;padding:15px 18px;border:1px solid var(--line);border-radius:10px;background:var(--surface);flex-wrap:wrap}
 .row label{flex:1;min-width:150px;overflow-wrap:anywhere}.row input{width:19px;height:19px;flex:none;accent-color:var(--blue);cursor:pointer}.row select{max-width:100%;min-width:0}.restriction{flex-basis:100%}.restriction:empty{display:none}
 .tools{padding:14px 18px}.tools summary{cursor:pointer;color:var(--muted);font-size:13px}.tools[open] summary{margin-bottom:14px}.tools .btn{margin:5px 8px 5px 0}.confirmation:empty{display:none}.confirmation{margin-top:12px;padding:14px;border:1px solid var(--line);border-radius:9px}

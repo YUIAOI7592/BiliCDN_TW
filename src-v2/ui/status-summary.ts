@@ -26,7 +26,7 @@ export function describeStatus(model: ControlCenterSnapshot, now: number): strin
   const mode = settings.disabled
     ? '腳本已停用，網站自行選擇 CDN'
     : settings.fixedHost
-      ? `優先固定 ${settings.fixedHost}（${sourceMode}）`
+      ? `嚴格固定 ${settings.fixedHost}（無法使用時等待）`
       : `自動挑選 CDN（${sourceMode}）`
   const recovery = model.recovery,
     measurement = model.measurement
@@ -95,6 +95,7 @@ export function describeStatus(model: ControlCenterSnapshot, now: number): strin
     latest = routes.latest
   for (const row of routes.circuits) summary += `\n${row.host}：${circuitPresentation(row)}`
   const display = overviewPresentation(model, now)
+  if (display.supply) summary += '\n' + display.supply
   const activePlan = routes.activePlan
   if (activePlan?.host)
     summary += `\n目前路線容量：${display.historical ? '歷史估計，待驗證 · ' : ''}${plain(

@@ -10,6 +10,9 @@ interface Selection {
 /** Private request bookkeeping. The coordinator supplies facts and performs every control effect. */
 export class RequestOwnership {
   #dispatchSequence = 0
+  get dispatchSequence(): number {
+    return this.#dispatchSequence
+  }
   #selectionSerial = 0
   #owners = new WeakMap<RequestContext, RequestContext>()
   #preparedVideo: RequestContext | null = null

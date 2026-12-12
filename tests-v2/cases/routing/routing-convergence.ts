@@ -8,7 +8,7 @@ import { EVIDENCE_KEY } from '../../../src-v2/state/evidence-store.ts'
 import { EVIDENCE_TTL_MS, evidenceMetrics } from '../../../src-v2/domain/evidence.ts'
 import { testScope } from '../../support/scope.ts'
 import { FakeStorage } from '../../support/storage.ts'
-import { fixture, media, dash } from './routing-fixture.ts'
+import { fixture, media, dash, progressive } from './routing-fixture.ts'
 import { fixture as runtimeFixture, media as runtimeMedia } from '../../support/runtime-fixture.ts'
 
 async function capacityRoute(t: TestContext, role: 'primary' | 'backup' | 'startup' = 'primary') {
@@ -427,51 +427,89 @@ function completion(
   }
 }
 
-async function fixedFailure(t: TestContext, noAlternative = false) {
+for (const native of [false, true]) {
+  test(`V231 fixed mode restricts DASH, segments and recovery to one host native=${native}`, async (t) => {
+    const f = fixture(testScope(t))
+    const fixed = TRUSTED_CATALOG[0]
+    const original = media('strict', 'video.m4s')
+    await f.settings.update({ fixedHost: fixed, considerNativeSources: native })
+    const body = dash(original)
+    const video = body.data.dash.video[0]!
+    video.backup_url.push(media('strict', 'video.m4s', 'alternative'))
+    assert.equal(f.adapter.transform(body).accepted, true)
+    assert.equal(new URL(video.base_url).host, fixed)
+    assert.deepEqual(video.backup_url, [])
+    const selected = f.routes.apply(video.base_url, 'video')
+    assert.ok(selected.context)
+    const recovered = f.routes.recover(
+      selected.context.representation,
+      { kind: 'video', requiredMbps: 10, highDemand: false },
+      'watchdog',
+      fixed,
+    )
+    assert.equal(recovered.action, 'rewrite')
+    assert.equal(recovered.host, fixed)
+    assert.equal(f.routes.startupOptions(video.base_url), null)
+    for (const format of ['mp4', 'flv'] as const) {
+      const source = media('strict', 'segment.' + format)
+      const segments = progressive(source, format)
+      segments.data.durl[0]!.backup_url.push(media('strict', 'segment.' + format, 'alternative'))
+      assert.equal(f.adapter.transform(segments).accepted, true)
+      assert.equal(new URL(segments.data.durl[0]!.url).host, fixed)
+      assert.deepEqual(segments.data.durl[0]!.backup_url, [])
+    }
+    await f.restrictions.add({
+      host: fixed,
+      type: 'black',
+      kind: 'all',
+      reason: 'synthetic',
+      expireAt: f.clock.now() + 60_000,
+    })
+    assert.equal(f.routes.apply(original, 'video').url, null)
+    assert.equal(f.routes.apply(media('strict', 'audio.m4s'), 'audio').url, null)
+    assert.equal(f.adapter.transform(progressive(media('strict', 'segment.mp4'))).accepted, false)
+  })
+}
+
+async function fixedFailure(t: TestContext, status = 0) {
   const f = fixture(testScope(t)),
     fixed = 'cn-hk-eq-01-05.bilivideo.com'
   await f.settings.update({
     considerNativeSources: false,
     fixedHost: fixed,
-    ...(noAlternative
-      ? {
-          catalogOverrides: Object.fromEntries(
-            TRUSTED_CATALOG.map((host) => [host, host === fixed]),
-          ),
-        }
-      : {}),
   })
   f.routes.invalidateForUserSetting()
   const { original } = register(f),
     applied = f.routes.apply(original, 'video')
   assert.equal(applied.decision.host, fixed)
-  const first = completion(f, applied, 1).request!
+  const failed = completion(f, applied, 1, {
+    outcome: 'failure',
+    failureKind: status === 503 ? 'http-5xx' : status === 403 ? 'native-invalid' : 'timeout',
+    status,
+    finalHost: status ? fixed : null,
+    trustedTerminal: true,
+  })
+  const first = failed.request!
   f.routes.requestStarted(first)
   assert.equal(f.routes.recoveryEligible(first), true, 'healthy fixed route remains eligible')
-  await f.routes.observe(
-    completion(f, applied, 1, {
-      outcome: 'failure',
-      failureKind: 'timeout',
-      status: 0,
-      finalHost: null,
-    }),
-  )
+  await f.routes.observe(failed)
   const next = f.routes.apply(original, 'video')
   return { ...f, original, fixed, next }
 }
 
-test('CC40 fixed failure retains recovery authority for its current legal Catalog fallback', async (t) => {
+test('CC40 fixed timeout retains only its current legal Catalog route for recovery', async (t) => {
   const f = await fixedFailure(t)
   assert.equal(f.next.decision.action, 'rewrite')
-  assert.notEqual(f.next.decision.host, f.fixed)
+  assert.equal(f.next.decision.host, f.fixed)
+  assert.equal(f.evidence.get(f.fixed, 'video'), null)
   const request = completion(f, f.next, 2).request!
   f.routes.requestStarted(request)
   assert.equal(f.routes.recoveryEligible(request), true)
-  assert.equal(f.settings.get().fixedHost, f.fixed, 'failover does not rewrite user preference')
+  assert.equal(f.settings.get().fixedHost, f.fixed)
 })
 
 for (const change of ['black', 'dead', 'disabled', 'policy', 'generation', 'authority'] as const) {
-  test(`CC40 fixed fallback loses recovery authority after ${change}`, async (t) => {
+  test(`CC40 fixed retry loses recovery authority after ${change}`, async (t) => {
     const f = await fixedFailure(t),
       request = completion(f, f.next, 2).request!
     f.routes.requestStarted(request)
@@ -510,18 +548,19 @@ for (const change of ['black', 'dead', 'disabled', 'policy', 'generation', 'auth
   })
 }
 
-test('CC40 fixed failure with no legal alternative cannot authorize recovery', async (t) => {
-  const f = await fixedFailure(t, true)
-  assert.equal(f.next.decision.action, 'block')
-  assert.ok(f.next.context, 'blocked fallback must still carry the current representation')
-  assert.equal(
-    f.routes.recoveryEligible({
-      ...f.next.context!,
-      routePolicyRevision: f.routes.policyRevision(),
-    }),
-    false,
-  )
-})
+for (const status of [503, 403])
+  test(`CC40 fixed HTTP ${status} blocks recovery despite other legal hosts`, async (t) => {
+    const f = await fixedFailure(t, status)
+    assert.equal(f.next.decision.action, 'block')
+    assert.ok(f.next.context, 'blocked route must still carry the current representation')
+    assert.equal(
+      f.routes.recoveryEligible({
+        ...f.next.context!,
+        routePolicyRevision: f.routes.policyRevision(),
+      }),
+      false,
+    )
+  })
 
 test('CC40 audio failure cannot authorize video recovery under a fixed preference', async (t) => {
   const f = fixture(testScope(t))
@@ -546,7 +585,7 @@ test('CC40 audio failure cannot authorize video recovery under a fixed preferenc
 })
 
 for (const resumes of [false, true]) {
-  test(`CC40 legal fixed fallback ${resumes ? 'progress stops recovery' : 'stall reload remains bounded'}`, async (t) => {
+  test(`CC40 legal fixed retry ${resumes ? 'progress stops recovery' : 'stall reload remains bounded'}`, async (t) => {
     const f = runtimeFixture(t),
       fixed = 'cn-hk-eq-01-05.bilivideo.com'
     await f.settings.update({ fixedHost: fixed, considerNativeSources: false })
@@ -573,7 +612,8 @@ for (const resumes of [false, true]) {
       'verified-failure',
       fixed,
     )
-    assert.notEqual(decision.host, fixed)
+    assert.equal(decision.action, 'rewrite')
+    assert.equal(decision.host, fixed)
     f.request(output)
     assert.equal(f.routes.recoveryEligible(f.routes.latestRequested('video')!), true)
     for (let i = 1; i <= 35; i++) {

@@ -57,10 +57,14 @@ const restrictionReasons = (
       dead: input.restrictions.deadHosts.has(host),
       catalogDisabled: input.restrictions.disabledCatalogHosts.has(host),
       defaultUnavailable: input.restrictions.defaultUnavailableHosts.has(host),
-      hostLocked: input.restrictions.hostLocked.has(host),
+      hostLocked:
+        input.restrictions.hostLocked.has(host) ||
+        (!!input.fixedHost && (input.fixedHost !== host || candidate.type !== 'catalog-generated')),
       circuitOpen:
         !!(evidence && evidence.circuitUntil > now) ||
-        (input.failedHost === host && ['verified-failure', 'watchdog'].includes(input.boundary)),
+        (!input.fixedHost &&
+          input.failedHost === host &&
+          ['verified-failure', 'watchdog'].includes(input.boundary)),
     }),
   ]
 }

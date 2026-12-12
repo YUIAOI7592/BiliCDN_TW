@@ -45,11 +45,9 @@ for (const type of ['black', 'dead'] as const) {
     assert.notEqual(f.routes.apply(alternate).decision.host, host)
     await f.settings.update({ fixedHost: host })
     f.routes.invalidateForUserSetting()
-    assert.notEqual(
-      f.routes.apply(alternate).decision.host,
-      host,
-      'fixed selection still respects restrictions',
-    )
+    const blocked = f.routes.apply(alternate)
+    assert.equal(blocked.decision.action, 'block')
+    assert.equal(blocked.url, null, 'fixed selection waits when the chosen host is forbidden')
     const item = { ...f.item, base_url: forbiddenUrl, backup_url: [alternate] }
     f.adapter.transform({ data: { dash: { video: [item], audio: [] } } })
     assert.ok(![item.base_url, ...item.backup_url].some((url) => url && new URL(url).host === host))

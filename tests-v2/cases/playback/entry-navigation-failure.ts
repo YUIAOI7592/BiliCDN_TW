@@ -72,7 +72,7 @@ test('V2222 entry restores native APIs when lifecycle startup fails', async (t) 
     'visibilitychange',
     'webkitvisibilitychange',
   ])
-  assert.deepEqual(result.windowEventsBeforeFailure, ['blur'])
+  assert.deepEqual(result.windowEventsBeforeFailure, ['online', 'offline', 'blur'])
   assert.ok(result.timerSerial > 0 && result.listenerSerial > 0)
   assert.equal(result.window.fetch, result.nativeFetch)
   assert.deepEqual(Object.getOwnPropertyDescriptors(result.NativeXhr.prototype), result.native)

@@ -148,7 +148,20 @@ export interface CurrentRouteCapacity {
   readonly sampleStatus: 'available' | 'expired' | 'missing'
   readonly evidenceOrigin?: 'current-transport' | 'current-probe' | 'historical-cache' | null
 }
+export interface NetworkProbe {
+  readonly url: string
+  readonly host: string
+  readonly isCurrent: () => boolean
+  readonly accept: (valid: () => boolean) => Promise<boolean>
+}
+export interface ConnectionStatus {
+  readonly kind: MediaKind
+  readonly phase: 'protected' | 'restored' | 'exhausted'
+  readonly nextSec: number | null
+}
 export interface RouteSnapshot {
+  readonly connection?: ConnectionStatus | null
+  readonly insufficient?: boolean
   readonly circuits: readonly CircuitObservationSnapshot[]
   readonly selection?: {
     readonly phase: 'pending' | 'confirmed'
@@ -187,7 +200,7 @@ export interface RouteSessionPort extends Pick<
 export interface RouteRestrictionsPort extends Pick<RestrictionPort, 'snapshot'> {}
 export interface RouteEvidencePort extends Pick<
   EvidencePort,
-  'get' | 'list' | 'record' | 'control' | 'commit' | 'tryDowngrade'
+  'get' | 'list' | 'record' | 'control' | 'commit' | 'tryDowngrade' | 'tryReconnect'
 > {}
 export interface RouteVaultPort extends Pick<
   SignedRouteVaultPort,
@@ -211,6 +224,13 @@ export interface RouteVaultPort extends Pick<
   | 'wasPlayerOutput'
 > {}
 export interface RouteCoordinatorPort {
+  slowChallengeNeeded(representation: RepresentationId): boolean
+  networkProtected(kind: MediaKind): boolean
+  networkRestored(kind: MediaKind): boolean
+  networkStalled(kind: MediaKind): void
+  networkProbe(): NetworkProbe | null
+  retryConnection(): void
+  startupDisconnected(context: RouteIdentity): void
   subscribe(listener: (event: DomainEvent) => void): () => void
   resetEpoch(): void
   invalidateForUserSetting(): void
@@ -221,6 +241,7 @@ export interface RouteCoordinatorPort {
     kind: MediaKind,
   ): { primary: string; backups: readonly string[] } | null
   prepareRequest(request: RequestContext): RequestContext
+  fixedDispatchCurrent(request: RequestContext, applied: AppliedRouteDecision): boolean
   requestStarted(request: RequestContext): void
   noteXhrAudioRange(
     request: RequestContext,

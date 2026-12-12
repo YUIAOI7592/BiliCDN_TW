@@ -41,6 +41,7 @@ function createSummaryHookPrimitives() {
   } satisfies PlayurlPort
   const routes = {
     prepareRequest: requestDispatch(),
+    fixedDispatchCurrent: () => false,
     policyRevision: () => 0,
     isCatalogOnly: () => strict,
     isBilibiliMedia: () => false,

@@ -1,4 +1,5 @@
 import { storedHost } from './stored-host.ts'
+import { lastNetworkFailure } from '../domain/connection-policy.ts'
 import {
   addEvidenceSample,
   emptyEvidence,
@@ -338,6 +339,26 @@ export class EvidenceStore implements EvidencePort, CurrentCircuitControlReader 
     commitId: string,
     valid: () => boolean,
   ): Promise<CircuitDowngradeResult> {
+    return this.#transition(host, kind, stamp, commitId, valid, 'downgrade')
+  }
+
+  async tryReconnect(
+    host: string,
+    kind: MediaKind,
+    stamp: CircuitControlStamp,
+    valid: () => boolean,
+  ): Promise<CircuitDowngradeResult> {
+    return this.#transition(host, kind, stamp, this.ids?.next('commit') ?? '', valid, 'reconnect')
+  }
+
+  async #transition(
+    host: string,
+    kind: MediaKind,
+    stamp: CircuitControlStamp,
+    commitId: string,
+    valid: () => boolean,
+    operation: 'reconnect' | 'downgrade',
+  ): Promise<CircuitDowngradeResult> {
     if (this.#downgrades.has(stamp)) return this.#result('duplicate', host, kind)
     this.#downgrades.add(stamp)
     try {
@@ -349,10 +370,13 @@ export class EvidenceStore implements EvidencePort, CurrentCircuitControlReader 
         if (!sameCircuitStamp(stamp, this.control(host, kind).stamp))
           return this.#result('stale', host, kind)
         const prior = this.get(host, kind)!
+        const reconnect = operation === 'reconnect',
+          now = this.now()
         if (
+          (reconnect
+            ? lastNetworkFailure(prior, now) === null
+            : prior.circuitLevel <= 0 || prior.circuitUntil > now) ||
           !valid() ||
-          prior.circuitLevel <= 0 ||
-          prior.circuitUntil > this.now() ||
           !identifier(commitId)
         )
           return this.#result('invalid', host, kind)
@@ -360,8 +384,8 @@ export class EvidenceStore implements EvidencePort, CurrentCircuitControlReader 
           rotate = old.revision === Number.MAX_SAFE_INTEGER
         const updated = {
           ...prior,
-          circuitLevel: prior.circuitLevel - 1,
-          circuitUntil: 0,
+          circuitLevel: reconnect ? prior.circuitLevel : prior.circuitLevel - 1,
+          circuitUntil: reconnect ? now : 0,
           updatedAt: this.now(),
           circuitControl: {
             recordId: rotate ? this.ids.next('circuit') : old.recordId,
@@ -369,6 +393,7 @@ export class EvidenceStore implements EvidencePort, CurrentCircuitControlReader 
             lastCommitId: commitId,
           },
         }
+        if (reconnect && !valid()) return this.#result('invalid', host, kind)
         const saved = this.#save(this.#updatedPayload(latest, updated))
         return {
           ...this.#result(saved.confirmed ? 'committed' : 'unconfirmed', host, kind),

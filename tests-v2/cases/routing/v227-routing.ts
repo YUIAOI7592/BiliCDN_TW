@@ -147,15 +147,15 @@ test('V227 routing: provisional inadequacy reselects only when a recent adequate
   )
 })
 test('V227 routing: legal fixed selection precedes fresh evidence and black restriction still wins', () => {
-  const f = input(5, 20, {
-    fixedHost: original.host,
-    current: { type: 'catalog-generated', host: catalog.host },
+  const f = input(20, 5, {
+    fixedHost: catalog.host,
+    current: { type: 'root-original', host: original.host },
     boundary: 'request',
   })
-  assert.equal(chooseRoute(f, clock, decisionId('fixed')).host, original.host)
+  assert.equal(chooseRoute(f, clock, decisionId('fixed')).host, catalog.host)
   const blocked = {
     ...f,
-    restrictions: { ...f.restrictions, blackHosts: new Set([original.host]) },
+    restrictions: { ...f.restrictions, blackHosts: new Set([catalog.host]) },
   }
-  assert.equal(chooseRoute(blocked, clock, decisionId('blocked-fixed')).host, catalog.host)
+  assert.equal(chooseRoute(blocked, clock, decisionId('blocked-fixed')).action, 'block')
 })

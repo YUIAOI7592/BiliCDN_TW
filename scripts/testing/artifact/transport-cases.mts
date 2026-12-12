@@ -26,6 +26,7 @@ async function captureRetry(
   reuse: boolean,
   synthetic = false,
   registration: 'before' | 'after' | 'cached-after' = 'before',
+  fixed = false,
 ) {
   const page = new ArtifactPage()
   let release!: () => void
@@ -48,8 +49,10 @@ async function captureRetry(
       return await request(name, callback)
     }
     const nativeAdd = page.xhr().addEventListener
-    const url = setup(page, artifact)
-    await acceptManifest(page, url)
+    const url = setup(page, artifact, fixed)
+    await acceptManifest(page, url, fixed)
+    // Seek-originated Auto transfers retain the website's immediate dispatch.
+    if (!fixed) page.video.seeking = true
     const xhr = page.xhr()
     const retry = reuse ? xhr : page.xhr()
     if (!reuse) openMedia(retry, url, 3000)
@@ -72,12 +75,13 @@ async function captureRetry(
     xhr.send()
     if (synthetic) xhr.dispatchEvent(new PageEvent('timeout'))
     else xhr.expire()
+    page.video.seeking = false
     assert.equal(captured, 1)
     assert.deepEqual(
       page.wire.map((row) => [row.method, new URL(row.url).hostname, row.range, row.timeout]),
       [
         ['GET', first, range, 10],
-        ['GET', synthetic ? first : alternative, range, 3000],
+        ['GET', synthetic || fixed ? first : alternative, range, 3000],
       ],
       'two website sends must retain Range and timeout at the native boundary',
     )
@@ -87,15 +91,21 @@ async function captureRetry(
       0,
       'no timeout has been persisted while the evidence lock is held',
     )
-    assert.equal(evidenceLocks, synthetic ? 0 : 1)
+    assert.equal(evidenceLocks, 0, 'a network failure alone does not start a persistent write')
+    const body = 'b'.repeat(65_536)
+    await page.clock.advance(20)
+    retry.receiveHeaders(206, { 'Content-Range': 'bytes 65536-131071/262144' })
+    await page.clock.advance(50)
+    retry.finish(body)
+    await setImmediate()
+    assert.equal(evidenceLocks, 1)
+    assert.equal(timeoutCount(page), 0)
     release()
     await setImmediate()
-    assert.equal(timeoutCount(page), synthetic ? 0 : 1)
-    const body = 'b'.repeat(65_536)
-    retry.complete(body, 206)
+    assert.equal(timeoutCount(page), synthetic || fixed ? 0 : 1)
     assert.equal(retry.status, 206)
     assert.equal(retry.responseText, body)
-    assert.equal(new URL(retry.responseURL).hostname, synthetic ? first : alternative)
+    assert.equal(new URL(retry.responseURL).hostname, synthetic || fixed ? first : alternative)
     assert.equal(page.wire.length, 2)
   } finally {
     release()
@@ -311,8 +321,12 @@ export const transportCases: ArtifactCase[] = [
     run: (artifact: Artifact) => captureRetry(artifact, reuse),
   })),
   {
-    name: 'F1 synthetic timeout preserves the fixed A route',
+    name: 'F1 synthetic timeout preserves the Auto A route',
     run: (artifact) => captureRetry(artifact, true, true),
+  },
+  {
+    name: 'F1 strict fixed A keeps a preopened XHR on A after a native timeout',
+    run: (artifact) => captureRetry(artifact, false, false, 'before', true),
   },
   ...[true, false].map((reuse) => ({
     name: 'F1 capture after open, ' + (reuse ? 'reused' : 'preopened') + ' XHR retries B',

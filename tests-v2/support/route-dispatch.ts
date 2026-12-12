@@ -54,7 +54,7 @@ export function start(
 export async function finish(
   f: ReturnType<typeof fixture>,
   work: ReturnType<typeof start>,
-  failure = false,
+  failure: boolean | 'http-5xx' = false,
 ) {
   f.clock.advance(100)
   const r = work.request
@@ -68,15 +68,15 @@ export async function finish(
     routeType: r.routeType,
     originalHost: r.originalHost,
     targetHost: r.targetHost,
-    finalHost: failure ? null : r.targetHost,
+    finalHost: failure === true ? null : r.targetHost,
     streamKey: work.applied.streamKey,
-    status: failure ? 0 : 206,
+    status: failure === 'http-5xx' ? 503 : failure ? 0 : 206,
     bytes: failure ? 0 : 131072,
     ttfbMs: failure ? null : 10,
     elapsedMs: f.clock.now() - r.startedAt,
     completedAt: f.clock.now(),
     outcome: failure ? 'failure' : 'success',
-    ...(failure ? { failureKind: 'network' as const } : {}),
+    ...(failure ? { failureKind: failure === true ? ('network' as const) : failure } : {}),
   }
   await f.routes.observe(observation)
 }

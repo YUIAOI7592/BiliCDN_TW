@@ -99,6 +99,200 @@ async function createPriorityRound(t: TestContext, storage = new SharedEvidenceS
   return { ...f, scope, hosts, status, calls, meta, controller, readControl }
 }
 
+function slowStatus(status: MeasurementStatus, playableBufferSec = 12): MeasurementStatus {
+  return { ...status, stableProgressTicks: 5, stableProgressMs: 5000, playableBufferSec }
+}
+
+test('V231 measurement: a buffer read withdrawing the selected route prevents the slow probe', async (t) => {
+  const f = await createPriorityRound(t)
+  f.routes.slowChallengeNeeded = () => true
+  let withdrew = false
+  f.controller().tick({
+    ...slowStatus(f.status),
+    playbackCurrent: () => {
+      if (f.clock.pendingCount && !withdrew) {
+        withdrew = true
+        f.routes.invalidateForUserSetting()
+      }
+      return true
+    },
+  })
+  await nextTurn()
+  assert.equal(withdrew, true)
+  assert.deepEqual(f.calls, [])
+  assert.equal(f.clock.pendingCount, 0)
+})
+
+test('V231 measurement: slow playback uses at most two shared candidates and consumes health cooldown', async (t) => {
+  const f = await createPriorityRound(t)
+  f.routes.slowChallengeNeeded = () => true
+  const controller = f.controller()
+  for (const status of [
+    slowStatus(f.status, 11.99),
+    { ...slowStatus(f.status), stableProgressTicks: 4 },
+    { ...slowStatus(f.status), stableProgressMs: 4999 },
+    { ...slowStatus(f.status), visible: false },
+  ]) {
+    controller.tick(status)
+    await nextTurn()
+    assert.deepEqual(f.calls, [])
+  }
+  controller.tick(slowStatus(f.status))
+  await nextTurn()
+  assert.equal(f.calls.length, 2)
+  assert.equal(new Set(f.calls).size, 2)
+  f.controller().tick(f.status)
+  await nextTurn()
+  assert.equal(f.calls.length, 2)
+  assert.equal(f.clock.pendingCount, 0)
+})
+
+test('V231 measurement: stop slow exploration when capacity is sufficient or buffer falls below ten', async (t) => {
+  const f = await createPriorityRound(t)
+  let needed = true
+  f.routes.slowChallengeNeeded = () => needed
+  const controller = f.controller(() => {
+    needed = false
+  })
+  controller.tick(slowStatus(f.status))
+  await nextTurn()
+  assert.equal(f.calls.length, 1)
+  needed = true
+  f.clock.advance(600_000)
+  const waiting = Promise.withResolvers<void>()
+  const pending = f.controller(() => waiting.promise)
+  pending.tick(slowStatus(f.status))
+  await nextTurn()
+  assert.equal(f.calls.length, 2)
+  pending.tick(slowStatus(f.status, 10))
+  assert.equal(pending.snapshot().state, 'running')
+  pending.tick(slowStatus(f.status, 9.99))
+  assert.equal(pending.snapshot().state, 'cancelled')
+  waiting.resolve()
+  await nextTurn()
+  assert.equal(f.calls.length, 2)
+  assert.equal(f.clock.pendingCount, 0)
+})
+
+test('V231 measurement: slow challenges fail closed without an exclusive shared lock', async (t) => {
+  class LocalOnly extends SharedEvidenceStorage {
+    override async withLock<T>(
+      name: string,
+      task: (lock?: StorageLock) => Promise<T> | T,
+    ): Promise<T> {
+      if (name === 'measurement') return task()
+      return super.withLock(name, task)
+    }
+  }
+  const f = await createPriorityRound(t, new LocalOnly())
+  f.routes.slowChallengeNeeded = () => true
+  f.controller().tick(slowStatus(f.status))
+  await nextTurn()
+  assert.deepEqual(f.calls, [])
+  assert.equal(f.meta.get().lastChallengeAt, 0)
+})
+
+function connectionResponse(): RangeProbeResult {
+  return {
+    bytes: 16384,
+    receivedBytes: 16384,
+    payloadValid: true,
+    elapsedMs: 100,
+    ttfbMs: 10,
+    status: 206,
+    directRange: true,
+    reason: 'complete',
+    range: { startByte: 0, endByte: 16383, totalBytes: 65536 },
+  }
+}
+
+async function connectionFixture(t: TestContext) {
+  const f = await createPriorityRound(t)
+  const inputs: RangeProbeInput[] = []
+  const outcome = Promise.withResolvers<RangeProbeResult>()
+  const stats = { accepted: 0, attempts: 0 }
+  const host = f.hosts[0]!
+  f.routes.networkProtected = (kind) => kind === 'video'
+  f.routes.networkProbe = () => {
+    stats.attempts++
+    return {
+      url: 'https://' + host + '/video.m4s',
+      host,
+      isCurrent: () => true,
+      accept: async (valid) => {
+        assert.equal(valid(), true)
+        stats.accepted++
+        return true
+      },
+    }
+  }
+  const controller = f.scope.own(
+    new MeasurementController(
+      f.routes,
+      f.meta,
+      {
+        read: async (input) => {
+          inputs.push(input)
+          return outcome.promise
+        },
+      },
+      f.clock.now,
+      f.clock,
+      undefined,
+      undefined,
+      f.settings,
+      f.clock.monotonicNow,
+    ),
+  )
+  return { f, controller, host, stats, inputs, outcome }
+}
+
+test('V231 measurement: one direct complete 16 KiB reconnect has priority and no speed or health writes', async (t) => {
+  const { f, controller, host, stats, inputs, outcome } = await connectionFixture(t)
+  const before = f.evidence.get(host, 'video')
+  controller.tick({ ...f.status, visible: false })
+  assert.equal(stats.attempts, 0)
+  controller.tick(f.status)
+  controller.tick(f.status)
+  await nextTurn()
+  assert.equal(stats.attempts, 1)
+  assert.equal(inputs.length, 1)
+  assert.equal(inputs[0]!.limit, 16384)
+  outcome.resolve(connectionResponse())
+  await nextTurn()
+  assert.equal(stats.accepted, 1)
+  assert.equal(controller.snapshot().reason, 'connection-restored')
+  assert.deepEqual(f.evidence.get(host, 'video'), before)
+  assert.equal(f.storage.get(MEASUREMENT_META_KEY, null), null)
+  assert.equal(f.clock.pendingCount, 0)
+})
+
+for (const [reason, patch] of Object.entries({
+  'invalid range': { range: null },
+  'short body': { receivedBytes: 16383, bytes: 16383 },
+  'cross host': { directRange: false },
+  'non-partial status': { status: 200 },
+  timeout: {},
+  'owner revoked': {},
+} satisfies Record<string, Partial<RangeProbeResult>>))
+  test('V231 measurement: reconnect rejects ' + reason, async (t) => {
+    const { f, controller, stats, inputs, outcome } = await connectionFixture(t)
+    let current = true
+    controller.tick({ ...f.status, playbackCurrent: () => current })
+    assert.equal(inputs.length, 1)
+    if (reason === 'timeout') {
+      f.clock.advance(1999)
+      assert.equal(inputs[0]!.signal.aborted, false)
+      f.clock.advance(1)
+      assert.equal(inputs[0]!.signal.aborted, true)
+    }
+    if (reason === 'owner revoked') current = false
+    outcome.resolve({ ...connectionResponse(), ...patch })
+    await nextTurn()
+    assert.equal(stats.accepted, 0)
+    assert.equal(f.clock.pendingCount, 0)
+  })
+
 test('V2213 health controller: all three sequential candidates acquire distinct shared claims once', async (t) => {
   const f = await createPriorityRound(t),
     controller = f.controller()

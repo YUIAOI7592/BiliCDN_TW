@@ -1,4 +1,12 @@
 import { RetryEvidence } from './retry-evidence.ts'
+import { ConnectionRecovery } from './connection-recovery.ts'
+import {
+  correlatedFailure,
+  lastNetworkFailure,
+  networkFailure,
+} from '../../domain/connection-policy.ts'
+import { type NetworkProbe } from './route-contracts.ts'
+import { SlowTransfers } from './slow-transfers.ts'
 import { RequestOwnership } from './request-ownership.ts'
 import { AudioRangeHistory } from './audio-range-history.ts'
 import { PendingXhrTimeouts } from './pending-xhr-timeouts.ts'
@@ -35,7 +43,12 @@ import {
   addEvidenceSample,
   emptyEvidence,
 } from '../../domain/evidence.ts'
-import { EARLY_RETRY_HEADROOM } from '../../domain/route-capacity.ts'
+import {
+  adequateCapacity,
+  EARLY_RETRY_HEADROOM,
+  improvesSlowRoute,
+  recentCapacity,
+} from '../../domain/route-capacity.ts'
 import { startupCapacityPool, startupSelection } from '../../domain/startup-policy.ts'
 import {
   isKnownPcdnHost,
@@ -109,6 +122,7 @@ import { type RuntimeIdPort } from '../../platform/runtime-id-port.ts'
 
 export class RouteCoordinator implements RouteCoordinatorPort {
   #circuits = new CircuitObservations()
+  #connection = new ConnectionRecovery()
   #ownership = new RequestOwnership()
   #policyRevision = 0
   #routeSerial = 0
@@ -148,6 +162,7 @@ export class RouteCoordinator implements RouteCoordinatorPort {
   #retryPermits = new RetryPermitState()
   #pendingXhrTimeouts = new PendingXhrTimeouts()
   #audioRanges = new AudioRangeHistory()
+  #slow = new SlowTransfers()
 
   constructor(
     private readonly clock: Clock,
@@ -165,6 +180,8 @@ export class RouteCoordinator implements RouteCoordinatorPort {
   }
 
   resetEpoch(): void {
+    this.#connection.reset(true)
+    this.#slow.reset()
     this.#audioRanges.reset()
     this.#circuits.reset('content-changed')
     this.#retryEvidence.reset()
@@ -194,6 +211,8 @@ export class RouteCoordinator implements RouteCoordinatorPort {
     this.#fallbacks.clear()
   }
   invalidateForUserSetting(): void {
+    this.#connection.reset(false)
+    this.#slow.reset()
     this.#audioRanges.reset()
     this.#circuits.invalidate('policy-changed')
     this.#playbackFacts = null
@@ -213,7 +232,22 @@ export class RouteCoordinator implements RouteCoordinatorPort {
     return this.#policyRevision
   }
   isCatalogOnly(): boolean {
-    return !this.settings.get().considerNativeSources
+    const settings = this.settings.get()
+    return !!settings.fixedHost || !settings.considerNativeSources
+  }
+
+  fixedDispatchCurrent(request: RequestContext, applied: AppliedRouteDecision): boolean {
+    const { context, decision } = applied
+    if (!this.#decisionAllowed(decision, context, request.kind)) return false
+    const state = this.session.get()
+    return (
+      request.routePolicyRevision === this.#policyRevision &&
+      request.generation === state.generation &&
+      request.epoch === state.epoch &&
+      (!context || this.vault.isCurrentIdentity(context)) &&
+      request.targetHost === decision.host &&
+      request.targetHost === this.settings.get().fixedHost
+    )
   }
 
   prepareRequest(request: RequestContext): RequestContext {
@@ -274,6 +308,32 @@ export class RouteCoordinator implements RouteCoordinatorPort {
     if (request.kind === 'video' && !this.#firstVideoAt) this.#firstVideoAt = request.startedAt
     const key = request.kind ?? 'unknown'
     this.#requested.set(key, stamped)
+    if (stamped.kind && stamped.representation) {
+      const outage = this.#connection.current(stamped.kind)
+      const identity = this.vault.identity(stamped.representation)
+      if (
+        outage &&
+        identity &&
+        identity !== outage.identity &&
+        identity.authorityRevision === stamped.authorityRevision &&
+        this.vault.isCurrentIdentity(identity)
+      ) {
+        // Keep the schedule and attempt count, but revoke the previous in-flight selection.
+        this.#connection.retarget(identity)
+      }
+    }
+    if (stamped.kind === 'video') {
+      const plan = stamped.representation ? this.#plans.get(stamped.representation) : null
+      this.#slow.started(
+        stamped,
+        current,
+        plan?.reason === 'slow-alternative' &&
+          plan.id === stamped.decisionId &&
+          current?.targetHost !== stamped.targetHost
+          ? this.#circuitTick()
+          : null,
+      )
+    }
     if (stamped.kind === 'audio') {
       const identity = stamped.representation ? this.vault.identity(stamped.representation) : null
       this.#audioRanges.started(stamped, identity)
@@ -369,6 +429,7 @@ export class RouteCoordinator implements RouteCoordinatorPort {
             owned.routeRevision === this.#planRevisions.get(request.representation!))))
     return (
       currentOwner &&
+      !this.networkProtected('video') &&
       settings.earlyRetryEnabled &&
       !settings.disabled &&
       !state.disabled &&
@@ -569,7 +630,10 @@ export class RouteCoordinator implements RouteCoordinatorPort {
 
   observePlaybackRate(rate: number): void {
     const next = Number.isFinite(rate) && rate > 0 ? rate : 2
-    if (next !== this.#effectiveRate) this.#circuits.invalidate('rate-changed')
+    if (next !== this.#effectiveRate) {
+      this.#slow.invalidate()
+      this.#circuits.invalidate('rate-changed')
+    }
     this.#effectiveRate = next
   }
   playbackRate(): number {
@@ -708,6 +772,7 @@ export class RouteCoordinator implements RouteCoordinatorPort {
     )
       this.#playbackRevision = revision
     if (!facts) {
+      this.#slow.invalidate()
       this.#circuits.playbackActive(false)
       return
     }
@@ -743,8 +808,10 @@ export class RouteCoordinator implements RouteCoordinatorPort {
       !Number.isSafeInteger(facts.playbackRevision) ||
       facts.playbackRevision < this.#playbackRevision ||
       observation !== this.#playbackObservation
-    )
+    ) {
+      if (observation === this.#playbackObservation) this.#slow.invalidate()
       return
+    }
     this.#circuits.playbackActive(true)
     this.#playbackFacts = Object.freeze({
       generation: facts.generation,
@@ -761,6 +828,7 @@ export class RouteCoordinator implements RouteCoordinatorPort {
       playbackRevision: facts.playbackRevision,
     })
     this.#playbackRevision = facts.playbackRevision
+    this.#slow.playback(this.#playbackFacts)
   }
 
   completionBudget(
@@ -846,7 +914,7 @@ export class RouteCoordinator implements RouteCoordinatorPort {
     const candidates: StartupCandidate[] = []
     for (const candidate of startupCandidates({
       clock: this.clock,
-      evidence: this.evidence,
+      evidence: { get: (host, kind) => this.#capacityEvidence(host, kind) },
       policy: this.#policyReader(),
       context,
       parsed,
@@ -857,7 +925,7 @@ export class RouteCoordinator implements RouteCoordinatorPort {
       candidates.push(candidate)
     const now = this.clock.now()
     const ranked = candidates.map((candidate, index) => {
-      const metrics = evidenceMetrics(this.evidence.get(candidate.host, context.kind), now)
+      const metrics = evidenceMetrics(this.#capacityEvidence(candidate.host, context.kind), now)
       return {
         candidate,
         candidateOrder: index,
@@ -906,7 +974,7 @@ export class RouteCoordinator implements RouteCoordinatorPort {
     const revision = this.#policyRevision
     const current = () => this.#startupCandidateCurrent(candidate, revision)
     if (!current()) return null
-    const prior = this.evidence.get(candidate.host, candidate.context.kind)
+    const prior = this.#capacityEvidence(candidate.host, candidate.context.kind)
     const metrics = evidenceMetrics(
       sample
         ? addEvidenceSample(
@@ -1648,6 +1716,7 @@ export class RouteCoordinator implements RouteCoordinatorPort {
         : this.#catalogOnly(playbackDemand, parsed.host, kind, url)
     }
     if (!decision || decision.action !== 'rewrite' || !allowed(decision)) {
+      if (context) this.#checkIsolation(context)
       return blocked('catalog-unavailable')
     }
     const target = replaceUrlHost(url, decision.host)
@@ -1668,10 +1737,7 @@ export class RouteCoordinator implements RouteCoordinatorPort {
 
   previewCatalogOutput(urls: readonly string[], kind: MediaKind) {
     const fixed = this.settings.get().fixedHost
-    const hosts =
-      fixed && isCatalogHost(fixed)
-        ? [fixed, ...TRUSTED_CATALOG.filter((host) => host !== fixed)]
-        : TRUSTED_CATALOG
+    const hosts = fixed && isCatalogHost(fixed) ? [fixed] : TRUSTED_CATALOG
     for (const source of urls) {
       const parsed = parseMediaUrl(source)
       if (
@@ -2065,6 +2131,231 @@ export class RouteCoordinator implements RouteCoordinatorPort {
     )
   }
 
+  #capacityEvidence(host: string, kind: MediaKind) {
+    const row = this.evidence.get(host, kind),
+      since = this.#connection.capacityCutoff(kind)
+    if (!row || since === undefined) return row
+    return { ...row, samples: row.samples.filter((sample) => sample.at > since) }
+  }
+
+  noteConnectivity(online: boolean): void {
+    this.#connection.noteConnectivity(online)
+    if (!online) for (const kind of ['video', 'audio'] as const) this.networkStalled(kind)
+  }
+  networkProtected(kind: MediaKind): boolean {
+    const outage = this.#connection.current(kind)
+    return !!outage && this.vault.isCurrentIdentity(outage.identity)
+  }
+  networkRestored(kind: MediaKind): boolean {
+    const identity = this.#connection.restored(kind)
+    return (
+      !!identity &&
+      this.vault.isCurrentIdentity(identity) &&
+      this.#requested.get(kind)?.representation === identity.representation
+    )
+  }
+  networkStalled(kind: MediaKind): void {
+    const pending = this.#connection.waiting(kind, this.#circuitTick())
+    if (pending) this.#protect(pending.identity)
+  }
+  retryConnection(): void {
+    const tick = this.#circuitTick()
+    if (tick !== null) this.#connection.retry(tick)
+  }
+  startupDisconnected(context: RouteIdentity): void {
+    if (this.#startupExhausted.has(context.representation)) this.#protect(context)
+  }
+  #protect(identity: RouteIdentity): void {
+    const tick = this.#circuitTick()
+    if (
+      tick === null ||
+      this.session.get().disabled ||
+      this.settings.get().disabled ||
+      !this.vault.isCurrentIdentity(identity)
+    )
+      return
+    this.#connection.protect(identity, tick, this.#ownership.dispatchSequence, this.clock.now())
+    if (identity.kind === 'video') {
+      this.#retryPermits.clear()
+      this.#retryEvidence.reset()
+      this.#pendingXhrTimeouts.clear()
+      this.#slow.reset()
+    }
+  }
+
+  // Probe-only admission. Normal player requests always go through the full restrictions.
+  #probeChoices(context: RouteIdentity) {
+    const kind = context.kind,
+      rep = context.representation
+    const source = this.isCatalogOnly() ? this.#catalogSource(context) : this.vault.rootUrl(rep)
+    const parsed = source && parseMediaUrl(source)
+    if (
+      !source ||
+      !parsed ||
+      !parsed.replaceable ||
+      this.vault.source(rep) !== 'trusted-api' ||
+      this.#hostLockedStreams.has(mediaIdentity(source) ?? '') ||
+      !this.vault.isCurrentIdentity(context)
+    )
+      return []
+    const policy = this.#policyReader()
+    const pool = [
+      ...startupCandidates({
+        clock: this.clock,
+        evidence: this.evidence,
+        context,
+        parsed,
+        source,
+        catalogCursor: 0,
+        limit: TRUSTED_CATALOG.length + 2,
+        policy: {
+          ...policy,
+          hardRestriction: (host, k) => {
+            const reason = policy.hardRestriction(host, k)
+            return reason === 'circuit-open' ? null : reason
+          },
+        },
+      }),
+    ]
+    const native = this.vault.candidates(rep, policy.unlockedNative(rep)).native
+    const permitted = pool.filter(
+      (c) =>
+        c.type !== 'native-signed' ||
+        native.some(
+          (n) =>
+            n.activelyExplorable &&
+            n.host === c.host &&
+            this.vault.resolve(n.handle, context) === c.url,
+        ),
+    )
+    const open = permitted.filter((c) => !this.#hardRestriction(c.host, kind))
+    if (open.length) return open
+    // No legal ordinary route may be bypassed, even if it isn't actively explorable.
+    const normal = this.#choose(
+      context,
+      this.#demandFor(rep, kind),
+      'request',
+      null,
+      source,
+      undefined,
+      null,
+      undefined,
+      { preview: true },
+    )
+    if (normal.action !== 'block') return []
+    const now = this.clock.now(),
+      peers = this.evidence.list(kind)
+    return permitted.filter((c) => {
+      const row = this.evidence.get(c.host, kind),
+        control = this.evidence.control(c.host, kind)
+      return (
+        row &&
+        control.synchronized &&
+        control.stamp &&
+        this.#hardRestriction(c.host, kind) === 'circuit-open' &&
+        lastNetworkFailure(row, now) !== null &&
+        (correlatedFailure(row, peers, now) || this.#connection.current(kind)?.offline)
+      )
+    })
+  }
+
+  #checkIsolation(context: RouteIdentity): void {
+    if (this.networkProtected(context.kind)) return
+    if (
+      !this.evidence
+        .list(context.kind)
+        .some((row) => lastNetworkFailure(row, this.clock.now()) !== null)
+    )
+      return
+    const choices = this.#probeChoices(context)
+    if (
+      choices.length &&
+      choices.every((c) => this.#hardRestriction(c.host, context.kind) === 'circuit-open')
+    )
+      this.#protect(context)
+  }
+  networkProbe(): NetworkProbe | null {
+    const tick = this.#circuitTick()
+    for (const [kind, outage] of this.#connection.outages()) {
+      if (this.#connection.delay(outage, tick) !== 0) continue
+      const context = outage.identity,
+        revision = this.#policyRevision
+      const choices = this.#probeChoices(context)
+      const selected = choices[outage.attempts % choices.length]
+      if (!selected) continue
+      const { host, url } = selected,
+        isolated = this.#hardRestriction(host, kind) === 'circuit-open'
+      const stamp = isolated ? this.evidence.control(host, kind).stamp : null
+      if (isolated && !stamp) continue
+      const current = () =>
+        this.#connection.current(kind) === outage &&
+        outage.identity === context &&
+        !this.session.get().disabled &&
+        !this.settings.get().disabled &&
+        this.vault.isCurrentIdentity(context) &&
+        revision === this.#policyRevision
+      const eligible = () =>
+        current() &&
+        this.#probeChoices(context).some(
+          (c) => c.host === host && c.url === url && c.type === selected.type,
+        ) &&
+        current()
+      if (!eligible()) continue
+      const attempt = ++outage.attempts
+      outage.expedited = false
+      let used = false
+      const isCurrent = () =>
+        outage.attempts === attempt &&
+        eligible() &&
+        (stamp
+          ? sameCircuitStamp(stamp, this.evidence.control(host, kind).stamp)
+          : !this.#hardRestriction(host, kind)) &&
+        current()
+      return Object.freeze({
+        host,
+        url,
+        isCurrent,
+        accept: async (valid: () => boolean) => {
+          if (used) return false
+          used = true
+          if (!valid() || !isCurrent()) return false
+          if (stamp) {
+            const result = await this.evidence.tryReconnect?.(
+              host,
+              kind,
+              stamp,
+              () => valid() && isCurrent(),
+            )
+            if (result?.status !== 'committed') return false
+          }
+          if (
+            !valid() ||
+            outage.attempts !== attempt ||
+            !eligible() ||
+            this.#hardRestriction(host, kind) ||
+            !current()
+          )
+            return false
+          const source = this.isCatalogOnly()
+            ? this.#catalogSource(context)
+            : this.vault.rootUrl(context.representation)
+          if (!source || !current()) return false
+          const decision = this.commitStartupChoice(source, selected, 'connection-restored')
+          if (
+            !decision ||
+            !current() ||
+            !this.#decisionAllowed(decision, context, kind) ||
+            this.#plans.get(context.representation) !== decision
+          )
+            return false
+          this.#connection.restore(context, this.#ownership.dispatchSequence)
+          return true
+        },
+      })
+    }
+    return null
+  }
+
   async observe(observation: TransportObservation): Promise<void> {
     const receipt = this.#ownership.beginObservation(observation)
     if (!receipt) return
@@ -2166,7 +2457,27 @@ export class RouteCoordinator implements RouteCoordinatorPort {
         )
         return
       }
+      const owner = observation.request && this.#ownership.owner(observation.request)
+      const sequence = owner?.dispatchSequence
+      const context = representation && this.vault.identity(representation)
+      const { host, kind, sample } = result
+      const connection = this.#connection
+      const expired = () => connection.expired(kind, sequence)
+      const direct = host === observation.targetHost && observation.trustedTerminal !== false
+      const pending = connection.waiting(kind, terminalTick)
+      if (result.type === 'success' && expired()) return
       if (result.type === 'failure') {
+        if (
+          networkFailure(sample.failureKind) &&
+          (!direct ||
+            expired() ||
+            (sample.failureKind === 'timeout' &&
+              observation.timingBasis === 'xhr-terminal' &&
+              ((kind === 'video' && !observation.nativeXhrTimeout) ||
+                sequence === undefined ||
+                terminalTick === null)))
+        )
+          return
         if (
           observation.nativeXhrTimeout === true &&
           observation.status === 0 &&
@@ -2178,20 +2489,133 @@ export class RouteCoordinator implements RouteCoordinatorPort {
         )
           this.#notePendingXhrTimeout(observation, receipt, result.host, terminalTick)
         releaseFailure = this.#circuits.failure(result.host, result.kind)
+        if (networkFailure(sample.failureKind)) {
+          if (!context || !controlsCurrent()) return
+          if (this.networkProtected(kind)) return
+          if (pending && pending.host === host) return
+          const demand = this.#demandFor(context.representation, kind)
+          if (
+            !connection.online ||
+            this.settings.get().fixedHost ||
+            pending ||
+            this.#choose(
+              context,
+              demand,
+              'verified-failure',
+              host,
+              undefined,
+              undefined,
+              null,
+              undefined,
+              { preview: true },
+            ).action === 'block'
+          ) {
+            if (controlsCurrent()) this.#protect(context)
+            return
+          }
+          if (!controlsCurrent()) return
+          const revision = this.#policyRevision
+          if (terminalTick !== null)
+            connection.defer({
+              identity: context,
+              host,
+              started: terminalTick,
+              through: this.#ownership.dispatchSequence,
+              receipt,
+              sample,
+              valid: () =>
+                valid() &&
+                catalogObserved() &&
+                revision === this.#policyRevision &&
+                this.vault.isCurrentIdentity(context),
+            })
+          this.recover(
+            context.representation,
+            demand,
+            'verified-failure',
+            host,
+            observation.request?.expectedBytes ?? null,
+            observation.request?.timingBasis,
+          )
+          return
+        }
+        if (pending?.host === host) connection.discard(pending)
       }
+      const delivered =
+        result.type === 'success' &&
+        direct &&
+        observation.status >= 200 &&
+        observation.status < 300 &&
+        sequence !== undefined &&
+        observation.responseUrlMatchesRequest !== false &&
+        observation.speedEligible !== false &&
+        observation.bytes > 0 &&
+        observation.elapsedMs > 0
+      const qualifies = delivered && circuitCreditEligible(observation, sample)
+      const outage = connection.current(kind)
+      if (
+        outage &&
+        result.type === 'success' &&
+        (sequence === undefined || sequence <= outage.through)
+      )
+        return
+      if (delivered && pending && host === pending.host && sequence > pending.through)
+        connection.discard(pending)
       const saved = await this.evidence.commit(
         result.host,
         result.kind,
         result.sample,
         receipt,
-        () => valid() && catalogObserved(),
+        () =>
+          valid() &&
+          catalogObserved() &&
+          (result.type === 'failure' ||
+            (!expired() &&
+              (!outage || (connection.current(kind) === outage && controlsCurrent())))),
       )
       confirmed = saved.status === 'committed'
       this.#circuits.persisted(result.host, result.kind, confirmed)
       if (saved.status === 'unconfirmed') throw saved.error ?? Error('Evidence write unconfirmed')
+      if (delivered && context && controlsCurrent() && !expired()) {
+        if (
+          outage &&
+          connection.current(kind) === outage &&
+          sequence > outage.through &&
+          confirmed
+        ) {
+          connection.restore(context, this.#ownership.dispatchSequence)
+        }
+        if (qualifies && confirmed && !this.networkProtected(kind)) {
+          connection.capacityConfirmed(kind)
+          if (!outage) this.#recordSlowTransfer(observation, sample, terminalTick)
+          if (
+            pending &&
+            pending.host !== host &&
+            sequence > pending.through &&
+            connection.waiting(kind, this.#circuitTick()) === pending
+          ) {
+            const committed = await this.evidence.commit(
+              pending.host,
+              kind,
+              pending.sample,
+              pending.receipt,
+              () =>
+                controlsCurrent() &&
+                catalogObserved() &&
+                !this.#hardRestriction(pending.host, kind) &&
+                connection.waiting(kind, this.#circuitTick()) === pending,
+            )
+            connection.discard(pending)
+            if (committed.status === 'unconfirmed')
+              throw committed.error ?? Error('Evidence write unconfirmed')
+          }
+        }
+      }
       if (
         result.type === 'success' &&
         confirmed &&
+        !outage &&
+        !this.networkProtected(kind) &&
         circuitCreditEligible(observation, result.sample)
       )
         credit = {
@@ -2464,6 +2888,8 @@ export class RouteCoordinator implements RouteCoordinatorPort {
     )
     const selection = this.#ownership.selection
     return Object.freeze({
+      connection: this.#connection.status(this.#circuitTick()),
+      insufficient: !!session.representation && this.slowChallengeNeeded(session.representation),
       currentCapacity,
       circuits,
       selection: selectionSummary(
@@ -2523,7 +2949,7 @@ export class RouteCoordinator implements RouteCoordinatorPort {
       )
     }
     if (!current() || !this.#decisionAllowed(plan, identity, 'video')) return null
-    const evidence = this.evidence.get(plan.host, 'video'),
+    const evidence = this.#capacityEvidence(plan.host, 'video'),
       now = this.clock.now()
     const metrics = evidenceMetrics(evidence, now, this.#requested.get('video')?.timingBasis)
     const requestBytes = this.#requested.get('video')?.expectedBytes ?? null
@@ -2594,6 +3020,131 @@ export class RouteCoordinator implements RouteCoordinatorPort {
     })
   }
 
+  #recordSlowTransfer(
+    observation: TransportObservation,
+    sample: EvidenceSample,
+    terminalTick: number | null,
+  ): void {
+    const request = observation.request && this.#ownership.owner(observation.request)
+    if (
+      !request?.representation ||
+      request.kind !== 'video' ||
+      request.targetHost !== observation.finalHost ||
+      request.targetHost !== observation.targetHost ||
+      observation.responseUrlMatchesRequest !== true ||
+      observation.timingBasis === 'probe-reader' ||
+      observation.speedEligible === false ||
+      sample.throughputMbps === null ||
+      terminalTick === null ||
+      !this.#slowOwnerCurrent(request.representation, request.targetHost, 'record')
+    )
+      return
+    const demand = this.#demandFor(request.representation, 'video')
+    this.#slow.record(request, sample.throughputMbps < demand.requiredMbps, terminalTick)
+  }
+
+  #slowOwnerCurrent(
+    representation: RepresentationId,
+    host: string,
+    action: 'record' | 'challenge' | 'switch',
+  ): boolean {
+    const facts = this.#playbackFacts,
+      request = this.#requested.get('video')
+    if (
+      !facts ||
+      !request ||
+      facts.representation !== representation ||
+      request.representation !== representation ||
+      request.targetHost !== host ||
+      this.#ownership.selection?.phase !== 'confirmed' ||
+      this.#ownership.selection.revision !== facts.selectionRevision ||
+      this.networkProtected('video') ||
+      !this.#circuitOwnerCurrent(request)
+    )
+      return false
+    // Reading restrictions or the clock can reenter playback and revoke a slow streak.
+    const tick = this.#circuitTick()
+    return (
+      tick !== null &&
+      tick >= facts.sampledTick &&
+      tick - facts.sampledTick <= 2000 &&
+      this.#playbackFacts === facts &&
+      this.#requested.get('video') === request &&
+      this.#plans.get(representation)?.id === request.decisionId &&
+      facts.playbackRate === this.#effectiveRate &&
+      (action === 'record' || this.#slow.sustained(tick)) &&
+      (action !== 'switch' || this.#slow.pressured(tick))
+    )
+  }
+
+  slowChallengeNeeded(representation: RepresentationId): boolean {
+    if (!this.#slow.sustained(this.#circuitTick()) || this.settings.get().fixedHost) return false
+    const plan = this.#plans.get(representation),
+      context = this.#planIdentities.get(representation)
+    if (
+      !context ||
+      !plan?.host ||
+      plan.action === 'block' ||
+      !this.#slowOwnerCurrent(representation, plan.host, 'challenge')
+    )
+      return false
+    const input = this.#selectionPool(context, this.settings.get().catalogOverrides)
+    if (!input) return false
+    const ranking = rankRoutes(
+      {
+        ...input,
+        demand: this.#demandFor(representation, 'video'),
+        fixedHost: null,
+        current: null,
+        boundary: 'request',
+        failedHost: null,
+      },
+      this.clock.now(),
+    )
+    return (
+      ranking.some(
+        (row) => row.eligible && row.candidate.host === plan.host && recentCapacity(row),
+      ) &&
+      !ranking.some((row) => row.eligible && adequateCapacity(row)) &&
+      this.#plans.get(representation) === plan &&
+      this.#slowOwnerCurrent(representation, plan.host, 'challenge')
+    )
+  }
+
+  #selectionPool(
+    context: RouteIdentity,
+    overrides: Readonly<Record<string, boolean>>,
+    sourceUrl?: string,
+  ): Pick<RankRoutesInput, 'candidates' | 'evidenceFor' | 'restrictions'> | null {
+    const { disabledCatalogHosts, defaultUnavailableHosts } = catalogRestrictions(overrides)
+    const restriction = this.restrictions.snapshot(context.kind)
+    const unlocked = this.#unlockedNative.get(context.representation) ?? new Set<string>()
+    const routes = this.vault.candidates(context.representation, unlocked)
+    const root = this.isCatalogOnly()
+      ? (this.#catalogSource(context, sourceUrl) ?? '')
+      : (sourceUrl ?? this.vault.rootUrl(context.representation) ?? '')
+    if (this.isCatalogOnly() && !root) return null
+    const candidates = selectionCandidates(
+      context,
+      root,
+      routes,
+      this.vault,
+      () => this.isCatalogOnly(),
+      (url, host) => this.#incompatible(url, host),
+    )
+    return {
+      candidates,
+      evidenceFor: (host, kind) => this.#capacityEvidence(host, kind),
+      restrictions: {
+        disabledCatalogHosts,
+        defaultUnavailableHosts,
+        blackHosts: restriction.blackHosts,
+        deadHosts: restriction.deadHosts,
+        hostLocked: new Set(),
+      },
+    }
+  }
+
   #choose(
     context: RouteIdentity,
     demand: PlaybackDemand,
@@ -2613,24 +3164,8 @@ export class RouteCoordinator implements RouteCoordinatorPort {
     { preview = false, audioRange = false }: { preview?: boolean; audioRange?: boolean } = {},
   ): RouteDecision {
     const settings = this.settings.get()
-    const { disabledCatalogHosts, defaultUnavailableHosts } = catalogRestrictions(
-      settings.catalogOverrides,
-    )
-    const restriction = this.restrictions.snapshot(context.kind)
-    const unlocked = this.#unlockedNative.get(context.representation) ?? new Set<string>()
-    const routes = this.vault.candidates(context.representation, unlocked)
-    const root = this.isCatalogOnly()
-      ? (this.#catalogSource(context, sourceUrl) ?? '')
-      : (sourceUrl ?? this.vault.rootUrl(context.representation) ?? '')
-    if (this.isCatalogOnly() && !root) return this.#block('catalog-unreplaceable', null)
-    const candidates = selectionCandidates(
-      context,
-      root,
-      routes,
-      this.vault,
-      () => this.isCatalogOnly(),
-      (url, host) => this.#incompatible(url, host),
-    )
+    const pool = this.#selectionPool(context, settings.catalogOverrides, sourceUrl)
+    if (!pool) return this.#block('catalog-unreplaceable', null)
     const current = reuse ?? (preview ? undefined : this.#currentPlan(context.representation)),
       affinity = this.session.get().affinity
     const currentRoute =
@@ -2652,22 +3187,32 @@ export class RouteCoordinator implements RouteCoordinatorPort {
         playableBufferSec: null,
         sampledAt: this.clock.now(),
       },
-      candidates,
-      evidenceFor: (host, kind) => this.evidence.get(host, kind),
-      restrictions: {
-        disabledCatalogHosts,
-        defaultUnavailableHosts,
-        blackHosts: restriction.blackHosts,
-        deadHosts: restriction.deadHosts,
-        hostLocked: new Set(),
-      },
+      ...pool,
       demand,
       fixedHost: settings.fixedHost,
       current: currentRoute,
       boundary,
       failedHost,
     }
-    const ranking = rankRoutes(input, this.clock.now())
+    const ranked = rankRoutes(input, this.clock.now())
+    const automaticTick =
+      boundary === 'request' &&
+      context.kind === 'video' &&
+      !settings.fixedHost &&
+      !preview &&
+      currentRoute
+        ? this.#circuitTick()
+        : null
+    // Cooldown changes preference only. It must not block recovery or the sole legal route.
+    const ranking =
+      automaticTick !== null &&
+      ranked.some((row) => row.eligible && row.candidate.host === currentRoute?.host)
+        ? ranked.filter(
+            (row) =>
+              row.candidate.host === currentRoute?.host ||
+              !this.#slow.cooling(row.candidate.host, automaticTick),
+          )
+        : ranked
     const reusable =
       reuse &&
       this.#decisionAllowed(reuse, context, demand.kind) &&
@@ -2684,12 +3229,25 @@ export class RouteCoordinator implements RouteCoordinatorPort {
             this.#pendingXhrTimeouts.size
           ? this.#pendingXhrTimeoutHosts(context)
           : null
-    if (reusable && !pending?.has(reusable.host ?? '')) return reusable
-    const id = preview ? decisionId('output-preview') : this.#nextId()
-    const ordinary = reusable ?? chooseRoute(input, this.clock, id, ranking)
+    let improvement: RouteDecision | null = null
+    if (reusable && !pending?.has(reusable.host ?? '')) {
+      // XHR open() does not have the final Range. Decide only at ordinary dispatch.
+      if (
+        automaticTick !== null &&
+        sourceUrl &&
+        timingBasis &&
+        timingBasis !== 'probe-reader' &&
+        this.#slow.sustained(automaticTick) &&
+        this.#slow.pressured(automaticTick)
+      )
+        improvement = this.#slowAlternative(context, sourceUrl, input, ranking, pending)
+      if (!improvement) return reusable
+    }
+    const id = improvement?.id ?? (preview ? decisionId('output-preview') : this.#nextId())
+    const ordinary = improvement ?? reusable ?? chooseRoute(input, this.clock, id, ranking)
     const decision =
       sourceUrl && ordinary.action !== 'block' && ordinary.host && pending?.has(ordinary.host)
-        ? (this.#chooseXhrAlternative(
+        ? (this.#chooseAlternative(
             context,
             sourceUrl,
             input,
@@ -2705,7 +3263,33 @@ export class RouteCoordinator implements RouteCoordinatorPort {
     return decision
   }
 
-  #chooseXhrAlternative(
+  #slowAlternative(
+    context: RouteIdentity,
+    source: string,
+    input: RankRoutesInput,
+    ranking: readonly RouteRankingEntry[],
+    avoided: ReadonlySet<string> | null,
+  ): RouteDecision | null {
+    const active = ranking.find((row) => row.eligible && row.candidate.host === input.current?.host)
+    if (
+      !active ||
+      adequateCapacity(active) ||
+      !this.#slowOwnerCurrent(context.representation, active.candidate.host, 'switch')
+    )
+      return null
+    const candidates = ranking.filter(
+      (row) => row.eligible && !avoided?.has(row.candidate.host) && improvesSlowRoute(active, row),
+    )
+    if (!candidates.length) return null
+    const better = this.#chooseAlternative(context, source, input, candidates, this.#nextId())
+    return better &&
+      better.action !== 'block' &&
+      this.#slowOwnerCurrent(context.representation, active.candidate.host, 'switch')
+      ? { ...better, reason: 'slow-alternative', ranking }
+      : null
+  }
+
+  #chooseAlternative(
     context: RouteIdentity,
     url: string,
     input: RankRoutesInput,
@@ -2760,7 +3344,7 @@ export class RouteCoordinator implements RouteCoordinatorPort {
     const decision = chooseRoute(
       {
         candidates,
-        evidenceFor: (host, kind) => this.evidence.get(host, kind),
+        evidenceFor: (host, kind) => this.#capacityEvidence(host, kind),
         restrictions: {
           ...catalogRestrictions(settings.catalogOverrides),
           blackHosts: restriction.blackHosts,
@@ -2812,6 +3396,7 @@ export class RouteCoordinator implements RouteCoordinatorPort {
     reason:
       | 'catalog-disabled'
       | 'default-unavailable'
+      | 'host-lock'
       | 'black'
       | 'dead'
       | 'circuit-open'
@@ -2929,6 +3514,7 @@ export class RouteCoordinator implements RouteCoordinatorPort {
       this.#planRevisions.set(representation, ++this.#routeSerial)
     this.#plans.set(representation, decision)
     this.#planIdentities.set(representation, identity)
+    if (decision.action === 'block') this.#checkIsolation(identity)
   }
 
   #nextId(): DecisionId {

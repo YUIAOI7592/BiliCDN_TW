@@ -86,6 +86,7 @@ export class RecoveryController implements RecoveryPort {
     private readonly now: () => number,
     private readonly isActive: () => boolean = () => true,
     private readonly captureEligibility: () => () => boolean = () => () => true,
+    private readonly networkProtected: () => boolean = () => false,
   ) {}
   snapshot(): RecoverySnapshot {
     const restoration = this.#restoration()
@@ -598,6 +599,7 @@ export class RecoveryController implements RecoveryPort {
   }
 
   #reload(token: ResumeToken): void {
+    if (this.networkProtected()) return
     if (!this.#owns(token, this.player.controls()) || !this.isActive()) {
       this.#finish('failed', 'ownership-ended')
       return
@@ -649,7 +651,8 @@ export class RecoveryController implements RecoveryPort {
           !this.#owns(token, this.player.controls()) ||
           !this.isActive() ||
           !ready() ||
-          this.#token !== token
+          this.#token !== token ||
+          this.networkProtected()
         )
           return false
         token.reload = { phase: 'submitted', revision: token.reload.revision, at: this.now() }
@@ -658,12 +661,20 @@ export class RecoveryController implements RecoveryPort {
         this.#breakerUntil = this.now() + 90_000
         return true
       })
+      if (token.reload.phase === 'prepared') {
+        token.reload = { phase: 'waiting', revision: null }
+        return
+      }
       if (result !== null && (typeof result === 'object' || typeof result === 'function'))
         void Promise.resolve(result).catch(() => {
           if (this.#lifecycleSerial === lifecycle && this.#token === token)
             this.#finish('failed', 'reload-rejected')
         })
     } catch (error) {
+      if (token.reload.phase === 'prepared' && this.networkProtected()) {
+        token.reload = { phase: 'waiting', revision: null }
+        return
+      }
       if (this.#token === token)
         this.#finish(
           'failed',

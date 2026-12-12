@@ -462,12 +462,70 @@
       ]
     },
     {
+      "id": "route-slow-qualification",
+      "rule": "同表示、主機與倍率的兩次可信普通傳輸低於需求，且近期容量仍不足才啟動慢速處理。暫停、尋位與倍率改變撤銷判定。",
+      "tests": [
+        ["application", "V231 slow: grades and conservative speed and timing cutoffs are inclusive"],
+        ["application", "V231 slow: a pause during the final owner check cancels a pending challenge"],
+        ["application", "V231 slow: only consecutive distinct ordinary trusted transfers can start a challenge"],
+        ["application", "V231 slow: pause and a 2x to 1x to 2x transition reset the streak without erasing capacity"],
+        ["application", "V231 slow: enough capacity suppresses probing and allows normal selection even without pressure"]
+      ]
+    },
+    {
+      "id": "route-slow-improvement",
+      "rule": "緩衝承壓時在自然派送評估明顯改善、同計時完成預估及換站冷卻。慢速不增加熔斷。",
+      "tests": [
+        ["application", "V231 slow: a 5 to 8 Mbps improvement uses the next ordinary request native=false"],
+        ["application", "V231 slow: a 5 to 8 Mbps improvement uses the next ordinary request native=true"],
+        ["application", "V231 slow: 5 to 5.5 Mbps cannot move the route or open a circuit under pressure"],
+        ["application", "V231 slow: three fresh ticks must span two seconds and lose a second below ten"],
+        ["application", "V231 slow: a comparable high TTFB vetoes a quicker payload only for matching timing"],
+        ["application", "V231 slow: a committed switch waits thirty seconds before another improvement"],
+        ["application", "V231 slow: return to the previous source is deferred for sixty seconds"]
+      ]
+    },
+    {
       "id": "route-backup-diversity",
       "rule": "足夠且合格的備援以家族分散，同家族的充裕容量仍優先於未知或不足的新家族。",
       "tests": [
         ["application", "UP141-ROUTE measured sufficient backups diversify families before same-family headroom"],
         ["application", "UP141-ROUTE unmeasured or insufficient diverse host cannot outrank sufficient same-family host"],
         ["application", "UP141-ROUTE forbidden and incompatible rows never gain diversity admission"]
+      ]
+    },
+    {
+      "id": "route-network-confirmation",
+      "rule": "網路型故障先暫避，確認另一站新傳輸成功才處罰。共同異常撤銷待定懲罰，延遲提交須符合派送與控制所有權。",
+      "tests": [
+        ["application", "V231 network: deferred single failure requires a new independent transmission"],
+        ["application", "V231 network: a pre-outage success awaiting storage cannot requalify capacity"],
+        ["application", "V231 network: common outage cannot poison routes or replay late failures"],
+        ["application", "V231 network: late success cannot confirm an expired failure or a cancelled write"]
+      ]
+    },
+    {
+      "id": "route-network-recovery",
+      "rule": "影音各自有限試連，只有嚴格固定的指定主機可以參與固定模式的自動恢復。連線成功與容量確認各自判定。",
+      "tests": [
+        ["application", "V231 network: online accelerates a slot but cannot expand the six request budget"],
+        ["application", "V231 network: small direct natural delivery restores reachability without speed credit"],
+        ["application", "V231 network: reconnect after 5s without an online event"],
+        ["application", "V231 network: reconnect after 15s without an online event"],
+        ["application", "V231 network: reconnect after 30s without an online event"],
+        ["application", "V231 network: reconnect after 55s without an online event"],
+        ["application", "V231 network: known offline at the first failure preserves a rotating legal trial"],
+        ["application", "V231 network: switching representation withdraws an outstanding probe without renewing its budget"],
+        ["application", "V231 network: fixed host alone reconnects and policy changes invalidate the pending attempt"]
+      ]
+    },
+    {
+      "id": "route-network-isolation",
+      "rule": "舊版全站隔離只在共同故障有佐證且共享控制有效時提前結束一台的期限，保留其等級與其他禁止。",
+      "tests": [
+        ["application", "V231 network: legacy isolation on a cold playurl can be checked before any media dispatch"],
+        ["application", "V231 network: old shared network isolation opens one route without lowering its debt"],
+        ["application", "V231 network: old isolation needs matching peers and a current synchronized revision"]
       ]
     },
     {
@@ -479,13 +537,13 @@
         ["native-transport", "V2227 a timeout delivered after DONE reopened the XHR cannot settle the replacement"],
         ["native-transport", "V2227 XHR listener registration keeps native conversion, removal, borrowed receivers and cleanup"],
         ["native-transport", "pending XHR timeout routes the Native immediate website retry away from its failed host before persistence"],
-        ["native-transport", "pending XHR timeout routes the fixed Catalog preopened 3ms retry away from its failed host before persistence"],
+        ["native-transport", "pending XHR timeout keeps the fixed Catalog preopened 3ms retry on its specified host"],
         ["native-transport", "pending XHR timeout keeps the ordinary route on a synthetic timeout"],
         ["native-transport", "pending XHR timeout keeps the ordinary route on a redirected native timeout"],
-        ["application", "pending XHR timeout expires at three monotonic seconds while the evidence lock is held"],
-        ["application", "pending XHR timeout keeps the remaining owner when an overlapping write fails"],
-        ["application", "pending XHR timeout reuses the sole legal source until the write settles"],
-        ["application", "pending XHR timeout keeps Fetch, audio and other video representations on their ordinary routes"],
+        ["application", "pending XHR timeout expires at three monotonic seconds independently of confirmation"],
+        ["application", "pending XHR timeout merges overlapping failures without entering the evidence lock"],
+        ["application", "pending XHR timeout keeps the sole legal source during protection"],
+        ["application", "pending XHR timeout avoids the failed video for Fetch and XHR without touching audio"],
         ["application", "pending XHR timeout releases the replaced authority and ignores its late completion"],
         ["application", "pending XHR timeout evicts only the oldest of more than 32 live observations"],
         ["application", "pending XHR timeout requires a trusted marker, an owned request and a readable monotonic clock"]
@@ -518,9 +576,21 @@
     },
     {
       "id": "route-fixed-recovery",
-      "rule": "固定主機失敗後，目前同媒體合法備援仍能建立恢復資格，舊成功完成不得奪回固定政策。",
+      "rule": "嚴格固定只允許指定的合法 Catalog 主機，逾時僅可重試該站，熔斷或資源失效時等待，舊成功不得奪回固定政策。",
       "tests": [
-        ["progressive-routing", "CC40 fixed failure retains recovery authority for its current legal Catalog fallback"],
+        ["progressive-routing", "V231 fixed mode restricts DASH, segments and recovery to one host native=false"],
+        ["progressive-routing", "V231 fixed mode restricts DASH, segments and recovery to one host native=true"],
+        ["progressive-routing", "CC40 fixed timeout retains only its current legal Catalog route for recovery"],
+        ["progressive-routing", "CC40 fixed HTTP 503 blocks recovery despite other legal hosts"],
+        ["progressive-routing", "CC40 fixed HTTP 403 blocks recovery despite other legal hosts"],
+        ["native-transport", "V231 strict fixed Fetch and preopened XHR use only the live host native=false"],
+        ["native-transport", "V231 strict fixed Fetch and preopened XHR use only the live host native=true"],
+        ["native-transport", "V231 strict fixed Fetch rejects a stale route after synchronous dispatch reentry"],
+        ["native-transport", "V231 strict fixed XHR rejects a stale route after synchronous dispatch reentry"],
+        ["native-transport", "V231 strict fixed XHR text getters recheck the host after a settings change"],
+        ["native-transport", "V231 strict fixed XHR json getters recheck the host after a settings change"],
+        ["native-transport", "V231 fixed audio network waits for real progress before restoring the connection"],
+        ["native-transport", "V231 fixed audio timeout waits for real progress before restoring the connection"],
         ["progressive-routing", "A03 fixed CDN remains authoritative after late old transfer completion"]
       ]
     },
@@ -755,7 +825,7 @@
       "tests": [
         ["adapters", "V2227 Fetch background observation rejection preserves the caller result"],
         ["adapters", "V2227 XHR background observation rejection preserves the caller result"],
-        ["native-transport", "V2227 an unreadable evidence record releases the timed-out request and the next can save"]
+        ["native-transport", "V2227 an unreadable evidence record releases the failed request and the next can save"]
       ]
     },
     {
@@ -1067,6 +1137,38 @@
       ]
     },
     {
+      "id": "slow-playback-challenge",
+      "rule": "持續慢速才共用健康量測鎖及冷卻，緩衝允許時依序試兩台，足速或緩衝不足立即停止。",
+      "tests": [
+        ["measurement-state", "V231 measurement: a buffer read withdrawing the selected route prevents the slow probe"],
+        ["measurement-state", "V231 measurement: slow playback uses at most two shared candidates and consumes health cooldown"],
+        ["measurement-state", "V231 measurement: stop slow exploration when capacity is sufficient or buffer falls below ten"],
+        ["measurement-state", "V231 measurement: slow challenges fail closed without an exclusive shared lock"]
+      ]
+    },
+    {
+      "id": "connection-probe-ownership",
+      "rule": "網路保護期間僅允許一筆有時限的直接同站完整 16 KiB 試連，不寫入速度，不重開起播預算。",
+      "tests": [
+        ["measurement-state", "V231 measurement: one direct complete 16 KiB reconnect has priority and no speed or health writes"],
+        ["measurement-state", "V231 measurement: reconnect rejects invalid range"],
+        ["measurement-state", "V231 measurement: reconnect rejects short body"],
+        ["measurement-state", "V231 measurement: reconnect rejects cross host"],
+        ["measurement-state", "V231 measurement: reconnect rejects non-partial status"],
+        ["measurement-state", "V231 measurement: reconnect rejects timeout"],
+        ["measurement-state", "V231 measurement: reconnect rejects owner revoked"],
+        ["measurement-state", "V231 measurement: startup network exhaustion opens only the matching reconnect path without new budget"]
+      ]
+    },
+    {
+      "id": "network-stall-handoff",
+      "rule": "網路保護期間保留尚未派送的救援機會，恢復後先等自然續播，停滯沿用既有起點與重載額度。",
+      "tests": [
+        ["application", "V231 monitor: network protection retains the stall origin and reloads the restored route only once"],
+        ["application", "V231 monitor: protection after arming saves the reload and natural progress ends the stall"]
+      ]
+    },
+    {
       "id": "measurement-ordinary-fallback",
       "rule": "優先協定不足時仍可嘗試有界的一般六小時候選，已使用共享額度或取消不產生額外輪次。",
       "tests": [
@@ -1344,6 +1446,15 @@
         ["control-center", "V221 control center exposes only overview, CDN and settings without diagnostic actions"],
         ["control-center", "CC39-UI three tabs separate CDN from three retained settings"],
         ["control-center", "CC39-UI opened view consumes existing notifications and releases all subscriptions"]
+      ]
+    },
+    {
+      "id": "ui-route-service",
+      "rule": "總覽與 CDN 頁面共用目前速度、測速進度、網路保護和恢復狀態。嚴格固定區分指定節點斷線、禁止及熔斷。",
+      "tests": [
+        ["control-center", "V231 UI: slow service and bounded replacement progress are visible on both pages"],
+        ["control-center", "V231 UI: protection and exhausted probes never imply healthy playback or capacity"],
+        ["control-center", "V231 UI: strict fixed waiting identifies the host and separates bans and circuit debt"]
       ]
     },
     {

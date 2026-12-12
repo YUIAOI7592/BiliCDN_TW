@@ -2,7 +2,7 @@ import assert from 'node:assert/strict'
 import { test, type TestContext } from 'node:test'
 import { TRUSTED_CATALOG } from '../../../src-v2/domain/catalog.ts'
 import { type TransportObservation } from '../../../src-v2/domain/transport-model.ts'
-import { EVIDENCE_KEY } from '../../../src-v2/state/evidence-store.ts'
+import { PendingXhrTimeouts } from '../../../src-v2/application/routing/pending-xhr-timeouts.ts'
 import { deferred } from '../../support/deferred.ts'
 import { start } from '../../support/route-dispatch.ts'
 import { testScope } from '../../support/scope.ts'
@@ -11,20 +11,12 @@ import { fixture, media } from './routing-fixture.ts'
 
 const preferred = TRUSTED_CATALOG[0]
 
-class TimeoutStorage extends SharedEvidenceStorage {
-  rejectEvidence = false
-  override set<T>(key: string, value: T): void {
-    if (this.rejectEvidence && key === EVIDENCE_KEY) throw Error('evidence write rejected')
-    super.set(key, value)
-  }
-}
-
 async function timeoutFixture(t: TestContext, onlyPreferred = false) {
   const scope = testScope(t)
-  const storage = new TimeoutStorage()
+  const storage = new SharedEvidenceStorage()
   const f = fixture(scope, storage)
   await f.settings.update({
-    fixedHost: preferred,
+    considerNativeSources: false,
     ...(onlyPreferred && {
       catalogOverrides: Object.fromEntries(
         TRUSTED_CATALOG.map((host) => [host, host === preferred]),
@@ -92,12 +84,7 @@ async function timeoutFixture(t: TestContext, onlyPreferred = false) {
       ...facts,
     }
     const outcome = f.routes.observe(observation)
-    const checked = storage.rejectEvidence
-      ? assert.rejects(outcome, /evidence write rejected/)
-      : outcome
-    // Cleanup verifies every queued write, including those released after the test body.
-    void checked.catch(() => undefined)
-    observations.push(checked)
+    observations.push(outcome)
     return outcome
   }
   function dispatch(resource = url, basis: 'xhr-terminal' | 'fetch-consumer' = 'xhr-terminal') {
@@ -113,50 +100,49 @@ async function timeoutFixture(t: TestContext, onlyPreferred = false) {
   return { f, storage, url, representation, register, hold, timeout, dispatch, first }
 }
 
-test('pending XHR timeout expires at three monotonic seconds while the evidence lock is held', async (t) => {
+test('pending XHR timeout expires at three monotonic seconds independently of confirmation', async (t) => {
   const c = await timeoutFixture(t)
-  let tick = c.f.clock.monotonicNow()
-  c.f.clock.monotonicNow = () => tick
+  const pending = new PendingXhrTimeouts()
+  const identity = c.first.applied.context!
+  pending.note(c.first.request, {
+    identity,
+    host: preferred,
+    selectionRevision: 1,
+    policyRevision: 1,
+    startedTick: 1,
+  })
+  assert.ok(pending.avoided(identity, 3000, () => true).has(preferred))
+  assert.equal(pending.avoided(identity, 3001, () => true).size, 0)
   c.hold()
-  c.timeout(c.first)
-  c.f.clock.advance(60_000)
-  tick += 2999
+  await c.timeout(c.first)
+  c.f.clock.advance(3001)
   assert.notEqual(c.dispatch(), preferred)
-  tick++
-  assert.equal(c.dispatch(), preferred)
   assert.equal(c.f.evidence.get(preferred, 'video'), null)
 })
 
-test('pending XHR timeout keeps the remaining owner when an overlapping write fails', async (t) => {
+test('pending XHR timeout merges overlapping failures without entering the evidence lock', async (t) => {
   const c = await timeoutFixture(t)
   const second = start(c.f, c.url, 2, 'video', 'xhr-terminal', 65536)
-  const releaseFirst = c.hold()
-  c.storage.rejectEvidence = true
-  const one = c.timeout(c.first)
-  // EvidenceStore enters the shared FIFO on its next microtask.
-  await Promise.resolve()
-  const releaseSecond = c.hold()
-  const two = c.timeout(second)
-  releaseFirst()
-  await assert.rejects(one)
+  c.hold()
+  await Promise.all([c.timeout(c.first), c.timeout(second)])
   assert.notEqual(c.dispatch(), preferred)
-  releaseSecond()
-  await assert.rejects(two)
-  assert.equal(c.dispatch(), preferred)
+  assert.equal(c.f.routes.networkProtected('video'), false)
   assert.equal(c.f.evidence.get(preferred, 'video'), null)
 })
 
-test('pending XHR timeout reuses the sole legal source until the write settles', async (t) => {
+test('pending XHR timeout keeps the sole legal source during protection', async (t) => {
   const c = await timeoutFixture(t, true)
   const release = c.hold()
   const settled = c.timeout(c.first)
   assert.equal(c.dispatch(), preferred)
   release()
   await settled
-  assert.equal(c.f.routes.apply(c.url, 'video', undefined, false, 65536, 'xhr-terminal').url, null)
+  assert.equal(c.f.routes.networkProtected('video'), true)
+  assert.equal(c.dispatch(), preferred)
+  assert.equal(c.f.evidence.get(preferred, 'video'), null)
 })
 
-test('pending XHR timeout keeps Fetch, audio and other video representations on their ordinary routes', async (t) => {
+test('pending XHR timeout avoids the failed video for Fetch and XHR without touching audio', async (t) => {
   const c = await timeoutFixture(t)
   const audio = media('pending-timeout', 'audio.m4s')
   const other = media('pending-timeout', 'other-video.m4s')
@@ -164,7 +150,7 @@ test('pending XHR timeout keeps Fetch, audio and other video representations on 
   c.register(other, 'other-video')
   c.hold()
   c.timeout(c.first)
-  assert.equal(c.dispatch(c.url, 'fetch-consumer'), preferred)
+  assert.notEqual(c.dispatch(c.url, 'fetch-consumer'), preferred)
   assert.equal(c.dispatch(audio), preferred)
   assert.equal(c.dispatch(other), preferred)
   assert.notEqual(c.dispatch(), preferred)
@@ -191,28 +177,17 @@ test('pending XHR timeout releases the replaced authority and ignores its late c
 })
 
 test('pending XHR timeout evicts only the oldest of more than 32 live observations', async (t) => {
-  for (const count of [31, 32]) {
-    const c = await timeoutFixture(t)
-    c.hold()
-    c.timeout(c.first)
-    // All requests to the second host are dispatched before any of their timeouts.
-    const others = Array.from({ length: count }, (_, index) =>
-      start(c.f, c.url, index + 2, 'video', 'xhr-terminal', 65536),
-    )
-    const secondHost = others[0]!.request.targetHost
-    assert.notEqual(secondHost, preferred)
-    assert.ok(others.every((work) => work.request.targetHost === secondHost))
-    for (const work of others) c.timeout(work)
-    const next = c.dispatch()
-    if (count === 31) {
-      assert.notEqual(next, preferred, 'the oldest receipt is retained at the bound')
-      assert.notEqual(next, secondHost, 'the later failed host is also avoided')
-    } else {
-      assert.equal(next, preferred, 'the 33rd receipt makes the oldest host available again')
-    }
-    assert.equal(c.f.evidence.get(preferred, 'video'), null)
-    assert.equal(c.f.evidence.get(secondHost, 'video'), null)
-  }
+  const c = await timeoutFixture(t)
+  const pending = new PendingXhrTimeouts()
+  const identity = c.first.applied.context!
+  const row = { identity, host: preferred, selectionRevision: 1, policyRevision: 1, startedTick: 1 }
+  pending.note({}, row)
+  for (let i = 0; i < 31; i++) pending.note({}, { ...row, host: TRUSTED_CATALOG[1]! })
+  assert.equal(pending.size, 32)
+  assert.ok(pending.avoided(identity, 2, () => true).has(preferred))
+  pending.note({}, { ...row, host: TRUSTED_CATALOG[1]! })
+  assert.equal(pending.size, 32)
+  assert.deepEqual([...pending.avoided(identity, 2, () => true)], [TRUSTED_CATALOG[1]])
 })
 
 test('pending XHR timeout requires a trusted marker, an owned request and a readable monotonic clock', async (t) => {
