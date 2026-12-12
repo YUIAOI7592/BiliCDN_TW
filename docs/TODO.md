@@ -6,7 +6,7 @@
 
 ## 目前狀態
 
-v2.3.3 的影音分段回應辨識、短期暫避及緊急回用見[本版驗收](TEST_REPORT.md#驗收結論)。實際安裝驗收另行安排，本次不啟動瀏覽器觀察。[v2.3.1 片頭調查](../archive/retired/docs/TEST_REPORT_HISTORY.md#v231-auto-2x)當時未重現卡頓，使用者現場的成因仍未確認。
+v2.3.3 已完成[公開交付核對](TEST_REPORT.md#v233-公開交付核對2026-12-13)。影音分段回應辨識、短期暫避及緊急回用見[本版驗收](TEST_REPORT.md#驗收結論)。實際安裝驗收另行安排，本次不啟動瀏覽器觀察。[v2.3.1 片頭調查](../archive/retired/docs/TEST_REPORT_HISTORY.md#v231-auto-2x)當時未重現卡頓，使用者現場的成因仍未確認。
 
 先前 [v2.3.2 IAB 安裝查證](../archive/retired/docs/TEST_REPORT_HISTORY.md#v232-installed-auto)載入的仍為 v2.3.1，BV1hNHxzhEDv P1 單次 2× Auto 120 秒窗口未啟動。原案須核對相符版本的完整本體，保留設定和歷史，不注入故障，不為自然未觸發的條件追加窗口。換版不自動重啟或移轉該窗口。
 

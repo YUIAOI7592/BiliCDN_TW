@@ -57,6 +57,12 @@ v2.3.2 五項原件共 757,648 bytes，已核對提交、標籤、校驗清單�
 
 本版安裝與實機播放另行安排。未啟動瀏覽器或私人觀察。成品契約和合成資料無法證明已安裝版本的實際表現。
 
+### v2.3.3 公開交付核對（2026-12-13）
+
+發布時遠端 main 與 `v2.3.3` 標籤同指 [86b644e](https://github.com/YUIAOI7592/BiliCDN_TW/commit/86b644eac85e087bb04b233d207cc39976a53b60)。[正式 Release](https://github.com/YUIAOI7592/BiliCDN_TW/releases/tag/v2.3.3) 已列為 latest，唯一附件為 `BiliCDN_TW.user.js`。透過[公開更新入口](https://github.com/YUIAOI7592/BiliCDN_TW/releases/latest/download/BiliCDN_TW.user.js)獨立下載，版本 `2.3.3`，652,569 bytes，SHA-256 為 `de1cee99561c04f92f791e67fb745223b44b2e5a3f5c95a8626a94c2c6de5d80`，與 GitHub 附件摘要及本機正式封裝一致。
+
+封裝後登記五項原件並再次通過完整驗證。前後成功案例清單相同，暫存建置與正式腳本雜湊一致。此處只確認公開交付，尚未執行 v2.3.3 安裝驗收。
+
 <a name="v232-installed-auto"></a>
 
 [v2.3.2 公開交付與安裝查證](https://github.com/YUIAOI7592/BiliCDN_TW/blob/main/archive/retired/docs/TEST_REPORT_HISTORY.md#v232-installed-auto)
