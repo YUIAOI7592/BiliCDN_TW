@@ -419,15 +419,14 @@ export class XhrHookAdapter {
           this.removeEventListener('abort', abort)
         }
         meta.startedTick = self.tick()
+        const currentTarget =
+          !meta.request || !meta.applied || self.fixedDispatchCurrent(meta.request, meta.applied)
+        // A synchronous open during the last policy read owns the replacement send.
         if (!waiting(this, meta)) {
           meta.cleanup()
           return
         }
-        if (
-          meta.request &&
-          meta.applied &&
-          !self.fixedDispatchCurrent(meta.request, meta.applied)
-        ) {
+        if (!currentTarget) {
           self.blocked(meta.method, meta.originalUrl, 'host-lock')
           settle('abort')
           rejectLocal(this, meta)

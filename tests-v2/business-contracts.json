@@ -587,6 +587,7 @@
         ["native-transport", "V231 strict fixed Fetch and preopened XHR use only the live host native=true"],
         ["native-transport", "V231 strict fixed Fetch rejects a stale route after synchronous dispatch reentry"],
         ["native-transport", "V231 strict fixed XHR rejects a stale route after synchronous dispatch reentry"],
+        ["native-transport", "V231 strict fixed XHR late eligibility read cannot dispatch a replacement open"],
         ["native-transport", "V231 strict fixed XHR text getters recheck the host after a settings change"],
         ["native-transport", "V231 strict fixed XHR json getters recheck the host after a settings change"],
         ["native-transport", "V231 fixed audio network waits for real progress before restoring the connection"],

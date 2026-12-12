@@ -506,6 +506,33 @@ for (const type of ['text', 'json'] as const) {
   })
 }
 
+test('V231 strict fixed XHR late eligibility read cannot dispatch a replacement open', async (t) => {
+  const f = await fixture(t)
+  await f.settings.update({ fixedHost: TRUSTED_CATALOG[0] })
+  f.routes.invalidateForUserSetting()
+  const xhr = new f.NativeXhr()
+  xhr.open('GET', originalUrl)
+  const get = f.evidence.get.bind(f.evidence)
+  let reopened = false
+  f.scope.defer(
+    f.routes.subscribe((event) => {
+      if (event.type !== 'request-started') return
+      f.evidence.get = (...args) => {
+        f.evidence.get = get
+        reopened = true
+        xhr.open('GET', ordinaryUrl)
+        return get(...args)
+      }
+    }),
+  )
+  xhr.send()
+  assert.equal(reopened, true)
+  assert.equal(xhr.url, ordinaryUrl)
+  assert.equal(xhr.nativeSends, 0)
+  xhr.send()
+  assert.deepEqual(xhr.sentUrls, [ordinaryUrl])
+})
+
 async function timeoutRetryFixture(t: TestContext, native: boolean, fixed = false) {
   const first = native ? 'upos-hz-mirrorakam.akamaized.net' : TRUSTED_CATALOG[0]
   const alternative = 'upos-sz-mirrorbos.bilivideo.com'
