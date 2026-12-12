@@ -1,12 +1,12 @@
 # 目前工作
 
-現行版本 **v2.3.0**。本頁只維護工作狀態、未完成項目及停止邊界；驗收結果見 [TEST_REPORT](TEST_REPORT.md)，歷史證據由 [HISTORY](HISTORY.md) 追溯。
+現行版本 **v2.3.1**。本頁只維護工作狀態、未完成項目及停止邊界。驗收結果見 [TEST_REPORT](TEST_REPORT.md)，歷史證據由 [HISTORY](HISTORY.md) 追溯。
 
 <a name="另案處理的產品契約"></a>
 
 ## 目前狀態
 
-v2.3.0 四批程式重構已正式發布。IAB 已確認載入正式腳本，原定操作與 60 秒靜音播放抽驗均通過。[本版補驗](TEST_REPORT.md#v230-已更新補驗) · [v2.2.28 完整報告](../archive/retired/docs/TEST_REPORT_HISTORY.md#v2228-完整正文保存2026-12-07)
+v2.3.1 已加入慢速選路、網路恢復與嚴格固定。實際瀏覽器故障注入另依授權執行。[本版驗收](TEST_REPORT.md#驗收結論) · [v2.3.0 完整報告與安裝補驗](../archive/retired/docs/TEST_REPORT_HISTORY.md#v230-完整正文保存2026-12-13)
 
 下一案優先調查 Auto 選到 2160p／60 fps 後的 2× 畫格掉落。先區分解碼、呈現與背景排程；當次 CDN 供片及判斷依據見 [R1 報告](TEST_REPORT.md#v2226-r1-安裝驗收與供片調查)。
 

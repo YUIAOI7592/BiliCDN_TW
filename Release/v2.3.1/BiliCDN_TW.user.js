@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Bilibili CDN 台灣優化
 // @namespace    BiliCDN_TW
-// @version      2.3.0
+// @version      2.3.1
 // @description  台灣 CDN 與播放整合：自動選路、香港節點、起播與健康量測、慢請求重試及三頁控制中心
 // @author       jiyunshi <chocosensei214@gmail.com>
 // @license      MIT
@@ -367,6 +367,88 @@
   }
   __name(createControlReadModel, "createControlReadModel");
 
+  // src-v2/domain/url-policy.ts
+  var MEDIA_URL_MAX_LENGTH = 16 * 1024;
+  var MEDIA_PATH_RE = /\.(?:m4s|mp4|flv|m3u8)$/i;
+  var IPV4_RE = /^(?:\d{1,3}\.){3}\d{1,3}$/;
+  var PCDN_SUFFIXES = [
+    "szbdyd.com",
+    "mountaintoys.cn",
+    "nexusedgeio.com",
+    "ahdohpiechei.com"
+  ];
+  var PCDN_HOSTS = /* @__PURE__ */ new Set(["upos-sz-mirror14b.bilivideo.com"]);
+  var hasSuffix = /* @__PURE__ */ __name((host, suffix) => host === suffix || host.endsWith(`.${suffix}`), "hasSuffix");
+  var isKnownPcdnHost = /* @__PURE__ */ __name((host) => PCDN_SUFFIXES.some((suffix) => hasSuffix(host, suffix)), "isKnownPcdnHost");
+  var isKnownNativeFamily = /* @__PURE__ */ __name((host) => /\.bilivideo\.(?:com|cn|net)$/i.test(host) || host.endsWith(".akamaized.net"), "isKnownNativeFamily");
+  var hasMediaPath = /* @__PURE__ */ __name((url) => MEDIA_PATH_RE.test(url.pathname) || url.pathname.includes("/upgcxcode/") || url.pathname.startsWith("/v1/resource") || url.pathname.includes("/live-bvc/"), "hasMediaPath");
+  function directProbeUrl(value, host) {
+    try {
+      const url = new URL(value);
+      return !!host && url.protocol === "https:" && !url.username && !url.password && !url.port && url.hostname === host;
+    } catch {
+      return false;
+    }
+  }
+  __name(directProbeUrl, "directProbeUrl");
+  var parseMediaUrl = /* @__PURE__ */ __name((value) => {
+    if (!value || value.length > MEDIA_URL_MAX_LENGTH) return null;
+    let url;
+    try {
+      url = new URL(value.startsWith("//") ? `https:${value}` : value);
+    } catch {
+      return null;
+    }
+    if (url.protocol !== "https:" && url.protocol !== "http:") return null;
+    const host = url.hostname.toLowerCase();
+    if (!hasMediaPath(url)) return { url, host, kind: "unknown", replaceable: false };
+    if (url.pathname.includes("/live-bvc/")) return { url, host, kind: "live", replaceable: false };
+    if (url.pathname.startsWith("/v1/resource"))
+      return { url, host, kind: "resource", replaceable: false };
+    const label = host.split(".")[0] ?? "";
+    const nonDefaultPort = !!url.port && url.port !== "80" && url.port !== "443";
+    const pcdn = /\.mcdn\.bilivideo\.(?:com|cn|net)$/i.test(host) || isKnownPcdnHost(host) || PCDN_HOSTS.has(host) || label.startsWith("upos-") && label.includes("302") || String(url.searchParams.get("os") ?? "").toLowerCase() === "mcdn" || IPV4_RE.test(host) && nonDefaultPort;
+    if (pcdn) return { url, host, kind: "pcdn", replaceable: true };
+    if (nonDefaultPort || IPV4_RE.test(host))
+      return { url, host, kind: "suspected-pcdn", replaceable: false };
+    return { url, host, kind: "normal", replaceable: isKnownNativeFamily(host) };
+  }, "parseMediaUrl");
+  var isOversizedBilibiliMedia = /* @__PURE__ */ __name((value) => {
+    if (value.length <= MEDIA_URL_MAX_LENGTH) return false;
+    let url;
+    try {
+      url = new URL(value.startsWith("//") ? `https:${value}` : value);
+    } catch {
+      return false;
+    }
+    if (url.protocol !== "https:" && url.protocol !== "http:") return false;
+    const host = url.hostname.toLowerCase(), path = url.pathname;
+    if (!hasMediaPath({ pathname: path })) return false;
+    if (/\.bilivideo\.(?:com|cn|net)$/.test(host)) return true;
+    if (host.startsWith("upos-") && host.endsWith(".akamaized.net")) return true;
+    return isKnownPcdnHost(host);
+  }, "isOversizedBilibiliMedia");
+  var replaceUrlHost = /* @__PURE__ */ __name((value, host) => {
+    const parsed = parseMediaUrl(value);
+    if (!parsed || !parsed.replaceable) return null;
+    const next = new URL(parsed.url.href);
+    next.hostname = host;
+    next.port = "";
+    next.protocol = "https:";
+    return next.href;
+  }, "replaceUrlHost");
+  var mediaIdentity = /* @__PURE__ */ __name((value) => {
+    const parsed = parseMediaUrl(value);
+    return parsed ? `${parsed.url.pathname}?${parsed.url.searchParams.toString()}` : null;
+  }, "mediaIdentity");
+  var isHttpDnsUrl = /* @__PURE__ */ __name((value, baseUrl2) => {
+    try {
+      return new URL(value, baseUrl2).hostname === "httpdns.bilivideo.com";
+    } catch {
+      return false;
+    }
+  }, "isHttpDnsUrl");
+
   // src-v2/adapters/transport/range-probe.ts
   var RangeProbeAdapter = class {
     constructor(nativeFetch, now) {
@@ -411,6 +493,7 @@
           return result(null, false, "invalid-range");
         if (input.signal.aborted)
           return result(null, false, input.signal.reason === "timeout" ? "timeout" : "cancelled");
+        if (!directProbeUrl(input.url, input.host)) return result(null, false, "invalid-origin");
         startedAt = readMonotonic(this.now);
         const response = await this.nativeFetch(input.url, {
           method: "GET",
@@ -423,8 +506,7 @@
         responseAt = readMonotonic(this.now);
         let direct = false;
         try {
-          const url = new URL(response.url);
-          direct = !response.redirected && !!input.host && url.protocol === "https:" && !url.port && url.hostname.toLowerCase() === input.host;
+          direct = !response.redirected && directProbeUrl(response.url, input.host);
         } catch {
         }
         if (!direct) {
@@ -493,79 +575,6 @@
       }
     }
   };
-
-  // src-v2/domain/url-policy.ts
-  var MEDIA_URL_MAX_LENGTH = 16 * 1024;
-  var MEDIA_PATH_RE = /\.(?:m4s|mp4|flv|m3u8)$/i;
-  var IPV4_RE = /^(?:\d{1,3}\.){3}\d{1,3}$/;
-  var PCDN_SUFFIXES = [
-    "szbdyd.com",
-    "mountaintoys.cn",
-    "nexusedgeio.com",
-    "ahdohpiechei.com"
-  ];
-  var PCDN_HOSTS = /* @__PURE__ */ new Set(["upos-sz-mirror14b.bilivideo.com"]);
-  var hasSuffix = /* @__PURE__ */ __name((host, suffix) => host === suffix || host.endsWith(`.${suffix}`), "hasSuffix");
-  var isKnownPcdnHost = /* @__PURE__ */ __name((host) => PCDN_SUFFIXES.some((suffix) => hasSuffix(host, suffix)), "isKnownPcdnHost");
-  var isKnownNativeFamily = /* @__PURE__ */ __name((host) => /\.bilivideo\.(?:com|cn|net)$/i.test(host) || host.endsWith(".akamaized.net"), "isKnownNativeFamily");
-  var hasMediaPath = /* @__PURE__ */ __name((url) => MEDIA_PATH_RE.test(url.pathname) || url.pathname.includes("/upgcxcode/") || url.pathname.startsWith("/v1/resource") || url.pathname.includes("/live-bvc/"), "hasMediaPath");
-  var parseMediaUrl = /* @__PURE__ */ __name((value) => {
-    if (!value || value.length > MEDIA_URL_MAX_LENGTH) return null;
-    let url;
-    try {
-      url = new URL(value.startsWith("//") ? `https:${value}` : value);
-    } catch {
-      return null;
-    }
-    if (url.protocol !== "https:" && url.protocol !== "http:") return null;
-    const host = url.hostname.toLowerCase();
-    if (!hasMediaPath(url)) return { url, host, kind: "unknown", replaceable: false };
-    if (url.pathname.includes("/live-bvc/")) return { url, host, kind: "live", replaceable: false };
-    if (url.pathname.startsWith("/v1/resource"))
-      return { url, host, kind: "resource", replaceable: false };
-    const label = host.split(".")[0] ?? "";
-    const nonDefaultPort = !!url.port && url.port !== "80" && url.port !== "443";
-    const pcdn = /\.mcdn\.bilivideo\.(?:com|cn|net)$/i.test(host) || isKnownPcdnHost(host) || PCDN_HOSTS.has(host) || label.startsWith("upos-") && label.includes("302") || String(url.searchParams.get("os") ?? "").toLowerCase() === "mcdn" || IPV4_RE.test(host) && nonDefaultPort;
-    if (pcdn) return { url, host, kind: "pcdn", replaceable: true };
-    if (nonDefaultPort || IPV4_RE.test(host))
-      return { url, host, kind: "suspected-pcdn", replaceable: false };
-    return { url, host, kind: "normal", replaceable: isKnownNativeFamily(host) };
-  }, "parseMediaUrl");
-  var isOversizedBilibiliMedia = /* @__PURE__ */ __name((value) => {
-    if (value.length <= MEDIA_URL_MAX_LENGTH) return false;
-    let url;
-    try {
-      url = new URL(value.startsWith("//") ? `https:${value}` : value);
-    } catch {
-      return false;
-    }
-    if (url.protocol !== "https:" && url.protocol !== "http:") return false;
-    const host = url.hostname.toLowerCase(), path = url.pathname;
-    if (!hasMediaPath({ pathname: path })) return false;
-    if (/\.bilivideo\.(?:com|cn|net)$/.test(host)) return true;
-    if (host.startsWith("upos-") && host.endsWith(".akamaized.net")) return true;
-    return isKnownPcdnHost(host);
-  }, "isOversizedBilibiliMedia");
-  var replaceUrlHost = /* @__PURE__ */ __name((value, host) => {
-    const parsed = parseMediaUrl(value);
-    if (!parsed || !parsed.replaceable) return null;
-    const next = new URL(parsed.url.href);
-    next.hostname = host;
-    next.port = "";
-    next.protocol = "https:";
-    return next.href;
-  }, "replaceUrlHost");
-  var mediaIdentity = /* @__PURE__ */ __name((value) => {
-    const parsed = parseMediaUrl(value);
-    return parsed ? `${parsed.url.pathname}?${parsed.url.searchParams.toString()}` : null;
-  }, "mediaIdentity");
-  var isHttpDnsUrl = /* @__PURE__ */ __name((value, baseUrl2) => {
-    try {
-      return new URL(value, baseUrl2).hostname === "httpdns.bilivideo.com";
-    } catch {
-      return false;
-    }
-  }, "isHttpDnsUrl");
 
   // src-v2/domain/catalog.ts
   var HK_CATALOG_HOSTS = Object.freeze([
@@ -1229,6 +1238,19 @@
   // src-v2/domain/route-capacity.ts
   var ROUTE_HEADROOM = 1;
   var EARLY_RETRY_HEADROOM = 1.35;
+  function capacityGrade(ratio) {
+    if (ratio === null || !Number.isFinite(ratio) || ratio <= 0) return "unknown";
+    if (ratio >= EARLY_RETRY_HEADROOM) return "ample";
+    if (ratio >= ROUTE_HEADROOM) return "adequate";
+    if (ratio >= 0.8) return "marginal";
+    if (ratio >= 0.5) return "slow";
+    return "critical";
+  }
+  __name(capacityGrade, "capacityGrade");
+  function improvesSlowRoute(current, next) {
+    return recentCapacity(current) && recentCapacity(next) && current.safeThroughputMbps !== null && current.safeThroughputMbps > 0 && next.safeThroughputMbps !== null && next.safeThroughputMbps >= 1.25 * current.safeThroughputMbps && (current.estimatedCompletionMs === null || next.estimatedCompletionMs === null || next.estimatedCompletionMs <= current.estimatedCompletionMs * 0.8);
+  }
+  __name(improvesSlowRoute, "improvesSlowRoute");
   function recentCapacity(row) {
     return row.capacityConfidence === "sufficient" || row.capacityConfidence === "provisional";
   }
@@ -2266,6 +2288,34 @@
     }
   };
 
+  // src-v2/domain/connection-policy.ts
+  var FAILURE_WINDOW_MS = 3e4;
+  var RETRY_DELAYS = Object.freeze([2e3, 5e3, 1e4, 2e4, 4e4, 6e4]);
+  var networkFailure = /* @__PURE__ */ __name((kind) => kind === "timeout" || kind === "body" || kind === "network", "networkFailure");
+  function lastNetworkFailure(row, now) {
+    if (!row || row.circuitUntil <= now) return null;
+    let latest = null, network = false;
+    for (const sample of row.samples) {
+      if (sample.source !== "transport" || sample.outcome !== "failure") continue;
+      if (sample.at > now || !Number.isFinite(sample.at)) return null;
+      if (latest === null || sample.at > latest) {
+        latest = sample.at;
+        network = networkFailure(sample.failureKind);
+      } else if (sample.at === latest && !networkFailure(sample.failureKind)) network = false;
+    }
+    return network ? latest : null;
+  }
+  __name(lastNetworkFailure, "lastNetworkFailure");
+  function correlatedFailure(row, peers, now) {
+    const last = lastNetworkFailure(row, now);
+    return last !== null && peers.some((other) => {
+      if (other.host === row.host || other.kind !== row.kind) return false;
+      const at = lastNetworkFailure(other, now);
+      return at !== null && Math.abs(at - last) <= FAILURE_WINDOW_MS;
+    });
+  }
+  __name(correlatedFailure, "correlatedFailure");
+
   // src-v2/domain/evidence.ts
   var EVIDENCE_TTL_MS = 24 * 60 * 60 * 1e3;
   var FRESH_EVIDENCE_MS = 5 * 60 * 1e3;
@@ -2586,6 +2636,12 @@
       return await pending;
     }
     async tryDowngrade(host, kind, stamp, commitId, valid) {
+      return this.#transition(host, kind, stamp, commitId, valid, "downgrade");
+    }
+    async tryReconnect(host, kind, stamp, valid) {
+      return this.#transition(host, kind, stamp, this.ids?.next("commit") ?? "", valid, "reconnect");
+    }
+    async #transition(host, kind, stamp, commitId, valid, operation) {
       if (this.#downgrades.has(stamp)) return this.#result("duplicate", host, kind);
       this.#downgrades.add(stamp);
       try {
@@ -2597,13 +2653,14 @@
           if (!sameCircuitStamp(stamp, this.control(host, kind).stamp))
             return this.#result("stale", host, kind);
           const prior = this.get(host, kind);
-          if (!valid() || prior.circuitLevel <= 0 || prior.circuitUntil > this.now() || !identifier(commitId))
+          const reconnect = operation === "reconnect", now = this.now();
+          if ((reconnect ? lastNetworkFailure(prior, now) === null : prior.circuitLevel <= 0 || prior.circuitUntil > now) || !valid() || !identifier(commitId))
             return this.#result("invalid", host, kind);
           const old = prior.circuitControl, rotate = old.revision === Number.MAX_SAFE_INTEGER;
           const updated = {
             ...prior,
-            circuitLevel: prior.circuitLevel - 1,
-            circuitUntil: 0,
+            circuitLevel: reconnect ? prior.circuitLevel : prior.circuitLevel - 1,
+            circuitUntil: reconnect ? now : 0,
             updatedAt: this.now(),
             circuitControl: {
               recordId: rotate ? this.ids.next("circuit") : old.recordId,
@@ -2611,6 +2668,7 @@
               lastCommitId: commitId
             }
           };
+          if (reconnect && !valid()) return this.#result("invalid", host, kind);
           const saved = this.#save(this.#updatedPayload(latest, updated));
           return {
             ...this.#result(saved.confirmed ? "committed" : "unconfirmed", host, kind),
@@ -3115,12 +3173,186 @@
     }
   };
 
+  // src-v2/application/routing/connection-recovery.ts
+  var ConnectionRecovery = class {
+    static {
+      __name(this, "ConnectionRecovery");
+    }
+    #pending = /* @__PURE__ */ new Map();
+    #active = /* @__PURE__ */ new Map();
+    #restored = /* @__PURE__ */ new Map();
+    #ignoreThrough = /* @__PURE__ */ new Map();
+    #since = /* @__PURE__ */ new Map();
+    #online = true;
+    get online() {
+      return this.#online;
+    }
+    current(kind) {
+      return this.#active.get(kind);
+    }
+    outages() {
+      return this.#active.entries();
+    }
+    capacityCutoff(kind) {
+      return this.#since.get(kind);
+    }
+    restored(kind) {
+      return this.#restored.get(kind);
+    }
+    capacityConfirmed(kind) {
+      this.#restored.delete(kind);
+    }
+    expired(kind, sequence) {
+      return sequence !== void 0 && (sequence <= (this.#ignoreThrough.get(kind) ?? 0) || sequence <= (this.#active.get(kind)?.through ?? 0));
+    }
+    defer(failure) {
+      this.#pending.set(failure.identity.kind, failure);
+    }
+    discard(failure) {
+      if (this.#pending.get(failure.identity.kind) === failure)
+        this.#pending.delete(failure.identity.kind);
+    }
+    retarget(identity) {
+      const old = this.#active.get(identity.kind);
+      if (old && old.identity !== identity) this.#active.set(identity.kind, { ...old, identity });
+    }
+    reset(content) {
+      this.#pending.clear();
+      this.#active.clear();
+      this.#restored.clear();
+      if (content) this.#ignoreThrough.clear();
+    }
+    noteConnectivity(online) {
+      if (online && !this.#online) for (const outage of this.#active.values()) outage.expedited = true;
+      this.#online = online;
+    }
+    waiting(kind, tick) {
+      const pending = this.#pending.get(kind);
+      if (pending && tick !== null && tick >= pending.started && tick - pending.started <= FAILURE_WINDOW_MS && pending.valid() && this.#pending.get(kind) === pending)
+        return pending;
+      if (pending && this.#pending.get(kind) === pending) this.#pending.delete(kind);
+      return void 0;
+    }
+    protect(identity, tick, through, now) {
+      const kind = identity.kind;
+      this.#pending.delete(kind);
+      this.#restored.delete(kind);
+      const old = this.#active.get(kind);
+      if (old) {
+        this.retarget(identity);
+        return;
+      }
+      this.#since.set(kind, now);
+      this.#active.set(kind, {
+        identity,
+        started: tick,
+        through,
+        offline: !this.#online,
+        attempts: 0,
+        expedited: false
+      });
+    }
+    restore(identity, through) {
+      this.#active.delete(identity.kind);
+      this.#restored.set(identity.kind, identity);
+      this.#ignoreThrough.set(identity.kind, through);
+    }
+    retry(tick) {
+      for (const [kind, previous] of this.#active)
+        if (previous.attempts >= RETRY_DELAYS.length)
+          this.#active.set(kind, { ...previous, started: tick, attempts: 0, expedited: true });
+    }
+    delay(outage, tick) {
+      const delay = RETRY_DELAYS[outage.attempts];
+      if (tick === null || tick < outage.started || delay === void 0) return null;
+      return outage.expedited ? 0 : Math.max(0, outage.started + delay - tick);
+    }
+    status(tick) {
+      for (const [kind, outage] of this.#active) {
+        const remaining = this.delay(outage, tick);
+        return Object.freeze({
+          kind,
+          phase: outage.attempts === RETRY_DELAYS.length ? "exhausted" : "protected",
+          nextSec: remaining === null ? null : Math.ceil(remaining / 1e3)
+        });
+      }
+      for (const kind of this.#restored.keys())
+        return Object.freeze({ kind, phase: "restored", nextSec: null });
+      return null;
+    }
+  };
+
+  // src-v2/application/routing/slow-transfers.ts
+  var SLOW_WINDOW_MS = 3e4;
+  var SWITCH_GAP_MS = 3e4;
+  var RETURN_GAP_MS = 6e4;
+  var SlowTransfers = class {
+    static {
+      __name(this, "SlowTransfers");
+    }
+    #receipts = /* @__PURE__ */ new WeakSet();
+    #samples = [];
+    #buffers = [];
+    #switches = [];
+    reset() {
+      this.invalidate();
+      this.#switches = [];
+    }
+    invalidate() {
+      this.#receipts = /* @__PURE__ */ new WeakSet();
+      this.#samples = [];
+      this.#buffers = [];
+    }
+    started(request, previous, switchTick) {
+      if (previous?.selectionRevision !== request.selectionRevision || previous?.targetHost !== request.targetHost) {
+        if (previous && switchTick !== null) {
+          this.#switches.push({ host: previous.targetHost, tick: switchTick });
+          this.#switches = this.#switches.slice(-2);
+        }
+        this.invalidate();
+      }
+      if (request.attributionStatus === "matched") this.#receipts.add(request);
+    }
+    record(request, belowDemand, tick) {
+      if (!this.#receipts.delete(request)) return;
+      if (!belowDemand) {
+        this.#samples = [];
+        return;
+      }
+      if (this.#samples.some((s) => s.id === request.requestId)) return;
+      this.#samples.push({ id: request.requestId, tick });
+      this.#samples = this.#samples.slice(-2);
+    }
+    playback(facts) {
+      const last = this.#buffers.at(-1);
+      if (last && (last.playbackRevision !== facts.playbackRevision || last.playbackRate !== facts.playbackRate || last.selectionRevision !== facts.selectionRevision || last.sampledTick > facts.sampledTick))
+        this.invalidate();
+      else if (last && facts.sampledTick - last.sampledTick > 2e3) this.#buffers = [];
+      else if (last?.sampledTick === facts.sampledTick) return;
+      this.#buffers.push(facts);
+      this.#buffers = this.#buffers.slice(-3);
+    }
+    sustained(now) {
+      return now !== null && this.#samples.length === 2 && this.#samples.every((s) => now >= s.tick && now - s.tick <= SLOW_WINDOW_MS);
+    }
+    pressured(now) {
+      const first = this.#buffers[0], last = this.#buffers[2];
+      return !!first && !!last && last.sampledTick - first.sampledTick >= 2e3 && now >= last.sampledTick && now - last.sampledTick <= 2e3 && first.playableBufferSec - last.playableBufferSec >= 1 && last.playableBufferSec < 10 && this.#switches.every((item) => now - item.tick >= SWITCH_GAP_MS);
+    }
+    cooling(host, now) {
+      return this.#switches.some((item) => item.host === host && now - item.tick < RETURN_GAP_MS);
+    }
+  };
+
   // src-v2/application/routing/request-ownership.ts
   var RequestOwnership = class {
     static {
       __name(this, "RequestOwnership");
     }
     #dispatchSequence = 0;
+    get dispatchSequence() {
+      return this.#dispatchSequence;
+    }
     #selectionSerial = 0;
     #owners = /* @__PURE__ */ new WeakMap();
     #preparedVideo = null;
@@ -3623,6 +3855,7 @@
       dead: input.deadHosts.has(host),
       catalogDisabled: input.overrides[host] === false,
       defaultUnavailable: DEFAULT_UNAVAILABLE_HOSTS.has(host) && input.overrides[host] !== true,
+      hostLocked: !!input.fixedHost && input.fixedHost !== host,
       circuitOpen: input.circuitUntil > now
     })[0] ?? null;
   }
@@ -3695,8 +3928,8 @@
         dead: input.restrictions.deadHosts.has(host),
         catalogDisabled: input.restrictions.disabledCatalogHosts.has(host),
         defaultUnavailable: input.restrictions.defaultUnavailableHosts.has(host),
-        hostLocked: input.restrictions.hostLocked.has(host),
-        circuitOpen: !!(evidence && evidence.circuitUntil > now) || input.failedHost === host && ["verified-failure", "watchdog"].includes(input.boundary)
+        hostLocked: input.restrictions.hostLocked.has(host) || !!input.fixedHost && (input.fixedHost !== host || candidate.type !== "catalog-generated"),
+        circuitOpen: !!(evidence && evidence.circuitUntil > now) || !input.fixedHost && input.failedHost === host && ["verified-failure", "watchdog"].includes(input.boundary)
       })
     ];
   }, "restrictionReasons");
@@ -3911,6 +4144,7 @@
       {
         ...restriction,
         overrides: settings.catalogOverrides,
+        fixedHost: settings.fixedHost,
         circuitUntil: evidence?.circuitUntil ?? 0
       },
       input.clock.now()
@@ -4179,6 +4413,7 @@
       __name(this, "RouteCoordinator");
     }
     #circuits = new CircuitObservations();
+    #connection = new ConnectionRecovery();
     #ownership = new RequestOwnership();
     #policyRevision = 0;
     #routeSerial = 0;
@@ -4210,11 +4445,14 @@
     #retryPermits = new RetryPermitState();
     #pendingXhrTimeouts = new PendingXhrTimeouts();
     #audioRanges = new AudioRangeHistory();
+    #slow = new SlowTransfers();
     subscribe(listener) {
       this.#listeners.add(listener);
       return () => this.#listeners.delete(listener);
     }
     resetEpoch() {
+      this.#connection.reset(true);
+      this.#slow.reset();
       this.#audioRanges.reset();
       this.#circuits.reset("content-changed");
       this.#retryEvidence.reset();
@@ -4243,6 +4481,8 @@
       this.#fallbacks.clear();
     }
     invalidateForUserSetting() {
+      this.#connection.reset(false);
+      this.#slow.reset();
       this.#audioRanges.reset();
       this.#circuits.invalidate("policy-changed");
       this.#playbackFacts = null;
@@ -4262,7 +4502,14 @@
       return this.#policyRevision;
     }
     isCatalogOnly() {
-      return !this.settings.get().considerNativeSources;
+      const settings = this.settings.get();
+      return !!settings.fixedHost || !settings.considerNativeSources;
+    }
+    fixedDispatchCurrent(request, applied) {
+      const { context, decision } = applied;
+      if (!this.#decisionAllowed(decision, context, request.kind)) return false;
+      const state = this.session.get();
+      return request.routePolicyRevision === this.#policyRevision && request.generation === state.generation && request.epoch === state.epoch && (!context || this.vault.isCurrentIdentity(context)) && request.targetHost === decision.host && request.targetHost === this.settings.get().fixedHost;
     }
     prepareRequest(request) {
       return this.#ownership.prepare(
@@ -4303,6 +4550,21 @@
       if (request.kind === "video" && !this.#firstVideoAt) this.#firstVideoAt = request.startedAt;
       const key = request.kind ?? "unknown";
       this.#requested.set(key, stamped);
+      if (stamped.kind && stamped.representation) {
+        const outage = this.#connection.current(stamped.kind);
+        const identity = this.vault.identity(stamped.representation);
+        if (outage && identity && identity !== outage.identity && identity.authorityRevision === stamped.authorityRevision && this.vault.isCurrentIdentity(identity)) {
+          this.#connection.retarget(identity);
+        }
+      }
+      if (stamped.kind === "video") {
+        const plan = stamped.representation ? this.#plans.get(stamped.representation) : null;
+        this.#slow.started(
+          stamped,
+          current,
+          plan?.reason === "slow-alternative" && plan.id === stamped.decisionId && current?.targetHost !== stamped.targetHost ? this.#circuitTick() : null
+        );
+      }
       if (stamped.kind === "audio") {
         const identity = stamped.representation ? this.vault.identity(stamped.representation) : null;
         this.#audioRanges.started(stamped, identity);
@@ -4352,7 +4614,7 @@
       const plan = request.representation ? this.#plans.get(request.representation) : null;
       const preparedRetry = this.#retryPermits.applied()?.decision.id === request.decisionId;
       const currentOwner = !owned || this.#ownership.selection?.representation === request.representation && this.#ownership.selection.revision === owned.selectionRevision && (preparedRetry || plan?.id === request.decisionId && owned.routeRevision === this.#planRevisions.get(request.representation));
-      return currentOwner && settings.earlyRetryEnabled && !settings.disabled && !state.disabled && !settings.fixedHost && (!this.#ownership.selection || this.#ownership.selection.phase === "confirmed") && request.kind === "video" && request.routeType === "catalog-generated" && request.attributionStatus === "matched" && request.generation === state.generation && request.epoch === state.epoch && request.routePolicyRevision === this.#policyRevision && !!request.representation && state.representation === request.representation && request.authorityRevision === this.vault.identity(request.representation)?.authorityRevision;
+      return currentOwner && !this.networkProtected("video") && settings.earlyRetryEnabled && !settings.disabled && !state.disabled && !settings.fixedHost && (!this.#ownership.selection || this.#ownership.selection.phase === "confirmed") && request.kind === "video" && request.routeType === "catalog-generated" && request.attributionStatus === "matched" && request.generation === state.generation && request.epoch === state.epoch && request.routePolicyRevision === this.#policyRevision && !!request.representation && state.representation === request.representation && request.authorityRevision === this.vault.identity(request.representation)?.authorityRevision;
     }
     earlyRetryAlternatives(request, demand) {
       const context = this.#earlyRetryContext(request, demand);
@@ -4479,7 +4741,10 @@
     }
     observePlaybackRate(rate) {
       const next = Number.isFinite(rate) && rate > 0 ? rate : 2;
-      if (next !== this.#effectiveRate) this.#circuits.invalidate("rate-changed");
+      if (next !== this.#effectiveRate) {
+        this.#slow.invalidate();
+        this.#circuits.invalidate("rate-changed");
+      }
       this.#effectiveRate = next;
     }
     playbackRate() {
@@ -4578,13 +4843,16 @@
       if (revision2 !== void 0 && Number.isSafeInteger(revision2) && revision2 >= this.#playbackRevision)
         this.#playbackRevision = revision2;
       if (!facts) {
+        this.#slow.invalidate();
         this.#circuits.playbackActive(false);
         return;
       }
       const tick = readMonotonic(() => this.clock.monotonicNow?.() ?? null), state = this.session.get(), requested = this.#requested.get("video");
       const identity = facts.representation ? this.vault.identity(facts.representation) : null;
-      if (!identity || state.disabled || this.settings.get().disabled || !requested || facts.generation !== state.generation || facts.epoch !== state.epoch || facts.representation !== state.representation || facts.routePolicyRevision !== this.#policyRevision || facts.authorityRevision !== identity.authorityRevision || facts.selectionRevision === void 0 || facts.selectionRevision !== requested.selectionRevision || facts.representation !== requested.representation || !Number.isFinite(facts.playableBufferSec) || facts.playableBufferSec < 0 || !Number.isFinite(facts.sampledAt) || tick === null || !Number.isFinite(facts.sampledTick) || facts.sampledTick < 0 || tick < facts.sampledTick || tick - facts.sampledTick > 2e3 || !Number.isFinite(facts.playbackRate) || facts.playbackRate <= 0 || !Number.isFinite(facts.bufferAheadSec) || facts.bufferAheadSec < 0 || !Number.isSafeInteger(facts.playbackRevision) || facts.playbackRevision < this.#playbackRevision || observation !== this.#playbackObservation)
+      if (!identity || state.disabled || this.settings.get().disabled || !requested || facts.generation !== state.generation || facts.epoch !== state.epoch || facts.representation !== state.representation || facts.routePolicyRevision !== this.#policyRevision || facts.authorityRevision !== identity.authorityRevision || facts.selectionRevision === void 0 || facts.selectionRevision !== requested.selectionRevision || facts.representation !== requested.representation || !Number.isFinite(facts.playableBufferSec) || facts.playableBufferSec < 0 || !Number.isFinite(facts.sampledAt) || tick === null || !Number.isFinite(facts.sampledTick) || facts.sampledTick < 0 || tick < facts.sampledTick || tick - facts.sampledTick > 2e3 || !Number.isFinite(facts.playbackRate) || facts.playbackRate <= 0 || !Number.isFinite(facts.bufferAheadSec) || facts.bufferAheadSec < 0 || !Number.isSafeInteger(facts.playbackRevision) || facts.playbackRevision < this.#playbackRevision || observation !== this.#playbackObservation) {
+        if (observation === this.#playbackObservation) this.#slow.invalidate();
         return;
+      }
       this.#circuits.playbackActive(true);
       this.#playbackFacts = Object.freeze({
         generation: facts.generation,
@@ -4601,6 +4869,7 @@
         playbackRevision: facts.playbackRevision
       });
       this.#playbackRevision = facts.playbackRevision;
+      this.#slow.playback(this.#playbackFacts);
     }
     completionBudget(representation, requestBytes, timingBasis2) {
       const facts = this.#playbackFacts, revision2 = this.#policyRevision;
@@ -4643,7 +4912,7 @@
       const candidates = [];
       for (const candidate of startupCandidates({
         clock: this.clock,
-        evidence: this.evidence,
+        evidence: { get: /* @__PURE__ */ __name((host, kind) => this.#capacityEvidence(host, kind), "get") },
         policy: this.#policyReader(),
         context,
         parsed,
@@ -4654,7 +4923,7 @@
         candidates.push(candidate);
       const now = this.clock.now();
       const ranked = candidates.map((candidate, index) => {
-        const metrics = evidenceMetrics(this.evidence.get(candidate.host, context.kind), now);
+        const metrics = evidenceMetrics(this.#capacityEvidence(candidate.host, context.kind), now);
         return {
           candidate,
           candidateOrder: index,
@@ -4684,7 +4953,7 @@
       const revision2 = this.#policyRevision;
       const current = /* @__PURE__ */ __name(() => this.#startupCandidateCurrent(candidate, revision2), "current");
       if (!current()) return null;
-      const prior = this.evidence.get(candidate.host, candidate.context.kind);
+      const prior = this.#capacityEvidence(candidate.host, candidate.context.kind);
       const metrics = evidenceMetrics(
         sample ? addEvidenceSample(
           prior ?? emptyEvidence(candidate.host, candidate.context.kind),
@@ -5174,6 +5443,7 @@
         ) : this.#catalogOnly(playbackDemand, parsed.host, kind, url);
       }
       if (!decision || decision.action !== "rewrite" || !allowed(decision)) {
+        if (context) this.#checkIsolation(context);
         return blocked("catalog-unavailable");
       }
       const target = replaceUrlHost(url, decision.host);
@@ -5187,7 +5457,7 @@
     }
     previewCatalogOutput(urls, kind) {
       const fixed = this.settings.get().fixedHost;
-      const hosts = fixed && isCatalogHost(fixed) ? [fixed, ...TRUSTED_CATALOG.filter((host) => host !== fixed)] : TRUSTED_CATALOG;
+      const hosts = fixed && isCatalogHost(fixed) ? [fixed] : TRUSTED_CATALOG;
       for (const source of urls) {
         const parsed = parseMediaUrl(source);
         if (!parsed?.replaceable || parsed.url.protocol !== "https:" || parsed.url.username || parsed.url.password || parsed.url.port)
@@ -5422,6 +5692,157 @@
     #measurementCurrent(context, workCurrent, isCatalogSource) {
       return workCurrent() && context.generation === this.session.get().generation && context.epoch === this.session.get().epoch && !this.session.get().disabled && this.vault.isCurrentIdentity(context) && (!this.isCatalogOnly() || isCatalogSource());
     }
+    #capacityEvidence(host, kind) {
+      const row = this.evidence.get(host, kind), since = this.#connection.capacityCutoff(kind);
+      if (!row || since === void 0) return row;
+      return { ...row, samples: row.samples.filter((sample) => sample.at > since) };
+    }
+    noteConnectivity(online) {
+      this.#connection.noteConnectivity(online);
+      if (!online) for (const kind of ["video", "audio"]) this.networkStalled(kind);
+    }
+    networkProtected(kind) {
+      const outage = this.#connection.current(kind);
+      return !!outage && this.vault.isCurrentIdentity(outage.identity);
+    }
+    networkRestored(kind) {
+      const identity = this.#connection.restored(kind);
+      return !!identity && this.vault.isCurrentIdentity(identity) && this.#requested.get(kind)?.representation === identity.representation;
+    }
+    networkStalled(kind) {
+      const pending = this.#connection.waiting(kind, this.#circuitTick());
+      if (pending) this.#protect(pending.identity);
+    }
+    retryConnection() {
+      const tick = this.#circuitTick();
+      if (tick !== null) this.#connection.retry(tick);
+    }
+    startupDisconnected(context) {
+      if (this.#startupExhausted.has(context.representation)) this.#protect(context);
+    }
+    #protect(identity) {
+      const tick = this.#circuitTick();
+      if (tick === null || this.session.get().disabled || this.settings.get().disabled || !this.vault.isCurrentIdentity(identity))
+        return;
+      this.#connection.protect(identity, tick, this.#ownership.dispatchSequence, this.clock.now());
+      if (identity.kind === "video") {
+        this.#retryPermits.clear();
+        this.#retryEvidence.reset();
+        this.#pendingXhrTimeouts.clear();
+        this.#slow.reset();
+      }
+    }
+    // Probe-only admission. Normal player requests always go through the full restrictions.
+    #probeChoices(context) {
+      const kind = context.kind, rep = context.representation;
+      const source = this.isCatalogOnly() ? this.#catalogSource(context) : this.vault.rootUrl(rep);
+      const parsed = source && parseMediaUrl(source);
+      if (!source || !parsed || !parsed.replaceable || this.vault.source(rep) !== "trusted-api" || this.#hostLockedStreams.has(mediaIdentity(source) ?? "") || !this.vault.isCurrentIdentity(context))
+        return [];
+      const policy = this.#policyReader();
+      const pool = [
+        ...startupCandidates({
+          clock: this.clock,
+          evidence: this.evidence,
+          context,
+          parsed,
+          source,
+          catalogCursor: 0,
+          limit: TRUSTED_CATALOG.length + 2,
+          policy: {
+            ...policy,
+            hardRestriction: /* @__PURE__ */ __name((host, k) => {
+              const reason = policy.hardRestriction(host, k);
+              return reason === "circuit-open" ? null : reason;
+            }, "hardRestriction")
+          }
+        })
+      ];
+      const native = this.vault.candidates(rep, policy.unlockedNative(rep)).native;
+      const permitted = pool.filter((c) => directProbeUrl(c.url, c.host)).filter(
+        (c) => c.type !== "native-signed" || native.some(
+          (n) => n.activelyExplorable && n.host === c.host && this.vault.resolve(n.handle, context) === c.url
+        )
+      );
+      const open = permitted.filter((c) => !this.#hardRestriction(c.host, kind));
+      if (open.length) return open;
+      const normal = this.#choose(
+        context,
+        this.#demandFor(rep, kind),
+        "request",
+        null,
+        source,
+        void 0,
+        null,
+        void 0,
+        { preview: true }
+      );
+      if (normal.action !== "block") return [];
+      const now = this.clock.now(), peers = this.evidence.list(kind);
+      return permitted.filter((c) => {
+        const row = this.evidence.get(c.host, kind), control = this.evidence.control(c.host, kind);
+        return row && control.synchronized && control.stamp && this.#hardRestriction(c.host, kind) === "circuit-open" && lastNetworkFailure(row, now) !== null && (correlatedFailure(row, peers, now) || this.#connection.current(kind)?.offline);
+      });
+    }
+    #checkIsolation(context) {
+      if (this.networkProtected(context.kind)) return;
+      if (!this.evidence.list(context.kind).some((row) => lastNetworkFailure(row, this.clock.now()) !== null))
+        return;
+      const choices = this.#probeChoices(context);
+      if (choices.length && choices.every((c) => this.#hardRestriction(c.host, context.kind) === "circuit-open"))
+        this.#protect(context);
+    }
+    networkProbe() {
+      const tick = this.#circuitTick();
+      for (const [kind, outage] of this.#connection.outages()) {
+        if (this.#connection.delay(outage, tick) !== 0) continue;
+        const context = outage.identity, revision2 = this.#policyRevision;
+        const choices = this.#probeChoices(context);
+        const selected = choices[outage.attempts % choices.length];
+        if (!selected) continue;
+        const { host, url } = selected, isolated = this.#hardRestriction(host, kind) === "circuit-open";
+        const stamp = isolated ? this.evidence.control(host, kind).stamp : null;
+        if (isolated && !stamp) continue;
+        const current = /* @__PURE__ */ __name(() => this.#connection.current(kind) === outage && outage.identity === context && !this.session.get().disabled && !this.settings.get().disabled && this.vault.isCurrentIdentity(context) && revision2 === this.#policyRevision, "current");
+        const eligible = /* @__PURE__ */ __name(() => current() && this.#probeChoices(context).some(
+          (c) => c.host === host && c.url === url && c.type === selected.type
+        ) && current(), "eligible");
+        if (!eligible()) continue;
+        const attempt = ++outage.attempts;
+        outage.expedited = false;
+        let used = false;
+        const isCurrent = /* @__PURE__ */ __name(() => outage.attempts === attempt && eligible() && (stamp ? sameCircuitStamp(stamp, this.evidence.control(host, kind).stamp) : !this.#hardRestriction(host, kind)) && current(), "isCurrent");
+        return Object.freeze({
+          host,
+          url,
+          isCurrent,
+          accept: /* @__PURE__ */ __name(async (valid) => {
+            if (used) return false;
+            used = true;
+            if (!valid() || !isCurrent()) return false;
+            if (stamp) {
+              const result = await this.evidence.tryReconnect?.(
+                host,
+                kind,
+                stamp,
+                () => valid() && isCurrent()
+              );
+              if (result?.status !== "committed") return false;
+            }
+            if (!valid() || outage.attempts !== attempt || !eligible() || this.#hardRestriction(host, kind) || !current())
+              return false;
+            const source = this.isCatalogOnly() ? this.#catalogSource(context) : this.vault.rootUrl(context.representation);
+            if (!source || !current()) return false;
+            const decision = this.commitStartupChoice(source, selected, "connection-restored");
+            if (!decision || !current() || !this.#decisionAllowed(decision, context, kind) || this.#plans.get(context.representation) !== decision)
+              return false;
+            this.#connection.restore(context, this.#ownership.dispatchSequence);
+            return true;
+          }, "accept")
+        });
+      }
+      return null;
+    }
     async observe(observation) {
       const receipt = this.#ownership.beginObservation(observation);
       if (!receipt) return;
@@ -5498,22 +5919,103 @@
           );
           return;
         }
+        const owner = observation.request && this.#ownership.owner(observation.request);
+        const sequence = owner?.dispatchSequence;
+        const context = representation && this.vault.identity(representation);
+        const { host, kind, sample } = result;
+        const connection = this.#connection;
+        const expired = /* @__PURE__ */ __name(() => connection.expired(kind, sequence), "expired");
+        const direct = host === observation.targetHost && observation.trustedTerminal !== false;
+        const pending = connection.waiting(kind, terminalTick);
+        if (result.type === "success" && expired()) return;
         if (result.type === "failure") {
+          if (networkFailure(sample.failureKind) && (!direct || expired() || sample.failureKind === "timeout" && observation.timingBasis === "xhr-terminal" && (kind === "video" && !observation.nativeXhrTimeout || sequence === void 0 || terminalTick === null)))
+            return;
           if (observation.nativeXhrTimeout === true && observation.status === 0 && result.kind === "video" && result.sample.failureKind === "timeout" && result.host === observation.targetHost && terminalTick !== null && controlsCurrent())
             this.#notePendingXhrTimeout(observation, receipt, result.host, terminalTick);
           releaseFailure = this.#circuits.failure(result.host, result.kind);
+          if (networkFailure(sample.failureKind)) {
+            if (!context || !controlsCurrent()) return;
+            if (this.networkProtected(kind)) return;
+            if (pending && pending.host === host) return;
+            const demand = this.#demandFor(context.representation, kind);
+            if (!connection.online || this.settings.get().fixedHost || pending || this.#choose(
+              context,
+              demand,
+              "verified-failure",
+              host,
+              void 0,
+              void 0,
+              null,
+              void 0,
+              { preview: true }
+            ).action === "block") {
+              if (controlsCurrent()) this.#protect(context);
+              return;
+            }
+            if (!controlsCurrent()) return;
+            const revision2 = this.#policyRevision;
+            if (terminalTick !== null)
+              connection.defer({
+                identity: context,
+                host,
+                started: terminalTick,
+                through: this.#ownership.dispatchSequence,
+                receipt,
+                sample,
+                valid: /* @__PURE__ */ __name(() => valid() && catalogObserved() && revision2 === this.#policyRevision && this.vault.isCurrentIdentity(context), "valid")
+              });
+            this.recover(
+              context.representation,
+              demand,
+              "verified-failure",
+              host,
+              observation.request?.expectedBytes ?? null,
+              observation.request?.timingBasis
+            );
+            return;
+          }
+          if (pending?.host === host) connection.discard(pending);
         }
+        const delivered = result.type === "success" && direct && observation.status >= 200 && observation.status < 300 && sequence !== void 0 && observation.responseUrlMatchesRequest !== false && observation.speedEligible !== false && observation.bytes > 0 && observation.elapsedMs > 0;
+        const qualifies = delivered && circuitCreditEligible(observation, sample);
+        const outage = connection.current(kind);
+        if (outage && result.type === "success" && (sequence === void 0 || sequence <= outage.through))
+          return;
+        if (delivered && pending && host === pending.host && sequence > pending.through)
+          connection.discard(pending);
         const saved = await this.evidence.commit(
           result.host,
           result.kind,
           result.sample,
           receipt,
-          () => valid() && catalogObserved()
+          () => valid() && catalogObserved() && (result.type === "failure" || !expired() && (!outage || connection.current(kind) === outage && controlsCurrent()))
         );
         confirmed = saved.status === "committed";
         this.#circuits.persisted(result.host, result.kind, confirmed);
         if (saved.status === "unconfirmed") throw saved.error ?? Error("Evidence write unconfirmed");
-        if (result.type === "success" && confirmed && circuitCreditEligible(observation, result.sample))
+        if (delivered && context && controlsCurrent() && !expired()) {
+          if (outage && connection.current(kind) === outage && sequence > outage.through && confirmed) {
+            connection.restore(context, this.#ownership.dispatchSequence);
+          }
+          if (qualifies && confirmed && !this.networkProtected(kind)) {
+            connection.capacityConfirmed(kind);
+            if (!outage) this.#recordSlowTransfer(observation, sample, terminalTick);
+            if (pending && pending.host !== host && sequence > pending.through && connection.waiting(kind, this.#circuitTick()) === pending) {
+              const committed = await this.evidence.commit(
+                pending.host,
+                kind,
+                pending.sample,
+                pending.receipt,
+                () => controlsCurrent() && catalogObserved() && !this.#hardRestriction(pending.host, kind) && connection.waiting(kind, this.#circuitTick()) === pending
+              );
+              connection.discard(pending);
+              if (committed.status === "unconfirmed")
+                throw committed.error ?? Error("Evidence write unconfirmed");
+            }
+          }
+        }
+        if (result.type === "success" && confirmed && !outage && !this.networkProtected(kind) && circuitCreditEligible(observation, result.sample))
           credit = {
             host: result.host,
             kind: result.kind,
@@ -5533,7 +6035,7 @@
         if (result.type === "success") {
           const request = observation.request;
           if (request && !this.#retryEvidence.isSuppressed(request.requestId) && retryTransportEligible(request, observation) && this.evidence.get(observation.targetHost, "video")?.samples.some(
-            (sample) => sample.requestId === request.requestId && sample.at === observation.completedAt && sample.outcome === "success" && sample.source === "transport"
+            (sample2) => sample2.requestId === request.requestId && sample2.at === observation.completedAt && sample2.outcome === "success" && sample2.source === "transport"
           )) {
             this.#retryEvidence.record(request, observation, () => this.clock.now());
           }
@@ -5685,6 +6187,8 @@
       );
       const selection = this.#ownership.selection;
       return Object.freeze({
+        connection: this.#connection.status(this.#circuitTick()),
+        insufficient: !!session.representation && this.slowChallengeNeeded(session.representation),
         currentCapacity,
         circuits,
         selection: selectionSummary(
@@ -5711,7 +6215,7 @@
         return !settings.disabled && !state.disabled && vaultCurrent && state.generation === session.generation && state.epoch === session.epoch && identity.generation === state.generation && identity.epoch === state.epoch && state.representation === representation && this.#policyRevision === revision2 && this.#planIdentities.get(representation) === identity && this.#plans.get(representation) === plan;
       }, "current");
       if (!current() || !this.#decisionAllowed(plan, identity, "video")) return null;
-      const evidence = this.evidence.get(plan.host, "video"), now = this.clock.now();
+      const evidence = this.#capacityEvidence(plan.host, "video"), now = this.clock.now();
       const metrics = evidenceMetrics(evidence, now, this.#requested.get("video")?.timingBasis);
       const requestBytes = this.#requested.get("video")?.expectedBytes ?? null;
       const budget = this.completionBudget(
@@ -5766,16 +6270,49 @@
         action: { action: "route-fallback", id: actionId, kind, identity, decision }
       });
     }
-    #choose(context, demand, boundary, failedHost, sourceUrl, reuse, requestBytes = null, timingBasis2, { preview = false, audioRange = false } = {}) {
-      const settings = this.settings.get();
-      const { disabledCatalogHosts, defaultUnavailableHosts } = catalogRestrictions(
-        settings.catalogOverrides
+    #recordSlowTransfer(observation, sample, terminalTick) {
+      const request = observation.request && this.#ownership.owner(observation.request);
+      if (!request?.representation || request.kind !== "video" || request.targetHost !== observation.finalHost || request.targetHost !== observation.targetHost || observation.responseUrlMatchesRequest !== true || observation.timingBasis === "probe-reader" || observation.speedEligible === false || sample.throughputMbps === null || terminalTick === null || !this.#slowOwnerCurrent(request.representation, request.targetHost, "record"))
+        return;
+      const demand = this.#demandFor(request.representation, "video");
+      this.#slow.record(request, sample.throughputMbps < demand.requiredMbps, terminalTick);
+    }
+    #slowOwnerCurrent(representation, host, action) {
+      const facts = this.#playbackFacts, request = this.#requested.get("video");
+      if (!facts || !request || facts.representation !== representation || request.representation !== representation || request.targetHost !== host || this.#ownership.selection?.phase !== "confirmed" || this.#ownership.selection.revision !== facts.selectionRevision || this.networkProtected("video") || !this.#circuitOwnerCurrent(request))
+        return false;
+      const tick = this.#circuitTick();
+      return tick !== null && tick >= facts.sampledTick && tick - facts.sampledTick <= 2e3 && this.#playbackFacts === facts && this.#requested.get("video") === request && this.#plans.get(representation)?.id === request.decisionId && facts.playbackRate === this.#effectiveRate && (action === "record" || this.#slow.sustained(tick)) && (action !== "switch" || this.#slow.pressured(tick));
+    }
+    slowChallengeNeeded(representation) {
+      if (!this.#slow.sustained(this.#circuitTick()) || this.settings.get().fixedHost) return false;
+      const plan = this.#plans.get(representation), context = this.#planIdentities.get(representation);
+      if (!context || !plan?.host || plan.action === "block" || !this.#slowOwnerCurrent(representation, plan.host, "challenge"))
+        return false;
+      const input = this.#selectionPool(context, this.settings.get().catalogOverrides);
+      if (!input) return false;
+      const ranking = rankRoutes(
+        {
+          ...input,
+          demand: this.#demandFor(representation, "video"),
+          fixedHost: null,
+          current: null,
+          boundary: "request",
+          failedHost: null
+        },
+        this.clock.now()
       );
+      return ranking.some(
+        (row) => row.eligible && row.candidate.host === plan.host && recentCapacity(row)
+      ) && !ranking.some((row) => row.eligible && adequateCapacity(row)) && this.#plans.get(representation) === plan && this.#slowOwnerCurrent(representation, plan.host, "challenge");
+    }
+    #selectionPool(context, overrides, sourceUrl) {
+      const { disabledCatalogHosts, defaultUnavailableHosts } = catalogRestrictions(overrides);
       const restriction = this.restrictions.snapshot(context.kind);
       const unlocked = this.#unlockedNative.get(context.representation) ?? /* @__PURE__ */ new Set();
       const routes = this.vault.candidates(context.representation, unlocked);
       const root = this.isCatalogOnly() ? this.#catalogSource(context, sourceUrl) ?? "" : sourceUrl ?? this.vault.rootUrl(context.representation) ?? "";
-      if (this.isCatalogOnly() && !root) return this.#block("catalog-unreplaceable", null);
+      if (this.isCatalogOnly() && !root) return null;
       const candidates = selectionCandidates(
         context,
         root,
@@ -5784,6 +6321,22 @@
         () => this.isCatalogOnly(),
         (url, host) => this.#incompatible(url, host)
       );
+      return {
+        candidates,
+        evidenceFor: /* @__PURE__ */ __name((host, kind) => this.#capacityEvidence(host, kind), "evidenceFor"),
+        restrictions: {
+          disabledCatalogHosts,
+          defaultUnavailableHosts,
+          blackHosts: restriction.blackHosts,
+          deadHosts: restriction.deadHosts,
+          hostLocked: /* @__PURE__ */ new Set()
+        }
+      };
+    }
+    #choose(context, demand, boundary, failedHost, sourceUrl, reuse, requestBytes = null, timingBasis2, { preview = false, audioRange = false } = {}) {
+      const settings = this.settings.get();
+      const pool = this.#selectionPool(context, settings.catalogOverrides, sourceUrl);
+      if (!pool) return this.#block("catalog-unreplaceable", null);
       const current = reuse ?? (preview ? void 0 : this.#currentPlan(context.representation)), affinity = this.session.get().affinity;
       const currentRoute = boundary === "representation" && context.kind === "video" && affinity ? { type: affinity.type, host: affinity.host } : current && current.action !== "block" && current.host ? { type: current.routeType, host: current.host } : context.kind === "video" && affinity ? { type: affinity.type, host: affinity.host } : null;
       const input = {
@@ -5797,28 +6350,29 @@
           playableBufferSec: null,
           sampledAt: this.clock.now()
         },
-        candidates,
-        evidenceFor: /* @__PURE__ */ __name((host, kind) => this.evidence.get(host, kind), "evidenceFor"),
-        restrictions: {
-          disabledCatalogHosts,
-          defaultUnavailableHosts,
-          blackHosts: restriction.blackHosts,
-          deadHosts: restriction.deadHosts,
-          hostLocked: /* @__PURE__ */ new Set()
-        },
+        ...pool,
         demand,
         fixedHost: settings.fixedHost,
         current: currentRoute,
         boundary,
         failedHost
       };
-      const ranking = rankRoutes(input, this.clock.now());
+      const ranked = rankRoutes(input, this.clock.now());
+      const automaticTick = boundary === "request" && context.kind === "video" && !settings.fixedHost && !preview && currentRoute ? this.#circuitTick() : null;
+      const ranking = automaticTick !== null && ranked.some((row) => row.eligible && row.candidate.host === currentRoute?.host) ? ranked.filter(
+        (row) => row.candidate.host === currentRoute?.host || !this.#slow.cooling(row.candidate.host, automaticTick)
+      ) : ranked;
       const reusable = reuse && this.#decisionAllowed(reuse, context, demand.kind) && retainedRoute(input, ranking)?.candidate.host === reuse.host ? reuse : null;
       const pending = audioRange && !settings.fixedHost ? this.#audioRanges.avoided(context, this.#circuitTick()) : sourceUrl && boundary === "request" && timingBasis2 === "xhr-terminal" && context.kind === "video" && this.#pendingXhrTimeouts.size ? this.#pendingXhrTimeoutHosts(context) : null;
-      if (reusable && !pending?.has(reusable.host ?? "")) return reusable;
-      const id2 = preview ? decisionId("output-preview") : this.#nextId();
-      const ordinary = reusable ?? chooseRoute(input, this.clock, id2, ranking);
-      const decision = sourceUrl && ordinary.action !== "block" && ordinary.host && pending?.has(ordinary.host) ? this.#chooseXhrAlternative(
+      let improvement = null;
+      if (reusable && !pending?.has(reusable.host ?? "")) {
+        if (automaticTick !== null && sourceUrl && timingBasis2 && timingBasis2 !== "probe-reader" && this.#slow.sustained(automaticTick) && this.#slow.pressured(automaticTick))
+          improvement = this.#slowAlternative(context, sourceUrl, input, ranking, pending);
+        if (!improvement) return reusable;
+      }
+      const id2 = improvement?.id ?? (preview ? decisionId("output-preview") : this.#nextId());
+      const ordinary = improvement ?? reusable ?? chooseRoute(input, this.clock, id2, ranking);
+      const decision = sourceUrl && ordinary.action !== "block" && ordinary.host && pending?.has(ordinary.host) ? this.#chooseAlternative(
         context,
         sourceUrl,
         input,
@@ -5832,7 +6386,18 @@
       this.#emit({ type: "route-planned", at: this.clock.now(), decision });
       return decision;
     }
-    #chooseXhrAlternative(context, url, input, ranking, id2, reuse) {
+    #slowAlternative(context, source, input, ranking, avoided) {
+      const active = ranking.find((row) => row.eligible && row.candidate.host === input.current?.host);
+      if (!active || adequateCapacity(active) || !this.#slowOwnerCurrent(context.representation, active.candidate.host, "switch"))
+        return null;
+      const candidates = ranking.filter(
+        (row) => row.eligible && !avoided?.has(row.candidate.host) && improvesSlowRoute(active, row)
+      );
+      if (!candidates.length) return null;
+      const better = this.#chooseAlternative(context, source, input, candidates, this.#nextId());
+      return better && better.action !== "block" && this.#slowOwnerCurrent(context.representation, active.candidate.host, "switch") ? { ...better, reason: "slow-alternative", ranking } : null;
+    }
+    #chooseAlternative(context, url, input, ranking, id2, reuse) {
       let remaining = ranking;
       while (remaining.length) {
         const choice = chooseRoute(input, this.clock, id2, remaining);
@@ -5858,7 +6423,7 @@
       const decision = chooseRoute(
         {
           candidates,
-          evidenceFor: /* @__PURE__ */ __name((host, kind) => this.evidence.get(host, kind), "evidenceFor"),
+          evidenceFor: /* @__PURE__ */ __name((host, kind) => this.#capacityEvidence(host, kind), "evidenceFor"),
           restrictions: {
             ...catalogRestrictions(settings.catalogOverrides),
             blackHosts: restriction.blackHosts,
@@ -5993,6 +6558,7 @@
         this.#planRevisions.set(representation, ++this.#routeSerial);
       this.#plans.set(representation, decision);
       this.#planIdentities.set(representation, identity);
+      if (decision.action === "block") this.#checkIsolation(identity);
     }
     #nextId() {
       return decisionId(`decision-${++this.#serial}`);
@@ -6069,10 +6635,25 @@
   // src-v2/application/measurement/measurement-controller.ts
   var COOLDOWN_MS = 10 * 6e4;
   var TIMEOUT_MS = 3e3;
+  var LIMITED_PROBE_MS = 2e3;
   var healthProbeLimit = /* @__PURE__ */ __name((demand) => demand.highDemand ? 768 * 1024 : 384 * 1024, "healthProbeLimit");
   var startupDemandRatio = /* @__PURE__ */ __name((safeMbps, demand) => safeMbps / (demand?.requiredMbps ?? Infinity), "startupDemandRatio");
   var nextCursor = /* @__PURE__ */ __name((cursor) => Number.isSafeInteger(cursor) && cursor >= 0 && cursor < Number.MAX_SAFE_INTEGER ? cursor + 1 : 0, "nextCursor");
   var cancellationReason = /* @__PURE__ */ __name((signal) => "reason" in signal ? signal.reason : new DOMException("Aborted", "AbortError"), "cancellationReason");
+  async function untilCancelled(signal, work) {
+    let stop;
+    const cancelled = new Promise((resolve) => {
+      stop = /* @__PURE__ */ __name(() => resolve(null), "stop");
+      if (signal.aborted) stop();
+      else signal.addEventListener("abort", stop, { once: true });
+    });
+    try {
+      return await Promise.race([work, cancelled]);
+    } finally {
+      signal.removeEventListener("abort", stop);
+    }
+  }
+  __name(untilCancelled, "untilCancelled");
   var MeasurementController = class {
     constructor(routes, meta, probe, now, scheduler, rangeMetadata, random = () => 0, settings, monotonicNow = () => null, ids, readStartupSeeking, isActuallyVisible = () => true) {
       this.routes = routes;
@@ -6105,6 +6686,7 @@
     }
     #disposed = false;
     #running = null;
+    #connection = null;
     #failedAt = null;
     #planning = null;
     #preferNative = false;
@@ -6166,9 +6748,12 @@
     }
     cancel(reason) {
       const running = this.#running;
+      const connection = this.#connection;
       this.#planning = null;
       this.#running = null;
+      this.#connection = null;
       running?.controller.abort(reason);
+      connection?.abort(reason);
     }
     willGateStartup(url) {
       const marker = this.#marker;
@@ -6178,7 +6763,7 @@
       return this.#startupCurrent(marker) && !!this.routes.startupOptions(url)?.candidates.length && this.#startupCurrent(marker);
     }
     #startupCurrent(marker) {
-      return !this.#disposed && marker === this.#marker && this.#startupLease.phase !== "closed";
+      return !this.#networkProtected() && !this.#connection && !this.#disposed && marker === this.#marker && this.#startupLease.phase !== "closed";
     }
     #startupSeeking() {
       if (this.#readingStartupSeeking) return true;
@@ -6299,7 +6884,7 @@
       if (lease.phase === "available" || lease.phase === "closed" || lease.controller !== controller || startupTransition(lease.phase, "probe").reason !== "accepted")
         return;
       lease.phase = "probing";
-      const current = /* @__PURE__ */ __name(() => this.#startupLease === lease && this.#marker === marker && !this.#disposed, "current");
+      const current = /* @__PURE__ */ __name(() => this.#startupCurrent(marker) && this.#startupLease === lease, "current");
       const results = [];
       const { startedTick, deadlineTick } = lease;
       let timer = null;
@@ -6367,7 +6952,7 @@
         controller.signal.removeEventListener("abort", aborted);
         controller.abort("startup-complete");
       }
-      if (marker !== this.#marker) return;
+      if (!current()) return;
       if (releaseReason === "clock-invalid") {
         this.#startupState = Object.freeze({
           ...this.#startupState,
@@ -6416,6 +7001,10 @@
         valid.length ? "startup-preflight" : "startup-inconclusive"
       ) : this.routes.commitStartupChoice(url, null, "startup-exhausted");
       if (!current()) return;
+      if (result === "none" && options.candidates[0] && (releaseReason === "deadline" || results.some((r) => r.reason === "network" || r.reason === "timeout"))) {
+        this.routes.startupDisconnected?.(options.candidates[0].context);
+        if (this.#startupLease !== lease || marker !== this.#marker || this.#disposed) return;
+      }
       this.#startupQualifiedHosts = Object.freeze(
         [...valid].sort(compare).map((result2) => result2.candidate.host)
       );
@@ -6446,7 +7035,7 @@
             result2.bytes,
             result2.elapsedMs,
             result2.ttfbMs,
-            () => !this.#disposed && marker === this.#marker,
+            () => !this.#networkProtected() && !this.#disposed && marker === this.#marker,
             result2
           ).catch(() => void 0);
         }
@@ -6478,10 +7067,80 @@
       ) : null;
       return evaluatedProbeResult(candidate, result, rangeValid, metrics);
     }
+    #networkProtected() {
+      return this.routes.networkProtected?.("video") === true || this.routes.networkProtected?.("audio") === true;
+    }
+    #connectionAllowed(status) {
+      return status.generationActive && status.visible && !status.disabled && !this.settings?.get().disabled && this.isActuallyVisible() && status.playbackCurrent?.() !== false;
+    }
+    async #checkConnection(status) {
+      const controller = new AbortController(), marker = this.#marker;
+      this.#connection = controller;
+      const started = readMonotonic(this.monotonicNow);
+      let stop;
+      let accepted = false;
+      const owned = /* @__PURE__ */ __name(() => this.#connection === controller && !this.#disposed && marker === this.#marker, "owned");
+      const valid = /* @__PURE__ */ __name(() => {
+        if (!owned() || !this.#connectionAllowed(status) || !this.#networkProtected()) return false;
+        const tick = readMonotonic(this.monotonicNow);
+        return started !== null && tick !== null && tick >= started && tick - started < LIMITED_PROBE_MS && !controller.signal.aborted && owned();
+      }, "valid");
+      let host = null;
+      try {
+        if (!valid()) return;
+        const candidate = this.routes.networkProbe?.();
+        if (!candidate || !candidate.isCurrent() || !valid()) return;
+        host = candidate.host;
+        const limit = STARTUP_CACHED_REACHABILITY_BYTES;
+        this.#snapshot = Object.freeze({ state: "running", reason: "connection-check", host });
+        stop = this.scheduler.timeout(() => controller.abort("timeout"), LIMITED_PROBE_MS);
+        if (!valid() || !candidate.isCurrent() || !owned()) return;
+        const result = await untilCancelled(
+          controller.signal,
+          this.probe.read({
+            url: candidate.url,
+            host,
+            limit,
+            signal: controller.signal,
+            completionReason: "connection-check-complete"
+          })
+        );
+        if (result?.status === 206 && result.directRange && result.payloadValid === true && result.bytes === limit && result.receivedBytes === limit && result.range?.startByte === 0 && result.range.endByte === limit - 1 && Number.isSafeInteger(result.range.totalBytes) && result.range.totalBytes >= limit && candidate.isCurrent() && valid())
+          accepted = await untilCancelled(controller.signal, candidate.accept(valid)) === true;
+      } catch {
+      } finally {
+        stop?.();
+        if (owned()) {
+          this.#connection = null;
+          this.#snapshot = Object.freeze({
+            state: accepted ? "complete" : host ? "failed" : "waiting",
+            reason: accepted ? "connection-restored" : host ? "connection-unavailable" : "network-protected",
+            host
+          });
+        }
+      }
+    }
     tick(status) {
       if (this.#disposed) return;
       this.#lastStatus = status;
-      const unsafe = this.#unsafeReason(status);
+      if (this.#networkProtected()) {
+        if (this.#running || this.#planning) this.cancel("network-protected");
+        if (this.#startupLease.phase === "reserved" || this.#startupLease.phase === "probing")
+          this.#closeStartup("network-protected");
+        if (!this.#connectionAllowed(status)) {
+          this.cancel("playback-inactive");
+          this.#snapshot = Object.freeze({
+            state: "waiting",
+            reason: "network-protected",
+            host: null
+          });
+        } else if (!this.#connection && !this.#disposed && this.#lastStatus === status)
+          void this.#checkConnection(status);
+        return;
+      }
+      if (this.#connection) this.cancel("network-ended");
+      const slow = this.#running?.slow ?? (status.playableBufferSec >= 12 && status.playableBufferSec < 30);
+      const unsafe = this.#unsafeReason(status, slow, !!this.#running);
       if (this.#running && unsafe) {
         this.cancel(unsafe);
         this.#snapshot = Object.freeze({ ...this.#snapshot, state: "cancelled", reason: unsafe });
@@ -6497,9 +7156,9 @@
         return;
       }
       if (this.#failedAt !== null && this.now() - this.#failedAt < COOLDOWN_MS) return;
-      void this.#tryStart(status);
+      void this.#tryStart(status, slow);
     }
-    async #tryStart(status) {
+    async #tryStart(status, slow) {
       if (!status.representation || !status.demand || this.#running || this.#planning) return;
       const planning = {};
       this.#planning = planning;
@@ -6507,6 +7166,7 @@
       const planningMarker = this.#marker;
       const round = {
         id: this.ids?.next("challenge") ?? "",
+        slow,
         generation: null,
         priorityUnavailable: false
       };
@@ -6517,7 +7177,7 @@
         await this.meta.withLock((lock) => {
           if (planningMarker !== this.#marker || this.#planning !== planning) return;
           const current2 = this.#lastStatus;
-          if (!current2 || this.#unsafeReason(current2) || current2.representation !== status.representation || !current2.demand)
+          if (!current2 || this.#unsafeReason(current2, slow) || current2.representation !== status.representation || !current2.demand)
             return;
           at = this.now();
           const meta = this.meta.get();
@@ -6539,7 +7199,7 @@
         });
         if (planningMarker !== this.#marker || this.#planning !== planning) return;
         const current = this.#lastStatus;
-        if (!current || this.#unsafeReason(current) || current.representation !== status.representation)
+        if (!current || this.#unsafeReason(current, slow) || current.representation !== status.representation)
           return;
         const planned = first;
         if (planned && this.routes.isCatalogOnly() && planned.decision.routeType !== "catalog-generated")
@@ -6555,7 +7215,7 @@
         }
         this.#preferNative = !this.#preferNative;
         const controller = new AbortController(), marker = this.#marker;
-        running = { controller, marker };
+        running = { controller, marker, slow };
         this.#running = running;
         await this.#runRound(planned, status, controller, marker, cursor, round);
       } catch {
@@ -6573,7 +7233,7 @@
       }
     }
     #reserveChallenge(status, preferNative, excluded, cursor, lock, round, valid, allowNative = true) {
-      if (!valid() || this.#unsafeReason(status) || !status.representation || !status.demand)
+      if (!valid() || this.#unsafeReason(status, round.slow) || !status.representation || !status.demand || round.slow && lock?.exclusive !== true)
         return null;
       const coordination = this.ids ? this.meta.coordination?.(lock) : null;
       if (round.generation !== null && coordination && coordination.generation !== round.generation)
@@ -6630,9 +7290,10 @@
       const excluded = /* @__PURE__ */ new Set();
       let catalogCount = 0, nativeCount = 0;
       let next = first;
-      for (let index = 0; index < 3 && next?.url && !controller.signal.aborted; index++) {
+      const limit = round.slow ? 2 : 3;
+      for (let index = 0; index < limit && next?.url && !controller.signal.aborted; index++) {
         const current = this.#lastStatus ?? status;
-        const unsafe = this.#unsafeReason(current);
+        const unsafe = this.#unsafeReason(current, round.slow);
         if (unsafe || marker !== this.#marker || current.representation !== status.representation) {
           controller.abort(unsafe ?? "representation-changed");
           break;
@@ -6647,7 +7308,7 @@
         else catalogCount++;
         this.#snapshot = Object.freeze({
           state: "running",
-          reason: "candidate-" + (index + 1),
+          reason: (round.slow ? "slow-candidate-" : "candidate-") + (index + 1),
           // Preserve the injected clock read before publishing the running snapshot.
           host: (this.now(), applied.decision.host),
           range: {
@@ -6655,8 +7316,8 @@
             sizeKnown: range?.sizeKnown ?? false
           }
         });
-        await this.#runCandidate(applied, status.demand, controller, marker, range);
-        if (index === 2 || controller.signal.aborted || marker !== this.#marker || this.#running?.controller !== controller)
+        await this.#runCandidate(applied, status.demand, controller, marker, range, round.slow);
+        if (index + 1 === limit || controller.signal.aborted || marker !== this.#marker || this.#running?.controller !== controller)
           break;
         cursor = nextCursor(cursor);
         next = await this.meta.withLock((lock) => {
@@ -6681,18 +7342,22 @@
           reason: String(controller.signal.reason ?? "cancelled").slice(0, 48)
         });
     }
-    async #runCandidate(applied, demand, round, marker, range) {
+    async #runCandidate(applied, demand, round, marker, range, slow) {
       this.now();
       const limit = healthProbeLimit(demand);
       const controller = new AbortController();
       const cancel = /* @__PURE__ */ __name(() => controller.abort(round.signal.reason), "cancel");
       round.signal.addEventListener("abort", cancel, { once: true });
-      const stopTimeout = this.scheduler.timeout(() => controller.abort("timeout"), TIMEOUT_MS);
+      const started = slow ? readMonotonic(this.monotonicNow) : null;
+      const stopTimeout = this.scheduler.timeout(
+        () => controller.abort("timeout"),
+        slow ? LIMITED_PROBE_MS : TIMEOUT_MS
+      );
       let result;
       const source = range ? this.rangeMetadata?.resolve(range.handle, range.identity) : null;
       const usesRange = !!source && !!applied.url && applied.decision.routeType === "catalog-generated" && mediaIdentity(source) === mediaIdentity(applied.url);
       const startByte = usesRange ? range.startByte : 0;
-      const workCurrent = /* @__PURE__ */ __name(() => !this.#disposed && marker === this.#marker && this.#running?.controller === round && !round.signal.aborted, "workCurrent");
+      const workCurrent = /* @__PURE__ */ __name(() => !this.#networkProtected() && (!slow || !!this.#lastStatus && !this.#unsafeReason(this.#lastStatus, true, true)) && !this.#disposed && marker === this.#marker && this.#running?.controller === round && !round.signal.aborted, "workCurrent");
       try {
         if (!applied.isCurrent()) {
           round.abort("source-changed");
@@ -6702,8 +7367,13 @@
           round.abort("hidden");
           return;
         }
-        if (!workCurrent() || controller.signal.aborted) return;
-        result = await this.probe.read({
+        if (!workCurrent() || controller.signal.aborted || slow && (started === null || !this.#lastStatus || this.#unsafeReason(this.#lastStatus, true)))
+          return;
+        if (slow && (!applied.isCurrent() || marker !== this.#marker || controller.signal.aborted || round.signal.aborted || this.#running?.controller !== round || this.#disposed)) {
+          round.abort("source-changed");
+          return;
+        }
+        const pending = this.probe.read({
           url: applied.url,
           host: applied.decision.host,
           limit,
@@ -6711,12 +7381,26 @@
           signal: controller.signal,
           completionReason: "sample-complete"
         });
+        result = slow ? await untilCancelled(controller.signal, pending) : await pending;
       } finally {
         stopTimeout();
         round.signal.removeEventListener("abort", cancel);
       }
       if (!workCurrent() || controller.signal.aborted && controller.signal.reason !== "timeout")
         return;
+      if (!result) {
+        if (workCurrent())
+          this.#snapshot = Object.freeze({ ...this.#snapshot, state: "failed", reason: "timeout" });
+        return;
+      }
+      if (slow) {
+        const end = readMonotonic(this.monotonicNow);
+        if (started === null || end === null || end < started || end - started >= LIMITED_PROBE_MS || controller.signal.aborted) {
+          if (workCurrent())
+            this.#snapshot = Object.freeze({ ...this.#snapshot, state: "failed", reason: "timeout" });
+          return;
+        }
+      }
       if (usesRange && range && this.rangeMetadata?.resolve(range.handle, range.identity) && this.rangeMetadata.catalogSourceHandle(range.identity.representation) === range.handle) {
         if (result.status === 416)
           this.rangeMetadata.recordRangeSize(range.identity, range.handle, null);
@@ -6750,16 +7434,20 @@
         }
       });
     }
-    #unsafeReason(status) {
+    #unsafeReason(status, slow = false, inFlight = false) {
+      if (this.#networkProtected()) return "network-protected";
       if (status.disabled || this.settings?.get().disabled) return "disabled";
       if (!status.generationActive || !status.representation || !status.demand)
         return "no-representation";
       if (!status.visible || !this.isActuallyVisible()) return "hidden";
       if (status.seeking) return "seeking";
       if (status.recovering) return "recovering";
-      if (!["progress", "duplicate", "insufficient"].includes(status.progressObservation) || !stableProgress(status.stableProgressTicks, status.stableProgressMs, 20))
+      if (!["progress", "duplicate", "insufficient"].includes(status.progressObservation) || !stableProgress(status.stableProgressTicks, status.stableProgressMs, slow ? 5 : 20))
         return "awaiting-progress";
-      if (status.playableBufferSec < 30) return "low-buffer";
+      if (!Number.isFinite(status.playableBufferSec) || status.playableBufferSec < (slow ? inFlight ? 10 : 12 : 30))
+        return "low-buffer";
+      if (slow && (!inFlight && status.playableBufferSec >= 30 || status.playbackCurrent?.(inFlight ? 10 : 12) === false || !this.routes.slowChallengeNeeded?.(status.representation)))
+        return "slow-challenge-not-needed";
       return null;
     }
   };
@@ -6920,16 +7608,18 @@
   }
   __name(restored, "restored");
   var RecoveryController = class {
-    constructor(player, now, isActive = () => true, captureEligibility = () => () => true) {
+    constructor(player, now, isActive = () => true, captureEligibility = () => () => true, networkProtected = () => false) {
       this.player = player;
       this.now = now;
       this.isActive = isActive;
       this.captureEligibility = captureEligibility;
+      this.networkProtected = networkProtected;
     }
     player;
     now;
     isActive;
     captureEligibility;
+    networkProtected;
     static {
       __name(this, "RecoveryController");
     }
@@ -7233,6 +7923,7 @@
       });
     }
     #reload(token) {
+      if (this.networkProtected()) return;
       if (!this.#owns(token, this.player.controls()) || !this.isActive()) {
         this.#finish("failed", "ownership-ended");
         return;
@@ -7278,7 +7969,7 @@
           revision: Number.isSafeInteger(before.reloadRevision) ? before.reloadRevision + 1 : null
         };
         const result = prepared.dispatch(() => {
-          if (!this.#owns(token, this.player.controls()) || !this.isActive() || !ready() || this.#token !== token)
+          if (!this.#owns(token, this.player.controls()) || !this.isActive() || !ready() || this.#token !== token || this.networkProtected())
             return false;
           token.reload = { phase: "submitted", revision: token.reload.revision, at: this.now() };
           this.#reloadCount++;
@@ -7286,12 +7977,20 @@
           this.#breakerUntil = this.now() + 9e4;
           return true;
         });
+        if (token.reload.phase === "prepared") {
+          token.reload = { phase: "waiting", revision: null };
+          return;
+        }
         if (result !== null && (typeof result === "object" || typeof result === "function"))
           void Promise.resolve(result).catch(() => {
             if (this.#lifecycleSerial === lifecycle && this.#token === token)
               this.#finish("failed", "reload-rejected");
           });
       } catch (error) {
+        if (token.reload.phase === "prepared" && this.networkProtected()) {
+          token.reload = { phase: "waiting", revision: null };
+          return;
+        }
         if (this.#token === token)
           this.#finish(
             "failed",
@@ -7553,6 +8252,7 @@
     #progress = { baseline: null, ticks: 0, elapsedMs: 0 };
     #observation = "insufficient";
     #stallTicks = 0;
+    #awaitingConnection = false;
     #lastRecoveryAt = 0;
     #seekGraceUntil = 0;
     #manifestTick = 0;
@@ -7584,6 +8284,7 @@
       this.#progress = { baseline: null, ticks: 0, elapsedMs: 0 };
       this.#observation = "insufficient";
       this.#stallTicks = 0;
+      this.#awaitingConnection = false;
       this.#lastRecoveryAt = 0;
       this.#seekGraceUntil = 0;
       this.#manifestTick = 0;
@@ -7626,6 +8327,7 @@
         epoch: playbackOwner.epoch,
         representation: playbackRequest?.representation ?? playbackOwner.representation
       };
+      const previouslyStalled = this.#observation === "stalled";
       const sampled = samplePlaybackProgress(this.#progress, sample);
       this.#progress = sampled.next;
       this.#observation = sampled.observation;
@@ -7635,17 +8337,25 @@
         this.#startupObservedProgress = true;
         if (this.#startupRescue.phase !== "committed") this.#startupRescueState = "not-needed";
       }
+      if (sample.active && previouslyStalled && this.#observation === "stalled")
+        this.routes.networkStalled?.("video");
+      if (sample.active && this.#controls && controls.userRevision !== this.#controls.userRevision && (this.#snapshot.video.paused || controls.seekRevision !== this.#controls.seekRevision))
+        this.routes.retryConnection?.();
+      const protectedVideo = this.routes.networkProtected?.("video") === true;
+      const waitForNetwork = protectedVideo || this.#awaitingConnection && !progress;
+      this.#awaitingConnection = protectedVideo;
       const { active, ownedReload } = this.#advanceStall(
         video,
         controls,
         now,
         disabled,
         visible,
-        progress
+        progress,
+        waitForNetwork
       );
       const firstMediaAt = this.routes.firstMediaAt("video");
       const watchdog = this.#observeWatchdog(video, controls, now, progress, advanced, ownedReload);
-      if (!this.#stall && !this.#failedStall && !this.recovery.isRecovering() && !controls.dragging && !disabled && visible && watchdog === "recovering" && this.#observation === "stalled" && (this.#startupObservedProgress || !firstMediaAt) && now - this.#lastRecoveryAt >= 3e4) {
+      if (!this.#stall && !waitForNetwork && !this.routes.networkRestored?.("video") && !this.#failedStall && !this.recovery.isRecovering() && !controls.dragging && !disabled && visible && watchdog === "recovering" && this.#observation === "stalled" && (this.#startupObservedProgress || !firstMediaAt) && now - this.#lastRecoveryAt >= 3e4) {
         const state = this.session.get(), rep = state.representation;
         if (rep) {
           this.routes.recover(
@@ -7658,7 +8368,15 @@
           this.#lastRecoveryAt = now;
         }
       }
-      const startupAge = this.#observeStartup(video, controls, now, disabled, visible, firstMediaAt);
+      const startupAge = this.#observeStartup(
+        video,
+        controls,
+        now,
+        disabled,
+        visible,
+        firstMediaAt,
+        waitForNetwork
+      );
       const demand = this.#demand(video);
       this.measurement.tick({
         generationActive: true,
@@ -7671,25 +8389,33 @@
         visible,
         seeking: video.seeking || controls.dragging || now < this.#seekGraceUntil,
         recovering: this.recovery.isRecovering(),
-        disabled
+        disabled,
+        playbackCurrent: /* @__PURE__ */ __name((minimumBufferSec) => {
+          if (!sample.active) return false;
+          const current = this.player.snapshot(), owner = this.player.controls(), session = this.session.get();
+          return current.available && !current.paused && !current.ended && !current.mediaError && (minimumBufferSec === void 0 || !current.seeking && current.playableBufferSec >= minimumBufferSec && current.playbackRate === video.playbackRate) && !owner.dragging && owner.mediaId === controls.mediaId && owner.userRevision === controls.userRevision && owner.seekRevision === controls.seekRevision && owner.coreId === controls.coreId && session.epoch === playbackOwner.epoch && session.generation === playbackOwner.generation && session.representation === playbackOwner.representation && (this.player.playbackRevision?.() ?? 0) === playbackRevision;
+        }, "playbackCurrent")
       });
       const retrySettings = this.settings.get();
-      this.earlyRetry?.tick({
-        enabled: retrySettings.earlyRetryEnabled === true,
-        disabled,
-        catalogOnly: !retrySettings.considerNativeSources,
-        fixedHost: !!retrySettings.fixedHost,
-        visible,
-        recovering: this.recovery.isRecovering(),
-        stallPending: !!this.#stall && this.#stall.progress.phase !== "stable-retained",
-        progressObservation: this.#observation,
-        sampledTick,
-        stableProgressTicks: this.#progress.ticks,
-        stableProgressMs: this.#progress.elapsedMs,
-        video,
-        controls,
-        demand
-      });
+      if (this.routes.networkProtected?.("video") || this.routes.networkProtected?.("audio"))
+        this.earlyRetry?.cancel("network-protected");
+      else
+        this.earlyRetry?.tick({
+          enabled: retrySettings.earlyRetryEnabled === true,
+          disabled,
+          catalogOnly: !retrySettings.considerNativeSources,
+          fixedHost: !!retrySettings.fixedHost,
+          visible,
+          recovering: this.recovery.isRecovering(),
+          stallPending: !!this.#stall && this.#stall.progress.phase !== "stable-retained",
+          progressObservation: this.#observation,
+          sampledTick,
+          stableProgressTicks: this.#progress.ticks,
+          stableProgressMs: this.#progress.elapsedMs,
+          video,
+          controls,
+          demand
+        });
       const routingPlayback = sampledTick !== null && playbackRevision === (this.player.playbackRevision?.() ?? 0) && Number.isFinite(video.playbackRate) && video.playbackRate > 0 && !disabled && visible && video.available && !video.paused && !video.seeking && !video.ended && !video.mediaError && !controls.dragging && playbackRequest && playbackOwner === this.session.get() && playbackOwner.representation === playbackRequest.representation ? {
         generation: playbackRequest.generation,
         epoch: playbackRequest.epoch,
@@ -7706,7 +8432,11 @@
       } : null;
       this.#publishSnapshot(video, controls, active, watchdog, startupAge, routingPlayback);
     }
-    #advanceStall(video, controls, now, disabled, visible, progress) {
+    #advanceStall(video, controls, now, disabled, visible, progress, waitForNetwork) {
+      if (waitForNetwork && this.#stall?.action === "armed" && this.#stall.reloadCount === this.recovery.snapshot().reloadCount) {
+        this.recovery.cancelStall(this.#stall.id);
+        this.#stall.action = "waiting";
+      }
       const recoveryTicked = !disabled && this.#stall?.action === "armed" && this.recovery.isRecovering();
       if (recoveryTicked) this.recovery.tick(video);
       if (this.#stall?.action === "armed" && !this.recovery.isRecovering() && this.recovery.snapshot().reloadCount > this.#stall.reloadCount && ["failed", "breaker", "recovered-paused"].includes(this.recovery.snapshot().state)) {
@@ -7730,7 +8460,7 @@
           if (transition.complete) this.#endStall();
         }
       } else if (!ownedReload && this.#observation === "stalled" && (this.#startupObservedProgress || video.seeking || controls.pendingSeekGoal))
-        this.#observeStall(video, controls, now);
+        this.#observeStall(video, controls, now, !waitForNetwork, true);
       else if (this.#stall && ["gap-progress", "clock-invalid", "owner-changed"].includes(this.#observation)) {
         this.#stall.progress = { phase: "settling", ticks: 0 };
         if (this.#observation === "owner-changed" && !ownedReload)
@@ -7779,11 +8509,17 @@
       }
       return watchdog;
     }
-    #observeStartup(video, controls, now, disabled, visible, firstMediaAt) {
+    #observeStartup(video, controls, now, disabled, visible, firstMediaAt, waitForNetwork) {
       const startupAge = firstMediaAt ? Math.max(0, now - firstMediaAt) : 0;
-      if (!controls.dragging && !disabled && visible && firstMediaAt && startupAge >= 15e3 && this.#observation === "stalled" && this.#startupRescue.phase !== "committed" && !this.#startupObservedProgress && video.available && !video.paused && !video.seeking && !video.ended && !video.mediaError && video.playableBufferSec < 1 && !this.recovery.isRecovering() && now >= this.#seekGraceUntil) {
+      if (!waitForNetwork && !controls.dragging && !disabled && visible && firstMediaAt && startupAge >= 15e3 && this.#observation === "stalled" && this.#startupRescue.phase !== "committed" && !this.#startupObservedProgress && video.available && !video.paused && !video.seeking && !video.ended && !video.mediaError && video.playableBufferSec < 1 && !this.recovery.isRecovering() && now >= this.#seekGraceUntil) {
         const requested = this.routes.latestRequested("video");
         if (requested?.representation && requested.epoch === this.session.get().epoch && requested.generation === this.session.get().generation && this.routes.recoveryEligible(requested)) {
+          if (this.routes.networkRestored?.("video") && this.routes.recoveryEligible(requested)) {
+            this.#startupRescue = { phase: "committed" };
+            this.#startupRescueState = "fallback-submitted";
+            this.recovery.armStartupFailure(video);
+            return startupAge;
+          }
           const qualification = [
             requested.generation,
             requested.epoch,
@@ -7843,12 +8579,12 @@
       if (this.#stall) this.recovery.cancelStall(this.#stall.id);
       this.#stall = null;
     }
-    #observeStall(video, controls, now, canConfirm = true) {
+    #observeStall(video, controls, now, canConfirm = true, canStart = false) {
       if (this.#failedStall) return;
       const requested = this.routes.latestRequested("video"), state = this.session.get();
       if (this.#stall && (this.#stall.userRevision !== controls.userRevision || this.#controls?.mediaId !== controls.mediaId))
         this.#endStall();
-      if (!this.#stall && !canConfirm) return;
+      if (!this.#stall && !canStart) return;
       if (!this.#stall)
         this.#stall = {
           id: ++this.#stallSerial,
@@ -7894,7 +8630,7 @@
       }
       if (video.seeking) stall.targetSec = video.currentTime;
       const fallbackAfter = stall.longSeek ? 15e3 : 6e3;
-      if (!canConfirm || now - stall.startedAt < fallbackAfter && !joinRouteIntent || stall.action === "spent" || stall.action === "armed")
+      if (!canConfirm || this.routes.networkProtected?.("video") || now - stall.startedAt < fallbackAfter && !joinRouteIntent || stall.action === "spent" || stall.action === "armed")
         return;
       if (!requested?.representation || requested.generation !== state.generation || requested.epoch !== state.epoch || !this.routes.recoveryEligible(requested)) {
         stall.action = "spent";
@@ -7918,7 +8654,7 @@
         reloadAfterMs: stall.longSeek ? 3e4 : 12e3,
         valid
       });
-      if (stall.fallback === "available") {
+      if (stall.fallback === "available" && !this.routes.networkRestored?.("video") && !this.routes.networkProtected?.("video")) {
         const decision = this.routes.recover(
           requested.representation,
           this.#demand(video),
@@ -9824,6 +10560,10 @@
         return "catalog-unavailable";
       return null;
     }
+    // Request-start subscribers and native getters can revoke the prepared target.
+    fixedDispatchCurrent(request, applied) {
+      return !this.settings.get().fixedHost || this.routes.fixedDispatchCurrent(request, applied);
+    }
     blocked(method, url, reason) {
       this.#stats.blocked++;
       this.#lastBlocked = Object.freeze({ method, host: hostOf(url), reason });
@@ -10174,6 +10914,13 @@
         self.routes.requestStarted(request);
         let response;
         const startedTick = self.tick();
+        if (!self.fixedDispatchCurrent(request, applied)) {
+          self.blocked(method, originalUrl, "host-lock");
+          self.observeInBackground(
+            self.observeFetch(request, applied, applied.url, null, startedAt, 0, 0, "abort")
+          );
+          throw new TypeError("BiliCDN blocked media request: host-lock");
+        }
         try {
           response = await native(outbound, false);
         } catch (error) {
@@ -10440,11 +11187,12 @@
     return { waiting, finishLocal, rejectLocal };
   }
   __name(createXhrRequestState, "createXhrRequestState");
-  function resetXhrTransform(meta, strict) {
-    if (meta.catalogOnlyAtTransform !== strict) {
+  function resetXhrTransform(meta, self, strict) {
+    const policy = `${self.routes.policyRevision()}:${self.settings.get().fixedHost ?? strict}`;
+    if (meta.policyAtTransform !== policy) {
       meta.transformedText = null;
       meta.transformedJson = void 0;
-      meta.catalogOnlyAtTransform = strict;
+      meta.policyAtTransform = policy;
     }
   }
   __name(resetXhrTransform, "resetXhrTransform");
@@ -10480,7 +11228,7 @@
       self.routes.noteXhrAudioRange(rangeRequest, audioRange, "oversized");
       self.noteOversizedAudio(rangeRequest);
     }, "noteRangeHeaders");
-    const timeoutTarget = meta.async && meta.method === "GET" && meta.request?.kind === "video" && meta.request.attributionStatus === "matched" ? meta.request.targetHost : null;
+    const timeoutTarget = meta.async && meta.method === "GET" && meta.request?.attributionStatus === "matched" ? meta.request.targetHost : null;
     let timeoutHeadersMatch;
     const timeoutSourceMatches = /* @__PURE__ */ __name(() => {
       try {
@@ -10570,10 +11318,12 @@
         meta.measurement
       );
       const trustedTerminal = event?.isTrusted === true;
-      const nativeXhrTimeout = nativeTimeout && outcome === "failure" && trustedTerminal && event.target === xhr && timeoutTarget !== null && status === 0 && timeoutHeadersMatch !== false && timeoutSourceMatches() && meta.phase === "sent" && accepted() && current();
+      const ownedTerminal = trustedTerminal && event.target === xhr && (outcome !== "success" || nativeBytes > 0 && nativeBytes === meta.bytes) && (outcome !== "failure" || timeoutTarget !== null && timeoutHeadersMatch !== false && timeoutSourceMatches()) && meta.phase === "sent" && accepted() && current();
+      const nativeXhrTimeout = nativeTimeout && outcome === "failure" && status === 0 && meta.request.kind === "video" && ownedTerminal;
       self.observeInBackground(
         self.routes.observe({
-          circuitVerified: trustedTerminal && nativeBytes === meta.bytes && nativeBytes >= 65536,
+          trustedTerminal: ownedTerminal,
+          circuitVerified: ownedTerminal && nativeBytes >= 65536,
           ...observation,
           ...rangeVerdict && rangeVerdict !== "complete" && rangeVerdict !== "ordinary" ? { audioRangeIssue: rangeVerdict } : {},
           ...nativeXhrTimeout ? { nativeXhrTimeout: true } : {},
@@ -11119,7 +11869,7 @@
           requestContext: playurlRequestContext(originalUrl, location.href),
           transformedText: null,
           transformedJson: void 0,
-          catalogOnlyAtTransform: null,
+          policyAtTransform: null,
           request: null,
           generation: self.session.get().generation,
           epoch: self.session.get().epoch,
@@ -11274,9 +12024,11 @@
               event
             );
           }, "load");
-          const error = /* @__PURE__ */ __name((event) => settle("failure", "network", false, event), "error"), timeout = /* @__PURE__ */ __name((event) => {
-            if (!event.isTrusted || nativeReadyState.call(this) === 4)
-              settle("failure", "timeout", true, event);
+          const terminalCurrent = /* @__PURE__ */ __name((event) => !event.isTrusted || nativeReadyState.call(this) === 4, "terminalCurrent");
+          const error = /* @__PURE__ */ __name((event) => {
+            if (terminalCurrent(event)) settle("failure", "network", false, event);
+          }, "error"), timeout = /* @__PURE__ */ __name((event) => {
+            if (terminalCurrent(event)) settle("failure", "timeout", true, event);
           }, "timeout"), abort2 = /* @__PURE__ */ __name((event) => settle("abort", void 0, false, event), "abort");
           this.addEventListener("readystatechange", noteHeaders);
           this.addEventListener("progress", progress);
@@ -11297,13 +12049,24 @@
             this.removeEventListener("timeout", timeout, true);
             this.removeEventListener("abort", abort2);
           };
+          meta.startedTick = self.tick();
+          const currentTarget = !meta.request || !meta.applied || self.fixedDispatchCurrent(meta.request, meta.applied);
+          if (!waiting(this, meta)) {
+            meta.cleanup();
+            return;
+          }
+          if (!currentTarget) {
+            self.blocked(meta.method, meta.originalUrl, "host-lock");
+            settle("abort");
+            rejectLocal(this, meta);
+            return;
+          }
           self.count("nativeCalled");
           self.noteNativeCall(meta.request);
           meta.phase = "sent";
           if (meta.playurl)
             meta.requestContext = self.apiDispatch(meta.originalUrl, meta.requestContext);
           try {
-            meta.startedTick = self.tick();
             Reflect.apply(originalSend, this, [body ?? null]);
           } catch (error2) {
             if (!meta.settled && xhrMeta.get(this) === meta) {
@@ -11460,7 +12223,7 @@
             return self.routes.isCatalogOnly() ? this.responseType === "" || this.responseType === "text" ? blockedPlayurlText() : blockedPlayurl() : raw;
           }
           const strict = self.routes.isCatalogOnly();
-          resetXhrTransform(meta, strict);
+          resetXhrTransform(meta, self, strict);
           if (this.responseType === "json") {
             return transformXhrJson(self, meta, raw, strict, () => this.status);
           }
@@ -11491,7 +12254,7 @@
             return self.routes.isCatalogOnly() ? blockedPlayurlText() : raw;
           }
           const strict = self.routes.isCatalogOnly();
-          resetXhrTransform(meta, strict);
+          resetXhrTransform(meta, self, strict);
           return transformXhrText(self, meta, raw, strict, () => this.status);
         }, "responseTextGetter");
         Object.defineProperty(proto, "responseText", {
@@ -11816,6 +12579,7 @@ h2,h3,p{margin:0}h2{font-size:21px;font-weight:600}h3{font-size:15px;font-weight
 .metric{padding:17px 18px;min-width:0}.number{display:flex;align-items:baseline;gap:6px;margin:7px 0}.value{font-size:30px;font-weight:500;letter-spacing:-.8px;font-variant-numeric:tabular-nums}.unit,.detail{font-size:12px;color:var(--muted)}
 .routes{display:grid;grid-template-columns:repeat(2,minmax(0,1fr))}.route{padding:18px;min-width:0}.route+.route{border-left:1px solid var(--line)}.route-host{font-size:16px;margin:9px 0;overflow-wrap:anywhere}
 .activity{padding:16px 18px;display:grid;gap:10px}.event{font-size:12px;color:var(--muted)}
+.activity h3,.detail,.supply{overflow-wrap:anywhere}.supply{font-weight:600;color:var(--blue)}.supply:empty{display:none}
 .grid{display:grid;gap:8px}.row{display:flex;align-items:center;gap:16px;padding:15px 18px;border:1px solid var(--line);border-radius:10px;background:var(--surface);flex-wrap:wrap}
 .row label{flex:1;min-width:150px;overflow-wrap:anywhere}.row input{width:19px;height:19px;flex:none;accent-color:var(--blue);cursor:pointer}.row select{max-width:100%;min-width:0}.restriction{flex-basis:100%}.restriction:empty{display:none}
 .tools{padding:14px 18px}.tools summary{cursor:pointer;color:var(--muted);font-size:13px}.tools[open] summary{margin-bottom:14px}.tools .btn{margin:5px 8px 5px 0}.confirmation:empty{display:none}.confirmation{margin-top:12px;padding:14px;border:1px solid var(--line);border-radius:9px}
@@ -11942,6 +12706,13 @@ h2,h3,p{margin:0}h2{font-size:21px;font-weight:600}h3{font-size:15px;font-weight
         "storage-lock": "等待設定儲存鎖",
         "no-stale-candidate": "目前沒有需要測試的 CDN",
         "sample-recorded": "已記下測速結果",
+        "slow-candidate-1": "正在尋找更快的節點 · 測試中 1 / 2",
+        "slow-candidate-2": "正在尋找更快的節點 · 測試中 2 / 2",
+        "slow-challenge-not-needed": "目前無需額外測速",
+        "network-protected": "網路異常保護中，暫停測速",
+        "connection-check": "正在試連合法節點",
+        "connection-unavailable": "這次試連未成功",
+        "connection-restored": "試連成功，等待速度確認",
         "short-response": "下載資料太少，無法判斷速度",
         timeout: "測速逾時",
         network: "測速時網路失敗",
@@ -12023,8 +12794,37 @@ h2,h3,p{margin:0}h2{font-size:21px;font-weight:600}h3{font-size:15px;font-weight
     return observedPlaybackDemand("video", rep.bandwidth, video.playbackRate)?.requiredMbps ?? null;
   }
   __name(currentDemand, "currentDemand");
-  function overviewPresentation(model, now) {
-    const video = model.monitor.video, routes = model.routes, plan = routes.activePlan;
+  function supplyNotice(model) {
+    const { settings, routes } = model;
+    if (settings.disabled || model.session.disabled) return "";
+    const fixed = settings.fixedHost, connection = routes.connection;
+    if (fixed) {
+      const blocked = model.restrictions.find((row) => row.host === fixed);
+      const catalog = catalogRestrictions(settings.catalogOverrides);
+      const isolated = routes.circuits.find((row) => row.host === fixed && row.phase === "isolated");
+      if (blocked) {
+        const kind = blocked.kind === "all" ? "影音" : blocked.kind === "video" ? "影片" : "音訊";
+        return "固定節點受" + kind + "限制 · " + restrictionLabel(blocked.type) + " · 等待解除限制";
+      }
+      if (catalog.disabledCatalogHosts.has(fixed)) return "固定節點已手動停用 · 等待重新啟用";
+      if (catalog.defaultUnavailableHosts.has(fixed)) return "固定節點預設不使用 · 等待啟用";
+      if (isolated && !connection)
+        return "固定節點" + (isolated.kind === "video" ? "影片" : "音訊") + "熔斷 L" + isolated.level + " · 等待隔離結束";
+      if (!connection && routes.activePlan?.action === "block")
+        return "固定節點目前沒有合法路線 · 等待指定節點恢復";
+    }
+    if (connection) {
+      const kind = connection.kind === "video" ? "影片" : "音訊";
+      if (connection.phase === "restored") return kind + "連線已恢復 · 等待速度確認";
+      const waiting = fixed ? "固定節點無法連線 · 等待指定節點恢復" : "網路異常保護中 · 暫停新增網路熔斷";
+      const next = connection.phase === "exhausted" ? "試連次數已用完，等待新請求或手動播放" : connection.nextSec === null ? "等待試連時機" : connection.nextSec === 0 ? "準備試連" : connection.nextSec + " 秒後試連";
+      return kind + " · " + waiting + " · " + next;
+    }
+    return routes.insufficient ? "供片速度不足 · 目前已測節點均未達播放需求" : "";
+  }
+  __name(supplyNotice, "supplyNotice");
+  function routePresentation(model) {
+    const routes = model.routes, plan = routes.activePlan;
     const candidate = routes.currentCapacity;
     const capacity = candidate && !model.settings.disabled && !model.session.disabled && candidate.generation === model.session.generation && candidate.epoch === model.session.epoch && candidate.representation === model.session.representation && candidate.decisionId === plan?.id && candidate.host === plan.host && candidate.routeType === plan.routeType ? candidate : null;
     const safeMbps = capacity?.sampleStatus === "available" && positive3(capacity.safeMbps) ? capacity.safeMbps : null;
@@ -12035,6 +12835,31 @@ h2,h3,p{margin:0}h2{font-size:21px;font-weight:600}h3{font-size:15px;font-weight
     const margin = safeMbps !== null && requiredMbps !== null ? safeMbps / requiredMbps : null;
     const ratio = positive3(margin) ? margin : null;
     const missing = model.settings.disabled ? "腳本已停用" : model.interception.hookState !== "installed" || !model.interception.fetchInstalled || !model.interception.xhrInstalled ? "請求攔截未完整" : !capacity ? routes.attribution === "awaiting-second-video-transfer" ? "等待第二筆影片資料" : routes.attribution === "awaiting-matched-video" ? "等待可辨識影片資料" : "尚未建立目前路線" : capacity.sampleStatus === "expired" ? "目前路線的速度樣本已過期" : "目前路線尚無有效速度樣本";
+    const grade = plain(capacityGrade(ratio), {
+      ample: "充裕",
+      adequate: "足速",
+      marginal: "偏慢",
+      slow: "慢速",
+      critical: "嚴重不足",
+      unknown: "未知"
+    });
+    return {
+      supply: supplyNotice(model),
+      route: model.settings.disabled ? "網站自行選擇 CDN" : model.settings.fixedHost ? "嚴格固定 · " + model.settings.fixedHost : "自動 CDN · " + (plan?.host ?? model.session.affinity?.host ?? "尚未確認"),
+      capacityConfidence: confidence,
+      historical,
+      estimatedCompletionMs: capacity?.estimatedCompletionMs ?? null,
+      predictionReason: capacity?.predictionReason ?? "unknown-size",
+      safeMbps,
+      ratio,
+      requiredMbps,
+      speedHint: safeMbps !== null ? capacity.host + " · " + (capacity.evidenceOrigin === "current-transport" ? "目前內容傳輸" : capacity.evidenceOrigin === "current-probe" ? "目前內容探測" : "歷史影片樣本") + "的保守估計 · " + evidenceLabel : missing,
+      marginHint: ratio !== null && requiredMbps !== null ? (historical ? "歷史估計 · " : confidence === "provisional" ? "單筆試用 · " : "") + "需求 " + requiredMbps.toFixed(2) + " Mbps · " + grade : safeMbps !== null ? "尚無有效需求估計" : missing
+    };
+  }
+  __name(routePresentation, "routePresentation");
+  function overviewPresentation(model, now) {
+    const video = model.monitor.video, routes = model.routes;
     const dimensions = video.available && Number.isInteger(video.width) && video.width > 0 && Number.isInteger(video.height) && video.height > 0;
     const rep = routes.representation;
     const format = rep && positive3(rep.height) && (!dimensions || rep.height === video.height) ? rep.height + "p / " + rep.codec : dimensions ? video.width + "×" + video.height + "（播放器，編碼未確認）" : attributionLabel(routes.attribution);
@@ -12052,17 +12877,9 @@ h2,h3,p{margin:0}h2{font-size:21px;font-weight:600}h3{font-size:15px;font-weight
       };
     });
     return {
+      ...routePresentation(model),
       format,
-      capacityConfidence: confidence,
-      historical,
-      estimatedCompletionMs: capacity?.estimatedCompletionMs ?? null,
-      predictionReason: capacity?.predictionReason ?? "unknown-size",
-      safeMbps,
-      ratio,
-      requiredMbps,
-      transfers,
-      speedHint: safeMbps !== null ? capacity.host + " · " + (capacity.evidenceOrigin === "current-transport" ? "目前內容傳輸" : capacity.evidenceOrigin === "current-probe" ? "目前內容探測" : "歷史影片樣本") + "的保守估計 · " + evidenceLabel : missing,
-      marginHint: ratio !== null && requiredMbps !== null ? (historical ? "歷史估計 · " : confidence === "provisional" ? "單筆試用 · " : "") + "需求 " + requiredMbps.toFixed(2) + " Mbps · " + (ratio >= 1 ? "達到安全餘裕" : "未達安全餘裕") : safeMbps !== null ? "尚無有效需求估計" : missing
+      transfers
     };
   }
   __name(overviewPresentation, "overviewPresentation");
@@ -12112,7 +12929,7 @@ h2,h3,p{margin:0}h2{font-size:21px;font-weight:600}h3{font-size:15px;font-weight
     const affinity = state.affinity ? `${state.affinity.host}（${routeLabel(state.affinity.type)}）` : "尚未確認";
     let summary = "";
     const sourceMode = settings.considerNativeSources ? "可參考 B 站原生來源" : "僅內建 CDN";
-    const mode = settings.disabled ? "腳本已停用，網站自行選擇 CDN" : settings.fixedHost ? `優先固定 ${settings.fixedHost}（${sourceMode}）` : `自動挑選 CDN（${sourceMode}）`;
+    const mode = settings.disabled ? "腳本已停用，網站自行選擇 CDN" : settings.fixedHost ? `嚴格固定 ${settings.fixedHost}（無法使用時等待）` : `自動挑選 CDN（${sourceMode}）`;
     const recovery = model.recovery, measurement = model.measurement;
     summary = `腳本：${settings.disabled ? "已停用" : "已啟用"}｜CDN：${mode}
 選定路線：${affinity}（實際請求見下方）
@@ -12188,6 +13005,7 @@ h2,h3,p{margin:0}h2{font-size:21px;font-weight:600}h3{font-size:15px;font-weight
     for (const row of routes.circuits) summary += `
 ${row.host}：${circuitPresentation(row)}`;
     const display = overviewPresentation(model, now);
+    if (display.supply) summary += "\n" + display.supply;
     const activePlan = routes.activePlan;
     if (activePlan?.host)
       summary += `
@@ -12289,7 +13107,7 @@ ${label}備用路線：${row.plannedHost}｜${stage}` + (row.responseHost ? `｜
       routes.append(card);
       return { kind, host, meta };
     });
-    const selected = text2("p", "detail"), activity = text2("section", "panel activity");
+    const selected = text2("p", "detail"), supply = text2("p", "supply"), activity = text2("section", "panel activity");
     const startup = text2("p", "event"), measurement = text2("p", "event"), retry = text2("p", "event");
     activity.append(text2("h3", "", "最近狀態"), startup, measurement, retry);
     const details = text2("div", "status-details"), summary = text2("p", "summary");
@@ -12302,10 +13120,10 @@ ${label}備用路線：${row.plannedHost}｜${stage}` + (row.responseHost ? `｜
       details.replaceChildren(...expanded ? [summary] : []);
       if (expanded) summary.textContent = describeStatus(currentModel, now());
     });
-    frame.body.append(hero, metrics, routes, selected, activity, expand, details);
+    frame.body.append(hero, supply, metrics, routes, selected, activity, expand, details);
     const refresh = /* @__PURE__ */ __name((model) => {
       currentModel = model;
-      const video = model.monitor.video, plan = model.routes.activePlan;
+      const video = model.monitor.video;
       const display = overviewPresentation(model, now());
       status.textContent = model.settings.disabled ? "腳本已停用" : monitorPlaybackLabel(model.monitor);
       format.textContent = display.format;
@@ -12320,11 +13138,12 @@ ${label}備用路線：${row.plannedHost}｜${stage}` + (row.responseHost ? `｜
         entry.host.textContent = transfer.host;
         entry.meta.textContent = transfer.detail;
       }
-      selected.textContent = "選定路線：" + (model.session.affinity?.host ?? plan?.host ?? "尚未確認") + " · " + (model.settings.fixedHost ? "固定 CDN" : "自動 CDN");
+      selected.textContent = "選定路線 · " + display.route;
+      supply.textContent = display.supply;
       const start2 = model.measurement.startup;
       startup.textContent = "起播：" + (start2 ? startupLabel(start2.state, start2.reason, start2.result) + (start2.elapsedMs != null && Number.isFinite(start2.elapsedMs) ? " · " + Math.round(start2.elapsedMs) + " ms" : "") : "尚無起播量測");
       const range = model.measurement.range;
-      measurement.textContent = "健康探測：" + measurementLabel(model.measurement.state, model.measurement.reason) + (range ? " · " + (range.mode === "middle" ? "中段" : "首段") + " · " + (range.sizeKnown ? "大小已驗證" : "大小未知") : "");
+      measurement.textContent = "主動量測 · " + measurementLabel(model.measurement.state, model.measurement.reason) + (range ? " · " + (range.mode === "middle" ? "中段" : "首段") + " · " + (range.sizeKnown ? "大小已驗證" : "大小未知") : "");
       retry.textContent = "提前重試：" + (!model.settings.earlyRetryEnabled ? "關閉" : model.earlyRetry ? plain(model.earlyRetry.state, {
         ...earlyRetryLabels,
         idle: "等待資格",
@@ -12446,7 +13265,7 @@ ${label}備用路線：${row.plannedHost}｜${stage}` + (row.responseHost ? `｜
     mode.setAttribute("aria-label", "CDN 選擇方式");
     mode.append(
       new Option("自動挑選 CDN", ""),
-      ...TRUSTED_CATALOG.map((host) => new Option("固定：" + host, host))
+      ...TRUSTED_CATALOG.map((host) => new Option("嚴格固定 · " + host, host))
     );
     let currentModel = initialModel;
     mode.value = currentModel.settings.fixedHost ?? "";
@@ -12467,7 +13286,7 @@ ${label}備用路線：${row.plannedHost}｜${stage}` + (row.responseHost ? `｜
       (value) => commands.updateSettings({ considerNativeSources: value }),
       actions,
       initialModel,
-      "預設啟用。開啟時，B 站當次授權的來源可以參與選路；禁止規則仍有效。"
+      "預設啟用。自動模式可使用 B 站當次授權的來源。嚴格固定時只使用指定節點。"
     );
     const list = document.createElement("div");
     list.className = "grid";
@@ -12487,13 +13306,24 @@ ${label}備用路線：${row.plannedHost}｜${stage}` + (row.responseHost ? `｜
       return { host, toggle, restrictions };
     });
     list.append(...nodes.map((n) => n.toggle.row));
+    const status = document.createElement("section"), route = document.createElement("h3"), supply = document.createElement("p"), capacity = document.createElement("p"), measurement = document.createElement("p");
+    status.className = "panel activity";
+    supply.className = "supply";
+    measurement.className = "detail";
+    status.append(route, supply, capacity, measurement);
     frame.body.append(
-      createRow("CDN 選擇方式", mode, "固定與自動模式都會遵守授權及禁止規則。"),
+      status,
+      createRow("CDN 選擇方式", mode, "嚴格固定時，節點過慢或斷線也不換站。指定節點受限時會等待。"),
       native.row,
       list
     );
     const refresh = /* @__PURE__ */ __name((model) => {
       currentModel = model;
+      const display = routePresentation(model);
+      route.textContent = display.route;
+      supply.textContent = display.supply;
+      capacity.textContent = display.safeMbps === null ? display.speedHint : "安全吞吐 " + display.safeMbps.toFixed(2) + " Mbps · " + display.marginHint + (display.ratio === null ? "" : " · 需求餘裕 " + display.ratio.toFixed(2) + " 倍");
+      measurement.textContent = measurementLabel(model.measurement.state, model.measurement.reason);
       if (!pending) mode.value = model.settings.fixedHost ?? "";
       native.refresh(model);
       for (const node of nodes) {
@@ -12941,7 +13771,8 @@ ${label}備用路線：${row.plannedHost}｜${stage}` + (row.responseHost ? `｜
       () => {
         const request = routes.latestRequested("video");
         return () => !!request && routes.recoveryEligible(request) && routes.latestRequested("video")?.representation === request.representation;
-      }
+      },
+      () => routes.networkProtected("video")
     );
     const nativeFetch = unsafeWindow.fetch.bind(unsafeWindow);
     const measurement = new MeasurementController(
@@ -13041,13 +13872,21 @@ ${label}備用路線：${row.plannedHost}｜${stage}` + (row.responseHost ? `｜
       })
     });
     const panel = new PlayerPanel(center, settings, session, monitor);
+    const connection = /* @__PURE__ */ __name((event) => {
+      if (event.isTrusted) routes.noteConnectivity(event.type === "online");
+    }, "connection");
     try {
+      routes.noteConnectivity(typeof navigator === "undefined" || navigator.onLine !== false);
+      window.addEventListener("online", connection);
+      window.addEventListener("offline", connection);
       transport.install();
       runtime.install();
       webRtc.install();
       lifecycle.start();
     } catch {
       for (const release of [
+        () => window.removeEventListener("online", connection),
+        () => window.removeEventListener("offline", connection),
         () => lifecycle.dispose(),
         () => runtime.dispose(),
         () => transport.dispose(),
