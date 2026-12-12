@@ -8,7 +8,7 @@
 
 v2.3.2 已統一 Auto 影片的容量換站條件，驗證範圍與離線對照見[本版驗收](TEST_REPORT.md#驗收結論)。[v2.3.1 片頭調查](../archive/retired/docs/TEST_REPORT_HISTORY.md#v231-auto-2x)當時未重現卡頓，使用者現場的成因仍未確認。
 
-本版發布後僅安排 BV1hNHxzhEDv P1 的一次 2× Auto 安裝驗收。保留既有設定與歷史，不注入故障，不為自然未觸發的條件追加窗口。
+v2.3.2 已發布。[IAB 安裝查證](TEST_REPORT.md#v232-installed-auto)載入的仍為前版。待原安裝實際更新且核對完整本體一致後，再執行尚未啟動的 BV1hNHxzhEDv P1 單次 2× Auto 120 秒窗口。保留設定和歷史，不注入故障，不為自然未觸發的條件追加窗口。
 
 Auto 選到 2160p／60 fps 後的 2× 畫格掉落仍另案調查。先區分解碼、呈現與背景排程，當次 CDN 供片及判斷依據見 [R1 報告](TEST_REPORT.md#v2226-r1-安裝驗收與供片調查)。
 
