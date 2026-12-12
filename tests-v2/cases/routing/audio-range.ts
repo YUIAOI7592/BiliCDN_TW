@@ -53,8 +53,8 @@ function audioFixture(t: TestContext) {
       range ? firstRange : null,
     )
   }
-  function dispatch(resource = url, started = true) {
-    const applied = choose(resource)
+  function dispatch(resource = url, started = true, range = true) {
+    const applied = choose(resource, range)
     const id = applied.context
     assert.ok(id && applied.url && applied.decision.host && applied.sourceHost)
     const request: RequestContext = {
@@ -124,6 +124,31 @@ test('V233 Range: a delayed audio retry can stay once with recent same-resource 
   assert.equal(c.dispatch().targetHost, bad.targetHost)
   assert.notEqual(c.choose().decision.host, bad.targetHost)
   assert.equal(c.f.routes.snapshot().mediaRanges?.[0]?.action, 'retained')
+})
+
+test('V233 Range: a pending audio retry reserves its proof until native acceptance or refusal', (t) => {
+  const c = audioFixture(t)
+  const routes = c.f.routes
+  routes.noteMediaRange(c.dispatch(), secondRange, 'complete')
+  const bad = c.dispatch()
+  routes.noteMediaRange(bad, firstRange, 'oversized')
+  c.f.clock.advance(6000)
+  const outer = c.dispatch(c.url, false)
+  assert.equal(outer.targetHost, bad.targetHost)
+  routes.requestStarted(outer)
+  const nested = c.dispatch(c.url, false)
+  assert.notEqual(nested.targetHost, bad.targetHost)
+  routes.requestStarted(nested)
+  routes.dispatchRejected(nested)
+  assert.notEqual(c.choose().decision.host, bad.targetHost)
+  const unrelated = c.dispatch(c.url, false, false)
+  routes.requestStarted(unrelated)
+  routes.dispatchRejected(unrelated)
+  assert.equal(routes.latestRequested('audio'), outer)
+  routes.dispatchRejected(outer)
+  assert.equal(routes.latestRequested('audio'), bad)
+  assert.equal(c.dispatch().targetHost, bad.targetHost)
+  assert.notEqual(c.choose().decision.host, bad.targetHost)
 })
 
 test('V233 Range: video avoids once, then urgent reuse consumes the shared allowance without bouncing', async (t) => {

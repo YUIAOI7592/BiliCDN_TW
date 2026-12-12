@@ -1173,6 +1173,48 @@ test('V233 Range synthetic load cannot consume a video owner before the trusted 
   assert.equal(new URL(retry.url).hostname, f.alternative)
 })
 
+for (const scenario of [
+  'synthetic progress',
+  'shadowed headers',
+  'shadowed status',
+  'shadowed final URL',
+  'valid payload',
+] as const) {
+  test(`V233 Range trusted XHR completion measures only native facts with ${scenario}`, async (t) => {
+    const f = await mediaRangeFixture(t, 'video')
+    const xhr = new f.NativeXhr()
+    f.open(xhr, 'bytes=0-399999')
+    xhr.send()
+    f.clock!.advance(50)
+    xhr.receiveHeaders(
+      206,
+      scenario === 'shadowed headers' ? { 'content-length': '400000' } : {},
+      xhr.url,
+    )
+    if (scenario === 'synthetic progress') {
+      const event = new ProgressEvent('progress')
+      Object.defineProperty(event, 'loaded', { value: 400000 })
+      xhr.dispatchEvent(event)
+    }
+    if (scenario === 'shadowed headers')
+      Object.defineProperty(xhr, 'getResponseHeader', { value: () => null })
+    if (scenario === 'shadowed status') Object.defineProperty(xhr, 'status', { value: 503 })
+    if (scenario === 'shadowed final URL')
+      Object.defineProperty(xhr, 'responseURL', { value: f.source.replace(f.first, f.alternative) })
+    f.clock!.advance(250)
+    xhr.completeNative(scenario === 'synthetic progress' ? 1024 : 100000)
+    await new Promise<void>((resolve) => setImmediate(resolve))
+    const speeds =
+      f.evidence.get(f.first, 'video')?.samples.filter((s) => s.throughputMbps !== null) ?? []
+    assert.equal(
+      speeds.length,
+      scenario === 'synthetic progress' || scenario === 'shadowed headers' ? 0 : 1,
+    )
+    assert.equal(f.evidence.get(f.alternative, 'video'), null)
+    assert.deepEqual(f.routes.snapshot().mediaRanges ?? [], [])
+  })
+}
+
 test('V233 Range repeated XHR events and completion do not extend the first recorded deadline', async (t) => {
   const f = await audioRangeFixture(t)
   const xhr = new f.NativeXhr()

@@ -385,6 +385,7 @@ export class RouteCoordinator implements RouteCoordinatorPort {
       this.#requestedRepresentations.add(identity.representation)
     }
     if (owner.kind === 'audio') {
+      this.#rangeParents.delete(owner)
       this.#mediaRanges.audio.accepted(owner, identity, false)
       return
     }
@@ -417,8 +418,13 @@ export class RouteCoordinator implements RouteCoordinatorPort {
 
   dispatchRejected(request: RequestContext): void {
     const owner = this.#ownership.owner(request)
-    if (owner?.kind && owner.decisionId && this.#rangeMoves.delete(owner.decisionId)) {
+    if (
+      owner?.kind &&
+      ((owner.decisionId && this.#rangeMoves.delete(owner.decisionId)) ||
+        (owner.kind === 'audio' && this.#rangeParents.has(owner)))
+    ) {
       const parent = this.#rangeParents.get(owner)
+      this.#rangeParents.delete(owner)
       if (this.#requested.get(owner.kind) === owner) {
         if (parent) this.#requested.set(owner.kind, parent)
         else this.#requested.delete(owner.kind)
@@ -558,7 +564,10 @@ export class RouteCoordinator implements RouteCoordinatorPort {
         this.#planRevisions.set(move.identity.representation, move.revision)
       }
     }
-    if (current && stamped.decisionId && this.#rangeMoves.has(stamped.decisionId))
+    if (
+      current &&
+      (stamped.kind === 'audio' || (stamped.decisionId && this.#rangeMoves.has(stamped.decisionId)))
+    )
       this.#rangeParents.set(stamped, current)
     this.#stepCircuits()
     if (stamped.kind)
@@ -766,7 +775,11 @@ export class RouteCoordinator implements RouteCoordinatorPort {
     this.#retryPermits.revoke(permit)
   }
 
-  applyEarlyRetry(url: string, permit: EarlyRetryPermit): AppliedRouteDecision | null {
+  applyEarlyRetry(
+    url: string,
+    permit: EarlyRetryPermit,
+    unconditionalRange = false,
+  ): AppliedRouteDecision | null {
     const pending = this.#retryPermits.current
     if (
       !pending ||
@@ -802,13 +815,18 @@ export class RouteCoordinator implements RouteCoordinatorPort {
     const output = this.#materialize(url, decision, matched.context)
     if (!output) return null
     this.#remember(decision.id)
-    return this.#retryPermits.materialize(pending, {
-      decision,
-      url: output,
-      context: matched.context,
-      streamKey: mediaIdentity(url),
-      sourceHost: parseMediaUrl(url)?.host ?? null,
-    })
+    const source = parseMediaUrl(url)
+    const applied = this.#mediaRangeResult(
+      {
+        decision,
+        url: output,
+        context: matched.context,
+        streamKey: mediaIdentity(url),
+        sourceHost: source?.host ?? null,
+      },
+      unconditionalRange && !!source && this.#isTrustedMediaResource(source, matched.context),
+    )
+    return this.#retryPermits.materialize(pending, applied)
   }
 
   acceptEarlyRetry(permit: EarlyRetryPermit, request: RequestContext): boolean {
@@ -830,12 +848,22 @@ export class RouteCoordinator implements RouteCoordinatorPort {
       return false
     if (!this.#retryPermits.consume(pending)) return false
     this.#savePlan(request.representation!, decision)
-    if (this.#ownership.has(request)) {
+    const accepted = this.#ownership.owner(request)
+    if (accepted) {
       const committed = this.#ownership.commitRoute(
         request,
         this.#planRevisions.get(request.representation!)!,
       )!
       this.#requested.set('video', committed)
+      if (this.#acceptedVideo === accepted) {
+        // Committing replaces the stamped owner of the same native send.
+        this.#acceptedVideo = committed
+        this.#mediaRanges.video.accepted(
+          committed,
+          this.vault.identity(request.representation!),
+          false,
+        )
+      }
     }
     this.session.setAffinity({
       type: 'catalog-generated',
@@ -3536,6 +3564,7 @@ export class RouteCoordinator implements RouteCoordinatorPort {
           mediaRange,
           this.#circuitTick(),
           this.#playbackFacts,
+          this.#requested.get('audio'),
         )
       )
         return allowed

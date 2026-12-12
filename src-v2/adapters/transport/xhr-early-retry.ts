@@ -8,6 +8,7 @@ import {
 } from '../../application/routing/early-retry-contracts.ts'
 import { type AppliedRouteDecision } from '../../application/routing/route-contracts.ts'
 import { parseProbeRange } from '../../domain/probe-range.ts'
+import type { ClosedByteRange } from '../../domain/route-completion.ts'
 import { type XhrMeta } from './xhr-request.ts'
 import { type TransportContext, sameUrl } from './transport-context.ts'
 interface Flight {
@@ -340,7 +341,11 @@ export class XhrEarlyRetry implements InFlightVideoPort {
     }
   }
 
-  select(xhr: XMLHttpRequest, meta: XhrMeta): AppliedRouteDecision | null {
+  select(
+    xhr: XMLHttpRequest,
+    meta: XhrMeta,
+    mediaRange: ClosedByteRange | null,
+  ): AppliedRouteDecision | null {
     if (!this.#enabled() || !meta.async || meta.method !== 'GET') return null
     const headers = meta.headers.filter(([name]) => name.toLowerCase() === 'range')
     if (headers.length !== 1) return null
@@ -357,7 +362,11 @@ export class XhrEarlyRetry implements InFlightVideoPort {
         continue
       if (action.replacement && action.replacement !== meta) continue
       if (!this.routes!.earlyRetryRequestCurrent(action.flight.meta.request!)) continue
-      const applied = this.routes!.applyEarlyRetry(meta.originalUrl, action.permit)
+      const applied = this.routes!.applyEarlyRetry(
+        meta.originalUrl,
+        action.permit,
+        mediaRange !== null,
+      )
       if (applied) {
         if (!action.replacement)
           action.observations.push(Object.freeze({ at: this.context.now(), state: 'claimed' }))

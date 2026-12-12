@@ -329,7 +329,7 @@ export class XhrHookAdapter {
                       mediaRange,
                     )
                   : self.routes.inspectOriginal(meta.originalUrl)
-              applied = retry.select(this, meta) ?? applied
+              applied = retry.select(this, meta, mediaRange) ?? applied
               if (applied.url) targetUrl = applied.url
             }
             if (self.settings.get().blockHttpDns && isHttpDnsUrl(meta.originalUrl, location.href)) {
@@ -377,7 +377,7 @@ export class XhrHookAdapter {
           )
           self.routes.requestStarted(meta.request)
         }
-        const { noteHeaders, noteRangeHeaders, progress, settle } = createXhrCompletion(
+        const { noteHeaders, noteRangeHeaders, progress, settle, readStatus } = createXhrCompletion(
           this,
           meta,
           self,
@@ -389,9 +389,10 @@ export class XhrHookAdapter {
           rangeReaders,
         )
         const load = (event: Event): void => {
+          const status = readStatus()
           settle(
-            this.status >= 200 && this.status < 400 ? 'success' : 'failure',
-            responseFailure(meta.applied?.decision.routeType, this.status),
+            status >= 200 && status < 400 ? 'success' : 'failure',
+            responseFailure(meta.applied?.decision.routeType, status),
             false,
             event,
           )

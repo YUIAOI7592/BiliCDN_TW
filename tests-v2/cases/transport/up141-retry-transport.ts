@@ -330,6 +330,7 @@ async function xhrFixture(
     nativeTimeouts = 0
     responseOverride: string | null = null
     contentRange = 'bytes 0-399999/1000000'
+    contentLength: string | null = null
     open(_method: string, url: string, _async = true) {
       this.#ready = 1
       this.#status = 0
@@ -352,6 +353,7 @@ async function xhrFixture(
       this.headers.push([`${name}`, `${value}`])
     }
     getResponseHeader(name: string) {
+      if (name.toLowerCase() === 'content-length') return this.contentLength
       return name.toLowerCase() === 'content-range' ? this.contentRange : null
     }
     abort() {
@@ -369,8 +371,8 @@ async function xhrFixture(
         : Object.assign(new Event('progress'), { loaded })
       this.dispatchEvent(event)
     }
-    complete(loaded = 400000) {
-      this.progress(loaded)
+    complete(loaded = 400000, status = 206) {
+      this.progress(loaded, true, status)
       this.#ready = 4
       this.#sent = false
       this.dispatchEvent(new NativeEvent('load'))
@@ -503,6 +505,76 @@ test('UP141-RETRY native timeout hands matching website retry to alternative onl
     false,
   )
 })
+
+test('V233 Range a permitted retry cannot promote an unrelated Catalog alias to a trusted segment', async (t) => {
+  const f = await routeFixture(t)
+  const permit = f.routes.prepareEarlyRetry(f.request, alternative, {
+    kind: 'video',
+    requiredMbps: 2,
+    highDemand: false,
+  })
+  assert.ok(permit)
+  const alias = new URL(media('retry', 'video.m4s', 'unrelated'))
+  alias.hostname = first
+  f.vault.registerAlias(f.rep, alias.href)
+  assert.equal(f.vault.match(alias.href).source, 'catalog-alias')
+  const untrusted = f.routes.applyEarlyRetry(alias.href, permit, true)
+  assert.ok(untrusted)
+  assert.notEqual(untrusted.mediaRangeEligible, true)
+  assert.equal(f.routes.applyEarlyRetry(f.original, permit, true)?.mediaRangeEligible, true)
+})
+
+test('V233 Range If-Range keeps a matching website retry outside segment avoidance', async (t) => {
+  const f = await xhrFixture(t)
+  const xhr = f.open()
+  const retry = new f.NativeXhr()
+  xhr.addEventListener('timeout', () => {
+    retry.open('GET', f.original)
+    retry.setRequestHeader('Range', 'bytes=0-399999')
+    retry.setRequestHeader('If-Range', '"fixture"')
+    retry.send()
+  })
+  const permit = await f.arm(xhr)
+  await Promise.resolve()
+  assert.equal(f.transport.state(permit), 'dispatched')
+  assert.equal(new URL(retry.url).hostname, alternative)
+  assert.notEqual(f.routes.latestRequested('video')?.mediaRangeEligible, true)
+  retry.contentLength = '1000000'
+  retry.complete(1000000, 200)
+  assert.deepEqual(f.routes.snapshot().mediaRanges ?? [], [])
+})
+
+for (const status of [200, 206]) {
+  test(`V233 Range authorized website early retry rejects invalid ${status} credit and avoids the accepted host`, async (t) => {
+    const f = await xhrFixture(t)
+    const xhr = f.open()
+    let retry: InstanceType<typeof f.NativeXhr> | undefined
+    xhr.addEventListener('timeout', () => {
+      retry = f.open()
+    })
+    const permit = await f.arm(xhr)
+    await Promise.resolve()
+    assert.ok(retry)
+    assert.equal(f.transport.state(permit), 'dispatched')
+    assert.equal(new URL(retry.url).hostname, alternative)
+    const before = f.evidence.get(alternative, 'video')?.samples
+    const received = status === 200 ? 1000000 : 400000
+    retry.contentLength = String(received)
+    retry.contentRange = 'bytes 1-400000/1000000'
+    retry.progress(1000, true, status)
+    assert.equal(
+      f.routes.snapshot().mediaRanges?.[0]?.issue,
+      status === 200 ? 'oversized' : 'outside-range',
+    )
+    await f.clock.advance(100)
+    retry.complete(received, status)
+    await new Promise<void>((resolve) => setImmediate(resolve))
+    assert.equal(f.transport.state(permit), 'failed')
+    assert.deepEqual(f.evidence.get(alternative, 'video')?.samples, before)
+    assert.equal(retry.nativeSends, 1)
+    assert.notEqual(new URL(f.open().url).hostname, alternative)
+  })
+}
 
 for (const timeout of [0, 1, 13000]) {
   test(`V2212 retry qualification: website timeout ${timeout} preserves the existing eligibility boundary`, async (t) => {

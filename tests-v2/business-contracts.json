@@ -638,6 +638,14 @@
       "rule": "原生已接受的影音 XHR、Fetch 可在可信回應標頭或完成時認定超量 200 或越界 206，跨傳輸避讓且保留取消、網站狀態及原生回傳。",
       "tests": [
         ["native-transport", "V233 Range audio XHR records an oversized 200 first readable at load"],
+        ["native-transport", "V233 Range trusted XHR completion measures only native facts with synthetic progress"],
+        ["native-transport", "V233 Range trusted XHR completion measures only native facts with shadowed status"],
+        ["native-transport", "V233 Range trusted XHR completion measures only native facts with shadowed final URL"],
+        ["native-transport", "V233 Range trusted XHR completion measures only native facts with shadowed headers"],
+        ["application", "V233 Range authorized website early retry rejects invalid 200 credit and avoids the accepted host"],
+        ["application", "V233 Range authorized website early retry rejects invalid 206 credit and avoids the accepted host"],
+        ["application", "V233 Range a permitted retry cannot promote an unrelated Catalog alias to a trusted segment"],
+        ["application", "V233 Range If-Range keeps a matching website retry outside segment avoidance"],
         ["native-transport", "V233 Range video XHR avoids a confirmed out-of-range 206 before the body"],
         ["native-transport", "V233 Range video Fetch avoids oversized 200 before body consumption and preserves the response"],
         ["native-transport", "V233 Range Fetch rechecks unverified headers at completion before another XHR"],
@@ -652,6 +660,7 @@
       "tests": [
         ["application", "V233 Range: an accepted same-host completion does not end avoidance for Fetch or XHR"],
         ["application", "V233 Range: rejected and unaccepted native sends cannot avoid a host"],
+        ["application", "V233 Range: a pending audio retry reserves its proof until native acceptance or refusal"],
         ["application", "V233 Range: a delayed audio retry can stay once with recent same-resource proof, without clearing avoidance"],
         ["application", "V233 Range: video avoids once, then urgent reuse consumes the shared allowance without bouncing"],
         ["application", "V233 Range: known insufficient video backup is not forced by an oversized response"],

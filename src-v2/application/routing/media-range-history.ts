@@ -109,10 +109,13 @@ export class MediaRangeHistory {
     range: ClosedByteRange,
     tick: number | null,
     facts: RoutePlaybackFacts | null,
+    requested: RequestContext | undefined,
   ): boolean {
     if (identity !== this.#identity || tick === null || !this.#prune(tick)) return false
     const proof = this.#lastComplete
     if (
+      // A newer send may be inside native dispatch. Only its refusal can release this proof.
+      requested !== this.#current ||
       !proof ||
       proof.host !== host ||
       tick - proof.tick > 60_000 ||

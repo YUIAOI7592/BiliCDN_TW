@@ -114,6 +114,9 @@ export function createXhrCompletion(
 ) {
   let nativeBytes = 0
   const segment = mediaRangeResponse(self.routes, meta.request, mediaRange)
+  // Use the same browser facts for classification, speed and health attribution.
+  const native = segment ? readers : null
+  const readStatus = (): number => (native ? native.status.call(xhr) : xhr.status)
   const noteRangeHeaders = (event: Event): void => {
     if (
       !segment ||
@@ -159,9 +162,9 @@ export function createXhrCompletion(
       return false
     }
   }
-  const noteHeaders = (): void => {
-    if (!current() || meta.responseTick !== null) return
-    const readyState = xhr.readyState
+  const noteHeaders = (event: Event): void => {
+    if (!current() || meta.responseTick !== null || (native && !event.isTrusted)) return
+    const readyState = native ? native.readyState.call(xhr) : xhr.readyState
     if (readyState >= 2) {
       meta.responseAt = self.now()
       meta.responseTick = self.tick()
@@ -173,11 +176,11 @@ export function createXhrCompletion(
     }
   }
   const progress = (event: ProgressEvent): void => {
-    if (!current()) return
-    noteHeaders()
-    meta.bytes = Math.max(meta.bytes, Number(event.loaded) || 0)
+    if (!current() || (native && (!event.isTrusted || event.target !== xhr))) return
+    noteHeaders(event)
     if (event.isTrusted && Number.isSafeInteger(event.loaded) && event.loaded >= 0)
       nativeBytes = Math.max(nativeBytes, event.loaded)
+    meta.bytes = native ? nativeBytes : Math.max(meta.bytes, Number(event.loaded) || 0)
     retry.progress(xhr, meta, event)
   }
   const settle = (
@@ -198,8 +201,12 @@ export function createXhrCompletion(
     try {
       payloadValid = measuredPayload(
         meta.bytes,
-        xhr.getResponseHeader('Content-Length'),
-        xhr.getResponseHeader('Content-Range'),
+        native
+          ? native.responseHeader.call(xhr, 'Content-Length')
+          : xhr.getResponseHeader('Content-Length'),
+        native
+          ? native.responseHeader.call(xhr, 'Content-Range')
+          : xhr.getResponseHeader('Content-Range'),
       )
     } catch {
       /* unavailable native metadata */
@@ -217,21 +224,22 @@ export function createXhrCompletion(
       outcome = 'abort'
       failure = undefined
     }
-    meta.settled = true
-    meta.cleanup()
-    if (meta.responseAt > 0 || xhr.status > 0) {
-      self.count('responseObserved')
-      self.noteResponse(meta.request, Number(xhr.status) || 0)
-    }
-    if (!meta.applied || !meta.request) return
+    const status = readStatus()
     const finalUrl = (() => {
       try {
-        return xhr.responseURL || ''
+        return (native ? native.responseUrl.call(xhr) : xhr.responseURL) || ''
       } catch {
         return ''
       }
     })()
-    const status = xhr.status
+    if (!current() || meta.settled) return
+    meta.settled = true
+    meta.cleanup()
+    if (meta.responseAt > 0 || status > 0) {
+      self.count('responseObserved')
+      self.noteResponse(meta.request, Number(status) || 0)
+    }
+    if (!meta.applied || !meta.request) return
     const mediaRangeIssue = segment?.issue(status)
     const observation = self.observation(
       meta.request,
@@ -274,5 +282,5 @@ export function createXhrCompletion(
     )
   }
 
-  return { noteHeaders, noteRangeHeaders, progress, settle }
+  return { noteHeaders, noteRangeHeaders, progress, settle, readStatus }
 }

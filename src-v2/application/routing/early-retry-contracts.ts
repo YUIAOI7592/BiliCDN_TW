@@ -83,7 +83,11 @@ export interface EarlyRetryPort {
 
 /** Only the XHR adapter may apply a permit after its private exact Range comparison. */
 export interface EarlyRetryRoutingPort {
-  applyEarlyRetry(url: string, permit: EarlyRetryPermit): AppliedRouteDecision | null
+  applyEarlyRetry(
+    url: string,
+    permit: EarlyRetryPermit,
+    unconditionalRange?: boolean,
+  ): AppliedRouteDecision | null
   acceptEarlyRetry(permit: EarlyRetryPermit, request: RequestContext): boolean
   revokeEarlyRetry(permit: EarlyRetryPermit): void
   earlyRetryRequestCurrent(request: RequestContext): boolean
