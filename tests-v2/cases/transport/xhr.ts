@@ -239,7 +239,7 @@ async function fixture(
         this.sendInvoked = false
         this.status = 0
         this.dispatchEvent(new Event('readystatechange'))
-        this.dispatchEvent(new Event('abort'))
+        this.dispatchEvent(new NativeNetworkEvent('abort'))
         this.dispatchEvent(new Event('loadend'))
       }
       if (this.readyState === 4) this.#state = 0
@@ -283,7 +283,7 @@ async function fixture(
     }
     completeNative(bytes: number) {
       const progress = new ProgressEvent('progress', { loaded: bytes })
-      Object.defineProperties(progress, { isTrusted: { value: true }, loaded: { value: bytes } })
+      Object.defineProperty(progress, 'isTrusted', { value: true })
       this.#state = 3
       this.dispatchEvent(progress)
       this.#cancelNativeTimeout?.()
@@ -1214,6 +1214,68 @@ for (const scenario of [
     assert.deepEqual(f.routes.snapshot().mediaRanges ?? [], [])
   })
 }
+
+test('V233 Range XHR learning reads the original loaded count despite an earlier listener', async (t) => {
+  const f = await mediaRangeFixture(t, 'video')
+  const xhr = new f.NativeXhr()
+  xhr.addEventListener('progress', (event) => {
+    Object.defineProperty(event, 'loaded', { value: 400000 })
+  })
+  f.open(xhr, 'bytes=0-399999')
+  xhr.send()
+  f.clock!.advance(50)
+  xhr.receiveHeaders(206, {}, xhr.url)
+  f.clock!.advance(250)
+  xhr.completeNative(1024)
+  await new Promise<void>((resolve) => setImmediate(resolve))
+  const samples = f.evidence.get(f.first, 'video')?.samples ?? []
+  assert.equal(samples.length, 1)
+  assert.equal(samples[0]?.throughputMbps, null)
+})
+
+test('V233 Range internal XHR listeners stay private across instance method changes', async (t) => {
+  const f = await mediaRangeFixture(t, 'video')
+  const xhr = new f.NativeXhr()
+  f.open(xhr, 'bytes=0-399999')
+  const exposed: string[] = []
+  for (const key of ['addEventListener', 'removeEventListener'] as const) {
+    const original = xhr[key]
+    Object.defineProperty(xhr, key, {
+      value: function (...args: unknown[]) {
+        exposed.push(String(args[0]))
+        return Reflect.apply(original, xhr, args)
+      },
+    })
+  }
+  xhr.send()
+  f.clock!.advance(50)
+  xhr.receiveHeaders(206, {}, xhr.url)
+  f.clock!.advance(250)
+  xhr.completeNative(100000)
+  await new Promise<void>((resolve) => setImmediate(resolve))
+  assert.deepEqual(exposed, [])
+  assert.ok(f.evidence.get(f.first, 'video')?.samples[0]?.throughputMbps)
+})
+
+test('V233 Range late native abort after DONE reuse cannot settle the next XHR', async (t) => {
+  const f = await mediaRangeFixture(t, 'video')
+  const xhr = new f.NativeXhr()
+  f.open(xhr, 'bytes=0-399999')
+  xhr.send()
+  xhr.addEventListener(
+    'readystatechange',
+    () => {
+      if (xhr.readyState !== 4) return
+      f.open(xhr, 'bytes=400000-799999')
+      xhr.send()
+    },
+    { once: true },
+  )
+  xhr.abort()
+  assert.equal(xhr.nativeSends, 2)
+  xhr.receiveHeaders(200, { 'content-length': '14937487' }, xhr.url)
+  assert.equal(f.routes.snapshot().mediaRanges?.[0]?.issue, 'oversized')
+})
 
 test('V233 Range repeated XHR events and completion do not extend the first recorded deadline', async (t) => {
   const f = await audioRangeFixture(t)

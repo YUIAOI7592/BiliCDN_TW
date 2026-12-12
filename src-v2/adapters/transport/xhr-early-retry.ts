@@ -213,10 +213,9 @@ export class XhrEarlyRetry implements InFlightVideoPort {
     }
   }
 
-  progress(xhr: XMLHttpRequest, meta: XhrMeta, event: ProgressEvent): void {
+  progress(xhr: XMLHttpRequest, meta: XhrMeta, loaded: number): void {
     const flight = meta.request ? this.#active.get(meta.request.requestId) : null
-    if (!flight || flight.xhr !== xhr || !event.isTrusted || !this.#response(flight)) return
-    const loaded = Number(event.loaded)
+    if (!flight || flight.xhr !== xhr || !this.#response(flight)) return
     if (!Number.isSafeInteger(loaded) || loaded < flight.loaded || loaded > flight.total!) {
       const permit = flight.lease?.permit
       if (permit) {

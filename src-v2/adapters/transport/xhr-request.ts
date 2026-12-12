@@ -85,7 +85,7 @@ export function resetXhrTransform(meta: XhrMeta, self: TransportContext, strict:
 }
 
 interface XhrCompletionRetry {
-  progress(xhr: XMLHttpRequest, meta: XhrMeta, event: ProgressEvent): void
+  progress(xhr: XMLHttpRequest, meta: XhrMeta, loaded: number): void
   tracks(meta: XhrMeta): boolean
   verifiedBytes(xhr: XMLHttpRequest, meta: XhrMeta): number | null
   terminal(
@@ -99,6 +99,7 @@ export interface NativeRangeReaders {
   readonly status: NonNullable<PropertyDescriptor['get']>
   readonly responseUrl: NonNullable<PropertyDescriptor['get']>
   readonly responseHeader: XMLHttpRequest['getResponseHeader']
+  readonly loaded: PropertyDescriptor['get']
 }
 /** Completion state for one accepted owner; no metadata index or independent authorization. */
 export function createXhrCompletion(
@@ -178,10 +179,16 @@ export function createXhrCompletion(
   const progress = (event: ProgressEvent): void => {
     if (!current() || (native && (!event.isTrusted || event.target !== xhr))) return
     noteHeaders(event)
-    if (event.isTrusted && Number.isSafeInteger(event.loaded) && event.loaded >= 0)
-      nativeBytes = Math.max(nativeBytes, event.loaded)
-    meta.bytes = native ? nativeBytes : Math.max(meta.bytes, Number(event.loaded) || 0)
-    retry.progress(xhr, meta, event)
+    let loaded: number
+    try {
+      loaded = Number(readers?.loaded ? readers.loaded.call(event) : event.loaded)
+    } catch {
+      return
+    }
+    if (event.isTrusted && Number.isSafeInteger(loaded) && loaded >= 0)
+      nativeBytes = Math.max(nativeBytes, loaded)
+    meta.bytes = native ? nativeBytes : Math.max(meta.bytes, loaded || 0)
+    if (event.isTrusted && event.target === xhr && current()) retry.progress(xhr, meta, loaded)
   }
   const settle = (
     outcome: 'success' | 'abort' | 'failure',

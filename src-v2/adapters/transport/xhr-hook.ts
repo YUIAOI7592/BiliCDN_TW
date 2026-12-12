@@ -62,11 +62,17 @@ export class XhrHookAdapter {
     const responseUrlGetter = Object.getOwnPropertyDescriptor(proto, 'responseURL')?.get
     const readyStateDescriptor = Object.getOwnPropertyDescriptor(proto, 'readyState')
     const originalAdd = proto.addEventListener
+    const originalRemove = proto.removeEventListener
     const addDescriptor = Object.getOwnPropertyDescriptor(proto, 'addEventListener')
     if (
-      ![originalOpen, originalSend, originalAbort, originalSetHeader, originalAdd].every(
-        (method) => typeof method === 'function',
-      ) ||
+      ![
+        originalOpen,
+        originalSend,
+        originalAbort,
+        originalSetHeader,
+        originalAdd,
+        originalRemove,
+      ].every((method) => typeof method === 'function') ||
       !readyStateDescriptor?.get ||
       !readyStateDescriptor.configurable ||
       !responseDescriptor?.get ||
@@ -85,6 +91,10 @@ export class XhrHookAdapter {
             status: nativeStatus,
             responseUrl: responseUrlGetter,
             responseHeader: nativeHeader as XMLHttpRequest['getResponseHeader'],
+            loaded:
+              typeof ProgressEvent === 'function'
+                ? Object.getOwnPropertyDescriptor(ProgressEvent.prototype, 'loaded')?.get
+                : undefined,
           }
         : null
     const withRelay = new WeakSet<XMLHttpRequest>()
@@ -406,25 +416,27 @@ export class XhrHookAdapter {
           timeout = (event: Event): void => {
             if (terminalCurrent(event)) settle('failure', 'timeout', true, event)
           },
-          abort = (event: Event): void => settle('abort', undefined, false, event)
-        this.addEventListener('readystatechange', noteHeaders)
-        this.addEventListener('progress', progress)
-        this.addEventListener('load', load)
-        this.addEventListener('error', error)
+          abort = (event: Event): void => {
+            if (terminalCurrent(event)) settle('abort', undefined, false, event)
+          }
+        originalAdd.call(this, 'readystatechange', noteHeaders)
+        originalAdd.call(this, 'progress', progress as EventListener)
+        originalAdd.call(this, 'load', load)
+        originalAdd.call(this, 'error', error)
         meta.onTimeout = timeout
         if (mediaRange && meta.request?.mediaRangeEligible) meta.onRangeHeaders = noteRangeHeaders
         originalAdd.call(this, 'timeout', timeout, true)
-        this.addEventListener('abort', abort)
+        originalAdd.call(this, 'abort', abort)
         meta.cleanup = () => {
           delete meta.onTimeout
           delete meta.onRangeHeaders
           retry.cleanup(this, meta)
-          this.removeEventListener('readystatechange', noteHeaders)
-          this.removeEventListener('progress', progress)
-          this.removeEventListener('load', load)
-          this.removeEventListener('error', error)
-          this.removeEventListener('timeout', timeout, true)
-          this.removeEventListener('abort', abort)
+          originalRemove.call(this, 'readystatechange', noteHeaders)
+          originalRemove.call(this, 'progress', progress as EventListener)
+          originalRemove.call(this, 'load', load)
+          originalRemove.call(this, 'error', error)
+          originalRemove.call(this, 'timeout', timeout, true)
+          originalRemove.call(this, 'abort', abort)
         }
         meta.startedTick = self.tick()
         const currentTarget =

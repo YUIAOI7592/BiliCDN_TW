@@ -639,6 +639,9 @@
       "tests": [
         ["native-transport", "V233 Range audio XHR records an oversized 200 first readable at load"],
         ["native-transport", "V233 Range trusted XHR completion measures only native facts with synthetic progress"],
+        ["native-transport", "V233 Range XHR learning reads the original loaded count despite an earlier listener"],
+        ["native-transport", "V233 Range internal XHR listeners stay private across instance method changes"],
+        ["native-transport", "V233 Range late native abort after DONE reuse cannot settle the next XHR"],
         ["native-transport", "V233 Range trusted XHR completion measures only native facts with shadowed status"],
         ["native-transport", "V233 Range trusted XHR completion measures only native facts with shadowed final URL"],
         ["native-transport", "V233 Range trusted XHR completion measures only native facts with shadowed headers"],
