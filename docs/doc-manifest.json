@@ -2146,7 +2146,8 @@
         "v2227-完整正文保存2026-12-05",
         "v2228-完整正文保存2026-12-07",
         "v230-完整正文保存2026-12-13",
-        "v231-完整正文保存2026-12-13"
+        "v231-完整正文保存2026-12-13",
+        "v232-完整正文保存2026-12-13"
       ]
     },
     {
@@ -2955,7 +2956,7 @@
         "verification"
       ],
       "versions": [
-        "v2.3.2"
+        "v2.3.3"
       ],
       "date": "2026-12-13",
       "requiredAnchors": [
@@ -4489,7 +4490,7 @@
       "requiredAnchors": []
     },
     {
-      "path": "Release/v2.3.2/CHANGELOG_v2.3.2.md",
+      "path": "archive/retired/releases/Release/v2.3.2/CHANGELOG_v2.3.2.md",
       "kind": "immutable",
       "topics": [
         "history"
@@ -4501,13 +4502,37 @@
       "requiredAnchors": []
     },
     {
-      "path": "Release/v2.3.2/TEST_REPORT_v2.3.2.md",
+      "path": "archive/retired/releases/Release/v2.3.2/TEST_REPORT_v2.3.2.md",
       "kind": "immutable",
       "topics": [
         "history"
       ],
       "versions": [
         "v2.3.2"
+      ],
+      "date": "2026-12-13",
+      "requiredAnchors": []
+    },
+    {
+      "path": "Release/v2.3.3/CHANGELOG_v2.3.3.md",
+      "kind": "immutable",
+      "topics": [
+        "history"
+      ],
+      "versions": [
+        "v2.3.3"
+      ],
+      "date": "2026-12-13",
+      "requiredAnchors": []
+    },
+    {
+      "path": "Release/v2.3.3/TEST_REPORT_v2.3.3.md",
+      "kind": "immutable",
+      "topics": [
+        "history"
+      ],
+      "versions": [
+        "v2.3.3"
       ],
       "date": "2026-12-13",
       "requiredAnchors": []
@@ -9317,38 +9342,73 @@
       "mode": "exact"
     },
     {
-      "path": "Release/v2.3.2/BUILD_MANIFEST_v2.3.2.json",
+      "path": "archive/retired/releases/Release/v2.3.2/BUILD_MANIFEST_v2.3.2.json",
       "encoding": "raw",
       "bytes": 14643,
       "sha256": "98ae133ccb91a149cb0a58d3fad7462efda8a4632b536596ebb290a900218a2d",
       "mode": "exact"
     },
     {
-      "path": "Release/v2.3.2/BiliCDN_TW.user.js",
+      "path": "archive/retired/releases/Release/v2.3.2/BiliCDN_TW.user.js",
       "encoding": "raw",
       "bytes": 639056,
       "sha256": "e709d6832439f7db6bfab73a7fe31743831fe86a711ef7745901f326539170df",
       "mode": "exact"
     },
     {
-      "path": "Release/v2.3.2/CHANGELOG_v2.3.2.md",
+      "path": "archive/retired/releases/Release/v2.3.2/CHANGELOG_v2.3.2.md",
       "encoding": "raw",
       "bytes": 82128,
       "sha256": "ce8770597dbd0d246970ab138a4d951c7e77e15e8638746abecdb3c09a60c516",
       "mode": "exact"
     },
     {
-      "path": "Release/v2.3.2/SHA256SUMS_v2.3.2.txt",
+      "path": "archive/retired/releases/Release/v2.3.2/SHA256SUMS_v2.3.2.txt",
       "encoding": "raw",
       "bytes": 412,
       "sha256": "64a432bd3bb811cac59010b77629b40cef23be7ec8c64e6749d9aa306f2d2d3d",
       "mode": "exact"
     },
     {
-      "path": "Release/v2.3.2/TEST_REPORT_v2.3.2.md",
+      "path": "archive/retired/releases/Release/v2.3.2/TEST_REPORT_v2.3.2.md",
       "encoding": "raw",
       "bytes": 21409,
       "sha256": "45ca71f9be4e0f2a01a8ea15b9d03a38bb19ab84debf930fbc3a4140949a1e26",
+      "mode": "exact"
+    },
+    {
+      "path": "Release/v2.3.3/BUILD_MANIFEST_v2.3.3.json",
+      "encoding": "raw",
+      "bytes": 14768,
+      "sha256": "b96e2b73b9832e2aa89a36a40f714fb1ed5472a81e419230b0a302bdcfa577c4",
+      "mode": "exact"
+    },
+    {
+      "path": "Release/v2.3.3/BiliCDN_TW.user.js",
+      "encoding": "raw",
+      "bytes": 652569,
+      "sha256": "de1cee99561c04f92f791e67fb745223b44b2e5a3f5c95a8626a94c2c6de5d80",
+      "mode": "exact"
+    },
+    {
+      "path": "Release/v2.3.3/CHANGELOG_v2.3.3.md",
+      "encoding": "raw",
+      "bytes": 83202,
+      "sha256": "048e10a308a3606df8d77fd995b91e4906807e1ea6b1a049a23aeb271ec0d1d9",
+      "mode": "exact"
+    },
+    {
+      "path": "Release/v2.3.3/SHA256SUMS_v2.3.3.txt",
+      "encoding": "raw",
+      "bytes": 412,
+      "sha256": "c048ff3298ddd9e5cf1c4323714f8e24980b0237c18f8ff98f8e69bc97627423",
+      "mode": "exact"
+    },
+    {
+      "path": "Release/v2.3.3/TEST_REPORT_v2.3.3.md",
+      "encoding": "raw",
+      "bytes": 22305,
+      "sha256": "041710ae96fa737add3e3227ad0bcb1e504e1afb1d813102874be3351ce13dec",
       "mode": "exact"
     }
   ],

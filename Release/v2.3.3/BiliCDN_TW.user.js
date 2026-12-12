@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Bilibili CDN 台灣優化
 // @namespace    BiliCDN_TW
-// @version      2.3.2
+// @version      2.3.3
 // @description  台灣 CDN 與播放整合：自動選路、香港節點、起播與健康量測、慢請求重試及三頁控制中心
 // @author       jiyunshi <chocosensei214@gmail.com>
 // @license      MIT
@@ -106,10 +106,6 @@
     return Number.isSafeInteger(start2) && Number.isSafeInteger(end) && start2 >= 0 && end >= start2 && Number.isSafeInteger(length) && length > 0 ? { start: start2, end, length } : null;
   }
   __name(closedByteRange, "closedByteRange");
-  function closedRangeLength(value) {
-    return closedByteRange(value)?.length ?? null;
-  }
-  __name(closedRangeLength, "closedRangeLength");
   function completionReason(budget, now) {
     if (!budget || !Number.isSafeInteger(budget.requestBytes) || (budget.requestBytes ?? 0) <= 0)
       return "unknown-size";
@@ -3491,54 +3487,107 @@
     }
   };
 
-  // src-v2/application/routing/audio-range-history.ts
+  // src-v2/application/routing/media-range-history.ts
   var TTL_MS = 15e3;
   var MAX_RECORDS = 32;
-  var AudioRangeHistory = class {
+  var MediaRangeHistory = class {
     static {
-      __name(this, "AudioRangeHistory");
+      __name(this, "MediaRangeHistory");
     }
     #identity = null;
-    #started = /* @__PURE__ */ new WeakSet();
+    #accepted = /* @__PURE__ */ new WeakSet();
     #results = [];
     #lastTick = null;
     #retiredSequence = 0;
+    #current = null;
+    #emergency = null;
+    #lastComplete = null;
     reset(identity = null) {
       this.#identity = identity;
-      this.#started = /* @__PURE__ */ new WeakSet();
+      this.#accepted = /* @__PURE__ */ new WeakSet();
       this.#results = [];
       this.#lastTick = null;
       this.#retiredSequence = 0;
+      this.#current = this.#emergency = null;
+      this.#lastComplete = null;
     }
-    started(owner, identity) {
+    accepted(owner, identity, emergency) {
+      if (this.#current === owner) return;
       if (this.#identity !== identity) this.reset(identity);
-      if (identity && owner.audioRangeEligible) this.#started.add(owner);
+      if (!identity) return;
+      if (this.#lastComplete && this.#results.some(
+        (row) => row.issue && row.host === owner.targetHost && row.issueSequence > this.#lastComplete.sequence
+      ))
+        this.#lastComplete = null;
+      if (owner.mediaRangeEligible) this.#accepted.add(owner);
+      if (emergency) this.#emergency = owner;
+      else if (owner.targetHost !== this.#current?.targetHost) this.#emergency = null;
+      this.#current = owner;
     }
     note(identity, owner, range, verdict, tick) {
-      if (identity !== this.#identity || !this.#started.delete(owner) || !this.#prune(tick)) return;
-      const sequence = owner.dispatchSequence;
+      if (this.#identity !== identity || !this.#accepted.delete(owner) || !this.#prune(tick)) return;
+      const host = owner.targetHost, sequence = owner.dispatchSequence;
       const index = this.#results.findIndex(
-        (row) => row.host === owner.targetHost && row.start === range.start && row.end === range.end
+        (row) => row.host === host && row.start === range.start && row.end === range.end
       );
       const prior = this.#results[index];
       if (sequence <= (prior?.sequence ?? this.#retiredSequence)) return;
+      if (verdict === "complete" && owner.kind === "audio" && sequence > (this.#lastComplete?.sequence ?? 0))
+        this.#lastComplete = { host, tick, sequence };
+      if (verdict === "complete" && prior?.issue) {
+        this.#results[index] = { ...prior, sequence };
+        return;
+      }
       if (prior) this.#results.splice(index, 1);
       this.#results.push({
-        host: owner.targetHost,
+        host,
         start: range.start,
         end: range.end,
         sequence,
+        issueSequence: sequence,
         tick,
-        oversized: verdict === "oversized"
+        issue: verdict === "complete" ? null : verdict
       });
       if (this.#results.length > MAX_RECORDS) {
         const oldest = this.#results.shift();
         this.#retiredSequence = Math.max(this.#retiredSequence, oldest.sequence);
       }
     }
+    // A delayed website retry may spend a previous good audio delivery once. It never
+    // clears the avoidance or grants an exception for a different segment.
+    keepRetry(identity, host, range, tick, facts, requested) {
+      if (identity !== this.#identity || tick === null || !this.#prune(tick)) return false;
+      const proof = this.#lastComplete;
+      if (
+        // A newer send may be inside native dispatch. Only its refusal can release this proof.
+        requested !== this.#current || !proof || proof.host !== host || tick - proof.tick > 6e4 || facts && tick >= facts.sampledTick && tick - facts.sampledTick <= 2e3 && facts.playableBufferSec >= EMERGENCY_BUFFER_SEC
+      )
+        return false;
+      return this.#results.some(
+        (row) => row.host === host && row.issue === "oversized" && row.start === range.start && row.end === range.end && row.issueSequence > proof.sequence && row.issueSequence === this.#current?.dispatchSequence && tick - row.tick >= EMERGENCY_BUFFER_SEC * 1e3
+      );
+    }
     avoided(identity, tick) {
       if (this.#identity !== identity || !this.#prune(tick)) return null;
-      return new Set(this.#results.filter((row) => row.oversized).map((row) => row.host));
+      const hosts = /* @__PURE__ */ new Set();
+      for (const row of this.#results) if (row.issue && !this.#resumed(row)) hosts.add(row.host);
+      return hosts.size ? hosts : null;
+    }
+    status(tick, fixed, current) {
+      if (!this.#identity || !current(this.#identity) || tick === null || this.#lastTick !== null && tick < this.#lastTick)
+        return null;
+      const row = this.#results.findLast((item) => item.issue && tick - item.tick < TTL_MS);
+      if (!row?.issue) return null;
+      const action = fixed ? "fixed" : this.#resumed(row) ? "emergency" : this.#current?.targetHost !== row.host ? "alternative" : (this.#current?.dispatchSequence ?? 0) > row.issueSequence ? "retained" : "pending";
+      return Object.freeze({
+        kind: this.#identity.kind,
+        issue: row.issue,
+        action,
+        remainingSeconds: fixed || action === "emergency" ? 0 : Math.ceil((row.tick + TTL_MS - tick) / 1e3)
+      });
+    }
+    #resumed(row) {
+      return this.#emergency?.targetHost === row.host && this.#emergency.dispatchSequence > row.issueSequence;
     }
     #prune(tick) {
       if (tick === null || this.#lastTick !== null && tick < this.#lastTick) {
@@ -3547,7 +3596,8 @@
       }
       this.#lastTick = tick;
       while (this.#results.length && tick - this.#results[0].tick >= TTL_MS) {
-        this.#retiredSequence = Math.max(this.#retiredSequence, this.#results.shift().sequence);
+        const oldest = this.#results.shift();
+        this.#retiredSequence = Math.max(this.#retiredSequence, oldest.sequence);
       }
       return true;
     }
@@ -4366,7 +4416,7 @@
       responseHost: observation.finalHost,
       outcome: observation.outcome,
       status: observation.status,
-      ...observation.audioRangeIssue ? { audioRangeIssue: observation.audioRangeIssue } : {},
+      ...observation.mediaRangeIssue ? { mediaRangeIssue: observation.mediaRangeIssue } : {},
       observedAt: observation.completedAt,
       attributionStatus: request?.attributionStatus ?? (observation.representation ? "matched" : "waiting-data")
     });
@@ -4395,7 +4445,7 @@
       return { type: "ignore" };
     const requestId2 = request?.requestId ?? `${Number(observation.generation)}:${Number(observation.epoch)}:${observation.completedAt}:${observation.targetHost}`;
     if (observation.outcome === "success") {
-      if (observation.audioRangeIssue) return { type: "ignore" };
+      if (observation.mediaRangeIssue) return { type: "ignore" };
       if (!observation.finalHost) return { type: "ignore" };
       return {
         type: "success",
@@ -4489,7 +4539,9 @@
     #retryEvidence = new RetryEvidence();
     #retryPermits = new RetryPermitState();
     #pendingXhrTimeouts = new PendingXhrTimeouts();
-    #audioRanges = new AudioRangeHistory();
+    #mediaRanges = { audio: new MediaRangeHistory(), video: new MediaRangeHistory() };
+    #rangeMoves = /* @__PURE__ */ new Map();
+    #rangeParents = /* @__PURE__ */ new WeakMap();
     #slow = new SlowTransfers();
     #acceptedVideo;
     #moves = /* @__PURE__ */ new Map();
@@ -4505,7 +4557,9 @@
     resetEpoch() {
       this.#connection.reset(true);
       this.#resetCapacity();
-      this.#audioRanges.reset();
+      this.#mediaRanges.audio.reset();
+      this.#mediaRanges.video.reset();
+      this.#rangeMoves.clear();
       this.#circuits.reset("content-changed");
       this.#retryEvidence.reset();
       this.#retryPermits.clear();
@@ -4535,7 +4589,9 @@
     invalidateForUserSetting() {
       this.#connection.reset(false);
       this.#resetCapacity();
-      this.#audioRanges.reset();
+      this.#mediaRanges.audio.reset();
+      this.#mediaRanges.video.reset();
+      this.#rangeMoves.clear();
       this.#circuits.invalidate("policy-changed");
       this.#playbackFacts = null;
       this.#startupExhausted.clear();
@@ -4560,6 +4616,15 @@
     fixedDispatchCurrent(request, applied) {
       const { context, decision } = applied;
       if (!this.#decisionAllowed(decision, context, request.kind)) return false;
+      if (decision.reason === "range-alternative") {
+        const owner = this.#ownership.owner(request);
+        const move = this.#rangeMoves.get(decision.id);
+        const state2 = this.session.get();
+        if (!owner?.kind || !context || !move || move.identity !== context || move.decision !== decision || !decision.host || this.settings.get().fixedHost || state2.disabled || this.settings.get().disabled || this.networkProtected(owner.kind))
+          return false;
+        const avoid = this.#mediaRanges[owner.kind].avoided(context, this.#circuitTick());
+        return !!avoid?.has(move.from) && !avoid.has(decision.host) && owner.targetHost === decision.host && owner.routeRevision === move.revision && owner.routePolicyRevision === this.#policyRevision && this.#requested.get(owner.kind) === owner && this.#plans.get(context.representation) === move.previous && this.vault.isCurrentIdentity(context);
+      }
       if (decision.reason === "slow-alternative") {
         const owner = this.#ownership.owner(request);
         const move = this.#moves.get(decision.id);
@@ -4569,7 +4634,7 @@
       return request.routePolicyRevision === this.#policyRevision && request.generation === state.generation && request.epoch === state.epoch && (!context || this.vault.isCurrentIdentity(context)) && request.targetHost === decision.host && request.targetHost === this.settings.get().fixedHost;
     }
     prepareRequest(request) {
-      const move = request.decisionId && this.#moves.get(request.decisionId);
+      const move = request.decisionId && (this.#moves.get(request.decisionId) ?? this.#rangeMoves.get(request.decisionId));
       return this.#ownership.prepare(
         request,
         (representation) => move ? move.revision : this.#planRevisions.get(representation) ?? 0
@@ -4581,14 +4646,34 @@
     }
     dispatchAccepted(request) {
       const owner = this.#ownership.owner(request);
-      if (!owner || owner.kind !== "video" || !owner.representation || this.#requested.get("video") !== owner || this.#acceptedVideo === owner)
+      if (!owner?.kind || this.#requested.get(owner.kind) !== owner || owner.routePolicyRevision !== this.#policyRevision)
         return;
+      const identity = owner.representation ? this.vault.identity(owner.representation) : null;
+      if (identity && (!this.vault.isCurrentIdentity(identity) || identity.authorityRevision !== owner.authorityRevision))
+        return;
+      const rangeMove = owner.decisionId && this.#rangeMoves.get(owner.decisionId);
+      if (rangeMove) {
+        if (!identity || rangeMove.identity !== identity || this.#plans.get(identity.representation) !== rangeMove.previous || owner.routeRevision !== rangeMove.revision || owner.targetHost !== rangeMove.decision.host || this.networkProtected(owner.kind))
+          return;
+        this.#rangeMoves.delete(rangeMove.decision.id);
+        this.#plans.set(identity.representation, { ...rangeMove.decision, reason: "range-avoided" });
+        this.#planRevisions.set(identity.representation, rangeMove.revision);
+        this.#planIdentities.set(identity.representation, identity);
+        this.#requestedRepresentations.add(identity.representation);
+      }
+      if (owner.kind === "audio") {
+        this.#rangeParents.delete(owner);
+        this.#mediaRanges.audio.accepted(owner, identity, false);
+        return;
+      }
+      if (!owner.representation || this.#acceptedVideo === owner) return;
       const move = owner.decisionId && this.#moves.get(owner.decisionId);
       const tick = move ? this.#circuitTick() : null;
       if (owner.routePolicyRevision !== this.#policyRevision || owner.authorityRevision !== this.vault.identity(owner.representation)?.authorityRevision || this.#requested.get("video") !== owner || this.#acceptedVideo === owner || this.#planRevisions.get(owner.representation) !== owner.routeRevision)
         return;
       const previous = this.#acceptedVideo;
       this.#acceptedVideo = owner;
+      this.#mediaRanges.video.accepted(owner, identity, !!move && move.rangeReturn);
       this.#slow.started(owner, previous);
       if (move && tick !== null && previous === move.owner && previous.targetHost !== owner.targetHost && this.#moves.get(move.decision.id) === move && this.#plans.get(owner.representation) === move.decision)
         this.#slow.switched(previous.targetHost, tick, move.emergency);
@@ -4596,6 +4681,15 @@
     }
     dispatchRejected(request) {
       const owner = this.#ownership.owner(request);
+      if (owner?.kind && (owner.decisionId && this.#rangeMoves.delete(owner.decisionId) || owner.kind === "audio" && this.#rangeParents.has(owner))) {
+        const parent = this.#rangeParents.get(owner);
+        this.#rangeParents.delete(owner);
+        if (this.#requested.get(owner.kind) === owner) {
+          if (parent) this.#requested.set(owner.kind, parent);
+          else this.#requested.delete(owner.kind);
+        }
+        return;
+      }
       if (!owner || owner.kind !== "video" || !owner.representation || this.#requested.get("video") !== owner || this.#acceptedVideo === owner)
         return;
       const move = owner.decisionId && this.#moves.get(owner.decisionId);
@@ -4669,10 +4763,8 @@
           this.#planRevisions.set(move.identity.representation, move.revision);
         }
       }
-      if (stamped.kind === "audio") {
-        const identity = stamped.representation ? this.vault.identity(stamped.representation) : null;
-        this.#audioRanges.started(stamped, identity);
-      }
+      if (current && (stamped.kind === "audio" || stamped.decisionId && this.#rangeMoves.has(stamped.decisionId)))
+        this.#rangeParents.set(stamped, current);
       this.#stepCircuits();
       if (stamped.kind)
         this.#circuits.capture(
@@ -4701,16 +4793,19 @@
         kind: request.kind
       });
     }
-    noteXhrAudioRange(request, range, verdict) {
+    noteMediaRange(request, range, verdict) {
       const owner = this.#ownership.owner(request);
       const state = this.session.get();
       const settings = this.settings.get();
-      if (!owner?.audioRangeEligible || !owner.representation || owner.kind !== "audio" || owner.timingBasis !== "xhr-terminal" || owner.attributionStatus !== "matched" || owner.expectedBytes !== range.length || !Number.isSafeInteger(range.start) || !Number.isSafeInteger(range.end) || range.start < 0 || range.end < range.start || range.end - range.start + 1 !== range.length || state.disabled || settings.disabled || settings.fixedHost || owner.generation !== state.generation || owner.epoch !== state.epoch || owner.routePolicyRevision !== this.#policyRevision)
+      if (!owner?.mediaRangeEligible || !owner.representation || !owner.kind || owner.timingBasis !== "xhr-terminal" && owner.timingBasis !== "fetch-consumer" || owner.attributionStatus !== "matched" || owner.expectedBytes !== range.length || !Number.isSafeInteger(range.start) || !Number.isSafeInteger(range.end) || range.start < 0 || range.end < range.start || range.end - range.start + 1 !== range.length || state.disabled || settings.disabled || owner.generation !== state.generation || owner.epoch !== state.epoch || owner.routePolicyRevision !== this.#policyRevision)
         return;
       const identity = this.vault.identity(owner.representation);
-      if (!identity || !this.vault.isCurrentIdentity(identity) || identity.authorityRevision !== owner.authorityRevision || this.vault.isInvalid(owner.representation, owner.targetHost) || this.#hardRestriction(owner.targetHost, "audio"))
+      if (!identity || !this.vault.isCurrentIdentity(identity) || identity.authorityRevision !== owner.authorityRevision || this.vault.isInvalid(owner.representation, owner.targetHost) || this.#hardRestriction(owner.targetHost, owner.kind))
         return;
-      this.#audioRanges.note(identity, owner, range, verdict, this.#circuitTick());
+      const tick = this.#circuitTick();
+      if (identity.kind !== owner.kind || owner.routePolicyRevision !== this.#policyRevision || !this.vault.isCurrentIdentity(identity))
+        return;
+      this.#mediaRanges[owner.kind].note(identity, owner, range, verdict, tick);
     }
     earlyRetryRequestCurrent(request) {
       const settings = this.settings.get(), state = this.session.get();
@@ -4776,7 +4871,7 @@
     revokeEarlyRetry(permit) {
       this.#retryPermits.revoke(permit);
     }
-    applyEarlyRetry(url, permit) {
+    applyEarlyRetry(url, permit, unconditionalRange = false) {
       const pending = this.#retryPermits.current;
       if (!pending || pending.permit !== permit || this.clock.now() >= permit.expiresAt || !this.earlyRetryRequestCurrent(pending.request))
         return null;
@@ -4802,13 +4897,18 @@
       const output = this.#materialize(url, decision, matched.context);
       if (!output) return null;
       this.#remember(decision.id);
-      return this.#retryPermits.materialize(pending, {
-        decision,
-        url: output,
-        context: matched.context,
-        streamKey: mediaIdentity(url),
-        sourceHost: parseMediaUrl(url)?.host ?? null
-      });
+      const source = parseMediaUrl(url);
+      const applied = this.#mediaRangeResult(
+        {
+          decision,
+          url: output,
+          context: matched.context,
+          streamKey: mediaIdentity(url),
+          sourceHost: source?.host ?? null
+        },
+        unconditionalRange && !!source && this.#isTrustedMediaResource(source, matched.context)
+      );
+      return this.#retryPermits.materialize(pending, applied);
     }
     acceptEarlyRetry(permit, request) {
       const pending = this.#retryPermits.current;
@@ -4819,12 +4919,21 @@
         return false;
       if (!this.#retryPermits.consume(pending)) return false;
       this.#savePlan(request.representation, decision);
-      if (this.#ownership.has(request)) {
+      const accepted = this.#ownership.owner(request);
+      if (accepted) {
         const committed = this.#ownership.commitRoute(
           request,
           this.#planRevisions.get(request.representation)
         );
         this.#requested.set("video", committed);
+        if (this.#acceptedVideo === accepted) {
+          this.#acceptedVideo = committed;
+          this.#mediaRanges.video.accepted(
+            committed,
+            this.vault.identity(request.representation),
+            false
+          );
+        }
       }
       this.session.setAffinity({
         type: "catalog-generated",
@@ -5256,7 +5365,7 @@
         this.#trackFallback(representation, "video", decision);
       return decision && decision.host !== failedHost ? decision : null;
     }
-    apply(url, kindHint = null, demand, trustedPlayurl = false, requestBytes = null, timingBasis2, audioRange = false) {
+    apply(url, kindHint = null, demand, trustedPlayurl = false, requestBytes = null, timingBasis2, mediaRange = null) {
       const parsed = parseMediaUrl(url);
       const startupContext = this.vault.match(url).context;
       if (parsed && startupContext && this.#startupExhausted.has(startupContext.representation)) {
@@ -5293,7 +5402,7 @@
           streamKey: null,
           sourceHost: null
         };
-      const eligible = audioRange && timingBasis2 === "xhr-terminal" && Number.isSafeInteger(requestBytes) && requestBytes > 0 && this.#isTrustedAudioResource(parsed, startupContext);
+      const eligible = mediaRange && mediaRange.length === requestBytes && (timingBasis2 === "xhr-terminal" || timingBasis2 === "fetch-consumer") && Number.isSafeInteger(requestBytes) && requestBytes > 0 && this.#isTrustedMediaResource(parsed, startupContext) ? mediaRange : null;
       if (this.isCatalogOnly() && (trustedPlayurl || this.isBilibiliMedia(url))) {
         return this.#applyCatalogOnly(
           url,
@@ -5321,8 +5430,8 @@
         eligible
       );
     }
-    #isTrustedAudioResource(parsed, context) {
-      if (context?.kind !== "audio" || parsed.kind !== "normal" || this.settings.get().disabled || this.session.get().disabled || this.vault.source(context.representation) !== "trusted-api" || !this.vault.isCurrentIdentity(context))
+    #isTrustedMediaResource(parsed, context) {
+      if (!context || parsed.kind !== "normal" || this.settings.get().disabled || this.session.get().disabled || this.vault.source(context.representation) !== "trusted-api" || !this.vault.isCurrentIdentity(context))
         return false;
       return this.vault.sourceURLs(context.representation).some(
         (source) => source === parsed.url.href || parsed.replaceable && isCatalogHost(parsed.host) && replaceUrlHost(source, parsed.host) === parsed.url.href
@@ -5347,11 +5456,11 @@
         outputRole
       );
     }
-    #audioRangeResult(result, eligible) {
+    #mediaRangeResult(result, eligible) {
       if (!eligible || !result.url || !result.context || result.decision.action === "block")
         return result;
       const target = parseMediaUrl(result.url);
-      return target && target.host === result.decision.host && this.#isTrustedAudioResource(target, result.context) ? { ...result, audioRangeEligible: true } : result;
+      return target && target.host === result.decision.host && this.#isTrustedMediaResource(target, result.context) ? { ...result, mediaRangeEligible: true } : result;
     }
     #applyUnreplaceable(url, parsed, kindHint, streamKey, reason) {
       const restriction = this.#hardRestriction(parsed.host, kindHint);
@@ -5374,7 +5483,7 @@
     #reuseObservedAffinity(context, outputRole) {
       return context?.kind === "video" && !this.#requestedRepresentations.has(context.representation) && !!this.session.get().affinity && outputRole?.role !== "backup" && !this.settings.get().fixedHost;
     }
-    #applyNormal(url, parsed, kindHint, streamKey, demand, requestBytes = null, timingBasis2, audioRange = false) {
+    #applyNormal(url, parsed, kindHint, streamKey, demand, requestBytes = null, timingBasis2, mediaRange = null) {
       const match = this.vault.match(url);
       const context = match.status === "matched" ? match.context : null;
       const kind = context?.kind ?? kindHint ?? null;
@@ -5413,7 +5522,7 @@
           decision,
           requestBytes,
           timingBasis2,
-          { audioRange }
+          { mediaRange }
         );
       }
       if (!decision || decision.action === "block" || !this.#decisionAllowed(decision, context, kind)) {
@@ -5427,7 +5536,7 @@
             void 0,
             requestBytes,
             timingBasis2,
-            { audioRange }
+            { mediaRange }
           );
         else if (!this.settings.get().fixedHost && !this.#hardRestriction(parsed.host, kind)) {
           decision = this.#pass("unattributed-original-no-preflight", parsed.host, kind ?? "video");
@@ -5457,7 +5566,7 @@
         match,
         outputRole
       );
-      return this.#audioRangeResult(result, audioRange);
+      return this.#mediaRangeResult(result, !!mediaRange);
     }
     #applyHostLocked(url, parsed, context, streamKey, kind, demand) {
       const original = context ? this.vault.rootUrl(context.representation) ?? url : url;
@@ -5481,7 +5590,7 @@
       this.#remember(decision.id);
       return { decision, url: hard ? null : original, context, streamKey, sourceHost: originalHost };
     }
-    #applyCatalogOnly(url, parsed, kindHint, demand, requestBytes = null, timingBasis2, audioRange = false) {
+    #applyCatalogOnly(url, parsed, kindHint, demand, requestBytes = null, timingBasis2, mediaRange = null) {
       const match = this.vault.match(url), context = match.status === "matched" ? match.context : null;
       const root = context ? this.#catalogSource(context, url) : null;
       const sourceHost = parseMediaUrl(root ?? url)?.host ?? parsed.host;
@@ -5531,7 +5640,7 @@
           decision,
           requestBytes,
           timingBasis2,
-          { audioRange }
+          { mediaRange }
         );
       if (!allowed(decision)) {
         decision = context ? this.#choose(
@@ -5543,7 +5652,7 @@
           void 0,
           requestBytes,
           timingBasis2,
-          { audioRange }
+          { mediaRange }
         ) : this.#catalogOnly(playbackDemand, parsed.host, kind, url);
       }
       if (!decision || decision.action !== "rewrite" || !allowed(decision)) {
@@ -5557,7 +5666,7 @@
       this.#saveAppliedPlan(decision, context, streamKey);
       if (context) this.vault.registerAlias(context.representation, target);
       const result = appliedRoute(decision, target, context, streamKey, sourceHost, match, outputRole);
-      return this.#audioRangeResult(result, audioRange);
+      return this.#mediaRangeResult(result, !!mediaRange);
     }
     previewCatalogOutput(urls, kind) {
       const fixed = this.settings.get().fixedHost;
@@ -5658,8 +5767,10 @@
       const native = this.isCatalogOnly() || priority?.allowNative === false ? [] : this.vault.candidates(representation, this.#unlockedNative.get(representation) ?? /* @__PURE__ */ new Set()).native.filter((candidate) => candidate.activelyExplorable);
       const candidates = challengerCandidates(context.kind, native, preferNative, catalogCursor);
       const now = this.clock.now(), currentHost = this.session.get().affinity?.host;
+      const avoided = this.#mediaRanges[context.kind].avoided(context, this.#circuitTick());
       const legal = candidates.filter((candidate) => {
-        if (candidate.host === currentHost || excludedHosts.has(candidate.host)) return false;
+        if (candidate.host === currentHost || excludedHosts.has(candidate.host) || avoided?.has(candidate.host))
+          return false;
         if (this.#hardRestriction(candidate.host, candidate.kind)) return false;
         if (this.vault.isInvalid(context.representation, candidate.host)) return false;
         if (candidate.type === "catalog-generated" && this.#incompatible(root, candidate.host))
@@ -5697,7 +5808,7 @@
     }
     #challengeCurrent(proposal, proof) {
       const { context, candidate } = proposal, state = this.session.get(), settings = this.settings.get(), root = this.isCatalogOnly() ? this.#catalogSource(context) : this.vault.rootUrl(context.representation);
-      if (state.disabled || settings.disabled || settings.fixedHost || context.generation !== state.generation || context.epoch !== state.epoch || !this.vault.isCurrentIdentity(context) || proof.revision !== this.#policyRevision || !root || root !== proof.root || mediaIdentity(root) !== proposal.streamKey || proposal.streamKey !== null && this.#hostLockedStreams.has(proposal.streamKey) || candidate.kind !== context.kind || candidate.host === state.affinity?.host || this.#hardRestriction(candidate.host, candidate.kind) || this.vault.isInvalid(context.representation, candidate.host))
+      if (state.disabled || settings.disabled || settings.fixedHost || context.generation !== state.generation || context.epoch !== state.epoch || !this.vault.isCurrentIdentity(context) || proof.revision !== this.#policyRevision || !root || root !== proof.root || mediaIdentity(root) !== proposal.streamKey || proposal.streamKey !== null && this.#hostLockedStreams.has(proposal.streamKey) || candidate.kind !== context.kind || candidate.host === state.affinity?.host || this.#mediaRanges[context.kind].avoided(context, this.#circuitTick())?.has(candidate.host) || this.#hardRestriction(candidate.host, candidate.kind) || this.vault.isInvalid(context.representation, candidate.host))
         return false;
       const legal = candidate.type === "catalog-generated" ? !this.#incompatible(root, candidate.host) && replaceUrlHost(root, candidate.host) === proposal.url && parseMediaUrl(proposal.url)?.kind === "normal" : proof.allowNative && !this.isCatalogOnly() && this.vault.candidates(
         context.representation,
@@ -6306,6 +6417,15 @@
       const tick = this.#circuitTick();
       const stable = tick !== null && owner?.representation && owner.representation === activeRepresentation && !this.settings.get().fixedHost && this.#slowOwnerCurrent(owner.representation, owner.targetHost, "record") ? this.#slow.state(tick) : null;
       return Object.freeze({
+        mediaRanges: Object.freeze(
+          Object.values(this.#mediaRanges).map(
+            (ranges) => ranges.status(
+              tick,
+              !!this.settings.get().fixedHost,
+              (identity) => this.vault.isCurrentIdentity(identity)
+            )
+          ).filter((row) => row !== null)
+        ),
         stability: stable ? Object.freeze({
           samples: stable.samples,
           cooldownSeconds: stable.cooldownSeconds,
@@ -6460,7 +6580,10 @@
         }
       };
     }
-    #choose(context, demand, boundary, failedHost, sourceUrl, reuse, requestBytes = null, timingBasis2, { preview = false, audioRange = false } = {}) {
+    #choose(context, demand, boundary, failedHost, sourceUrl, reuse, requestBytes = null, timingBasis2, {
+      preview = false,
+      mediaRange = null
+    } = {}) {
       const settings = this.settings.get();
       const pool = this.#selectionPool(context, settings.catalogOverrides, sourceUrl);
       if (!pool) return this.#block("catalog-unreplaceable", null);
@@ -6487,14 +6610,40 @@
       const ranking = rankRoutes(input, this.clock.now());
       const auto = boundary === "request" && context.kind === "video" && !settings.fixedHost && !preview;
       const tick = auto ? this.#circuitTick() : null;
-      const pending = audioRange && !settings.fixedHost ? this.#audioRanges.avoided(context, this.#circuitTick()) : auto && sourceUrl && timingBasis2 === "xhr-terminal" && this.#pendingXhrTimeouts.size ? this.#pendingXhrTimeoutHosts(context) : null;
+      const ranges = mediaRange && !settings.fixedHost && !this.networkProtected(context.kind) ? this.#mediaRanges[context.kind].avoided(context, auto ? tick : this.#circuitTick()) : null;
+      const pending = auto && sourceUrl && timingBasis2 === "xhr-terminal" && this.#pendingXhrTimeouts.size ? this.#pendingXhrTimeoutHosts(context) : null;
       const waiting = auto ? this.#connection.waiting("video", tick) : void 0;
       const avoided = waiting?.identity === context ? /* @__PURE__ */ new Set([...pending ?? [], waiting.host]) : pending;
       const allowed = reuse && this.#decisionAllowed(reuse, context, demand.kind) ? reuse : null;
       const active = allowed && ranking.find((row) => row.eligible && row.candidate.host === allowed.host);
       const last = this.#acceptedVideo;
       let improvement = null;
-      if (auto && allowed && active && !avoided?.has(active.candidate.host) && last?.representation === context.representation && last.authorityRevision === context.authorityRevision && last.routePolicyRevision === this.#policyRevision) {
+      if (allowed && active && ranges?.has(active.candidate.host) && !avoided?.has(active.candidate.host) && sourceUrl) {
+        if (context.kind === "audio" && mediaRange && !ranking.some(
+          (row) => row.eligible && !ranges.has(row.candidate.host) && adequateCapacity(row)
+        ) && this.#mediaRanges.audio.keepRetry(
+          context,
+          active.candidate.host,
+          mediaRange,
+          this.#circuitTick(),
+          this.#playbackFacts,
+          this.#requested.get("audio")
+        ))
+          return allowed;
+        const alternative = this.#rangeAlternative(
+          context,
+          sourceUrl,
+          input,
+          ranking,
+          ranges,
+          avoided,
+          active.candidate.host
+        );
+        if (alternative) improvement = alternative;
+        else if (ranking.some((row) => row.eligible && !ranges.has(row.candidate.host)))
+          return allowed;
+      }
+      if (!improvement && auto && allowed && active && !avoided?.has(active.candidate.host) && last?.representation === context.representation && last.authorityRevision === context.authorityRevision && last.routePolicyRevision === this.#policyRevision) {
         if (last.decisionId !== allowed.id || !sourceUrl || !timingBasis2 || timingBasis2 === "probe-reader" || tick === null || this.networkProtected("video"))
           return allowed;
         improvement = this.#capacityAlternative(
@@ -6503,6 +6652,7 @@
           input,
           ranking,
           avoided,
+          ranges,
           active,
           allowed,
           last,
@@ -6511,32 +6661,66 @@
         if (!improvement) return allowed;
       }
       const reusable = allowed && retainedRoute(input, ranking)?.candidate.host === allowed.host ? allowed : null;
-      if (!improvement && reusable && !avoided?.has(reusable.host ?? "")) return reusable;
+      if (!improvement && reusable && !avoided?.has(reusable.host ?? "") && !ranges?.has(reusable.host ?? ""))
+        return reusable;
       const id2 = improvement?.id ?? (preview ? decisionId("output-preview") : this.#nextId());
       const ordinary = improvement ?? reusable ?? chooseRoute(input, this.clock, id2, ranking);
-      const decision = sourceUrl && ordinary.action !== "block" && ordinary.host && avoided?.has(ordinary.host) ? this.#chooseAlternative(
-        context,
-        sourceUrl,
-        input,
-        ranking.filter((row) => !avoided.has(row.candidate.host)),
-        id2,
-        reuse
-      ) ?? ordinary : ordinary;
+      let decision = ordinary;
+      if (!improvement && sourceUrl && ordinary.action !== "block" && ordinary.host) {
+        if (avoided?.has(ordinary.host)) {
+          const remaining = ranking.filter((row) => !avoided.has(row.candidate.host));
+          const preferred = ranges ? remaining.filter((row) => !ranges.has(row.candidate.host)) : remaining;
+          decision = this.#chooseAlternative(context, sourceUrl, input, preferred, id2, reuse) ?? (preferred !== remaining ? this.#chooseAlternative(context, sourceUrl, input, remaining, id2, reuse) : null) ?? ordinary;
+        } else if (ranges?.has(ordinary.host) && !active) {
+          decision = this.#rangeAlternative(
+            context,
+            sourceUrl,
+            input,
+            ranking,
+            ranges,
+            avoided,
+            ordinary.host
+          ) ?? ordinary;
+        }
+      }
       if (preview || decision === reuse) return decision;
-      this.session.noteDecision(id2);
+      this.session.noteDecision(decision.id);
       this.#remember(decision.id);
       this.#emit({ type: "route-planned", at: this.clock.now(), decision });
       return decision;
     }
-    #capacityAlternative(context, source, input, ranking, avoided, active, previous, owner, tick) {
+    #rangeAlternative(context, source, input, ranking, ranges, avoided, from) {
+      const candidates = ranking.filter(
+        (row) => row.eligible && !avoided?.has(row.candidate.host) && !ranges.has(row.candidate.host) && (context.kind === "audio" || !recentCapacity(row) || adequateCapacity(row))
+      );
+      if (!candidates.length) return null;
+      const previous = this.#plans.get(context.representation);
+      const target = this.#chooseAlternative(context, source, input, candidates, this.#nextId());
+      if (!target || target.action === "block") return null;
+      const decision = { ...target, reason: "range-alternative", ranking };
+      this.#rangeMoves.set(decision.id, {
+        identity: context,
+        previous,
+        decision,
+        revision: ++this.#routeSerial,
+        from
+      });
+      while (this.#rangeMoves.size > 32)
+        this.#rangeMoves.delete(this.#rangeMoves.keys().next().value);
+      return decision;
+    }
+    #capacityAlternative(context, source, input, ranking, avoided, ranges, active, previous, owner, tick) {
       const facts = this.#playbackFacts;
       const state = this.#slow.state(tick);
       const current = /* @__PURE__ */ __name(() => this.#slowOwnerCurrent(context.representation, owner.targetHost, "switch") && this.#acceptedVideo === owner && this.#playbackFacts === facts && this.#plans.get(context.representation) === previous && this.vault.isCurrentIdentity(context), "current");
       if (!facts || !state || adequateCapacity(active) || !current()) return null;
-      for (const returning of [false, true]) {
-        if (returning && !state.urgent) break;
+      for (const tier of ["ordinary", "return", "range", "range-return"]) {
+        const rangeReturn = tier === "range" || tier === "range-return";
+        const returning = tier === "return" || tier === "range-return";
+        if (tier !== "ordinary" && !state.urgent) break;
+        if (rangeReturn && !ranges) break;
         const candidates = ranking.filter((row) => {
-          if (!row.eligible || row.candidate.host === owner.targetHost || avoided?.has(row.candidate.host))
+          if (!row.eligible || row.candidate.host === owner.targetHost || avoided?.has(row.candidate.host) || !!ranges?.has(row.candidate.host) !== rangeReturn || rangeReturn && !adequateCapacity(row))
             return false;
           const departure = this.#slow.returning(row.candidate.host, tick);
           return !!departure === returning && capacityMove(active, row, state, returning, !!departure?.revalidated) !== null;
@@ -6553,7 +6737,8 @@
           identity: context,
           facts,
           revision: ++this.#routeSerial,
-          emergency: returning || state.cooling
+          rangeReturn,
+          emergency: rangeReturn || returning || state.cooling
         });
         while (this.#moves.size > 32) this.#moves.delete(this.#moves.keys().next().value);
         return decision;
@@ -6705,7 +6890,7 @@
     }
     #saveAppliedPlan(decision, context, streamKey) {
       this.#remember(decision.id);
-      if (decision.reason === "slow-alternative") return;
+      if (decision.reason === "slow-alternative" || decision.reason === "range-alternative") return;
       if (context) {
         this.#savePlan(context.representation, decision);
         this.#requestedRepresentations.add(context.representation);
@@ -10697,7 +10882,6 @@
       blocked: 0
     };
     #lastMedia = null;
-    #lastOversizedAudio = null;
     #lastBlocked = null;
     #lastPlayurl = null;
     #lastApiEndpoint = null;
@@ -10727,7 +10911,7 @@
     }
     // Request-start subscribers and native getters can revoke the prepared target.
     fixedDispatchCurrent(request, applied) {
-      return !this.settings.get().fixedHost && applied.decision.reason !== "slow-alternative" || this.routes.fixedDispatchCurrent(request, applied);
+      return !this.settings.get().fixedHost && applied.decision.reason !== "slow-alternative" && applied.decision.reason !== "range-alternative" || this.routes.fixedDispatchCurrent(request, applied);
     }
     blocked(method, url, reason) {
       this.#stats.blocked++;
@@ -10779,11 +10963,9 @@
       });
     }
     snapshot() {
-      const oversized = this.#lastOversizedAudio, state = this.session.get();
       return Object.freeze({
         ...this.#stats,
         lastMediaRequest: this.#lastMedia ? Object.freeze({ ...this.#lastMedia }) : null,
-        ...oversized && oversized.generation === state.generation && oversized.epoch === state.epoch && oversized.routePolicyRevision === this.routes.policyRevision() && !this.settings.get().disabled ? { lastOversizedAudio: true } : {},
         lastBlocked: this.#lastBlocked,
         lastPlayurl: this.#lastPlayurl,
         lastApiEndpoint: this.#lastApiEndpoint
@@ -10813,7 +10995,7 @@
           startedAt,
           expectedBytes: Number.isSafeInteger(expectedBytes) && (expectedBytes ?? 0) > 0 ? expectedBytes : null,
           ...timingBasis2 ? { timingBasis: timingBasis2 } : {},
-          ...applied.audioRangeEligible ? { audioRangeEligible: true } : {}
+          ...applied.mediaRangeEligible ? { mediaRangeEligible: true } : {}
         })
       );
       this.#lastMedia = {
@@ -10847,15 +11029,11 @@
         this.#lastMedia.status = status;
       }
     }
-    noteOversizedAudio(request) {
-      if ((this.#lastOversizedAudio?.dispatchSequence ?? 0) <= (request.dispatchSequence ?? 0))
-        this.#lastOversizedAudio = request;
-    }
     // Evidence writes run independently of the website's transport, including failed writes.
     observeInBackground(task) {
       void task.catch(() => void 0);
     }
-    async observeFetch(request, applied, targetUrl, response, startedAt, responseAt, bytes, outcome, failureKind, measurement) {
+    async observeFetch(request, applied, targetUrl, response, startedAt, responseAt, bytes, outcome, failureKind, measurement, mediaRangeIssue) {
       const finalUrl = response?.url || "";
       if (measurement && response) {
         let valid = false;
@@ -10869,8 +11047,8 @@
         }
         measurement = { ...measurement, speedEligible: measurement.speedEligible && valid };
       }
-      await this.routes.observe(
-        this.observation(
+      await this.routes.observe({
+        ...this.observation(
           request,
           applied,
           finalUrl,
@@ -10882,8 +11060,9 @@
           failureKind,
           !!response && !response.redirected && sameUrl(finalUrl, targetUrl),
           measurement
-        )
-      );
+        ),
+        ...mediaRangeIssue ? { mediaRangeIssue } : {}
+      });
     }
     observation(request, applied, finalUrl, status, bytes, startedAt, responseAt, outcome, failureKind, responseUrlMatchesRequest = false, measurement) {
       const completedAt = measurement?.completedAt ?? this.now(), kind = request.kind;
@@ -10912,6 +11091,56 @@
       };
     }
   };
+
+  // src-v2/domain/media-range.ts
+  function byteCount(value) {
+    if (typeof value !== "string" || !/^\d+$/.test(value.trim())) return null;
+    const count = Number(value);
+    return Number.isSafeInteger(count) ? count : null;
+  }
+  __name(byteCount, "byteCount");
+  function classifyMediaRange(requested, status, contentLength, contentRange, delivered) {
+    const length = byteCount(contentLength);
+    const completeBody = delivered > 0 && delivered === length;
+    if (status === 200) {
+      if (length !== null && length > requested.length) return "oversized";
+      return requested.start === 0 && completeBody ? "ordinary" : "unverified-200";
+    }
+    const match = /^bytes (\d+-\d+)\/(\d+|\*)$/i.exec(contentRange?.trim() ?? "");
+    if (!match) return "ordinary";
+    const actual = closedByteRange(`bytes=${match[1]}`);
+    const total = byteCount(match[2]);
+    if (!actual || match[2] !== "*" && (total === null || actual.end >= total)) return "ordinary";
+    if (actual.start < requested.start || actual.end > requested.end) return "outside-range";
+    const expectedEnd = total === null ? requested.end : Math.min(requested.end, total - 1);
+    return completeBody && actual.start === requested.start && actual.end === expectedEnd && length === actual.length ? "complete" : "ordinary";
+  }
+  __name(classifyMediaRange, "classifyMediaRange");
+
+  // src-v2/adapters/transport/media-range-response.ts
+  function mediaRangeResponse(routes, request, range) {
+    if (!range || !request?.mediaRangeEligible) return null;
+    let reported = false;
+    let verdict = null;
+    return {
+      get reported() {
+        return reported;
+      },
+      read(status, length, interval, delivered = 0) {
+        if (reported) return;
+        verdict = classifyMediaRange(range, status, length, interval, delivered);
+        if (verdict === "oversized" || verdict === "outside-range" || verdict === "complete") {
+          reported = true;
+          routes.noteMediaRange(request, range, verdict);
+        }
+      },
+      issue(status) {
+        if (verdict === null && status === 200) return "unverified-200";
+        return verdict && verdict !== "ordinary" && verdict !== "complete" ? verdict : void 0;
+      }
+    };
+  }
+  __name(mediaRangeResponse, "mediaRangeResponse");
 
   // src-v2/adapters/transport/fetch-hook.ts
   function rebuildResponse(response, body) {
@@ -11040,7 +11269,9 @@
         const method = sourceRequest.method.toUpperCase();
         if (!self.routes.recognizesMedia(originalUrl)) return await native(sourceRequest, false);
         self.count("mediaRecognized");
-        const requestBytes = method === "GET" ? closedRangeLength(sourceRequest.headers.get("Range")) : null;
+        const range = method === "GET" ? closedByteRange(sourceRequest.headers.get("Range")) : null;
+        const requestBytes = range?.length ?? null;
+        const mediaRange = range && !sourceRequest.headers.has("If-Range") ? range : null;
         const generation = self.session.get().generation;
         if (method === "GET") {
           if (self.measurement.willGateStartup(originalUrl)) {
@@ -11060,7 +11291,15 @@
           }
           return await native(sourceRequest, false);
         }
-        const applied = method === "GET" ? self.routes.apply(originalUrl, null, void 0, false, requestBytes, "fetch-consumer") : self.routes.inspectOriginal(originalUrl);
+        const applied = method === "GET" ? self.routes.apply(
+          originalUrl,
+          null,
+          void 0,
+          false,
+          requestBytes,
+          "fetch-consumer",
+          mediaRange
+        ) : self.routes.inspectOriginal(originalUrl);
         const reason = self.dispatchFailure({
           generation,
           applied,
@@ -11124,7 +11363,22 @@
         }
         const responseAt = self.now();
         const responseTick = self.tick();
-        if (!response.body) {
+        const segment = mediaRangeResponse(self.routes, request, mediaRange);
+        const checkRange = /* @__PURE__ */ __name((delivered = 0) => {
+          if (!segment || segment.reported) return;
+          try {
+            const status = response.status;
+            if (status !== 200 && status !== 206) return;
+            if (response.redirected || !applied.url || !sameUrl(response.url, applied.url)) return;
+            const length = response.headers.get("Content-Length");
+            const interval = status === 206 ? response.headers.get("Content-Range") : null;
+            segment.read(status, length, interval, delivered);
+          } catch {
+          }
+        }, "checkRange");
+        const nativeBody = response.body;
+        checkRange();
+        if (!nativeBody) {
           self.observeInBackground(
             self.observeFetch(
               request,
@@ -11136,17 +11390,19 @@
               0,
               response.ok ? "success" : "failure",
               responseFailure(applied.decision.routeType, response.status),
-              self.freezeMeasurement(startedTick, responseTick, "fetch-consumer")
+              self.freezeMeasurement(startedTick, responseTick, "fetch-consumer"),
+              segment?.issue(response.status)
             )
           );
           return response;
         }
-        const reader = response.body.getReader();
+        const reader = nativeBody.getReader();
         let bytes = 0, settled = false;
         const settle = /* @__PURE__ */ __name((outcome, failure) => {
           if (settled) return;
           const measurement = self.freezeMeasurement(startedTick, responseTick, "fetch-consumer");
           settled = true;
+          if (outcome === "success") checkRange(bytes);
           self.observeInBackground(
             self.observeFetch(
               request,
@@ -11158,7 +11414,8 @@
               bytes,
               outcome,
               failure,
-              measurement
+              measurement,
+              segment?.issue(response.status)
             )
           );
         }, "settle");
@@ -11322,30 +11579,6 @@
   }
   __name(createXhrBodyConverter, "createXhrBodyConverter");
 
-  // src-v2/domain/audio-range.ts
-  function byteCount(value) {
-    if (typeof value !== "string" || !/^\d+$/.test(value.trim())) return null;
-    const count = Number(value);
-    return Number.isSafeInteger(count) ? count : null;
-  }
-  __name(byteCount, "byteCount");
-  function classifyAudioRange(requested, status, contentLength, contentRange) {
-    const length = byteCount(contentLength);
-    if (status === 200) {
-      if (length !== null && length > requested.length) return "oversized";
-      return requested.start === 0 && length !== null ? "ordinary" : "unverified-200";
-    }
-    const match = /^bytes (\d+-\d+)\/(\d+|\*)$/i.exec(contentRange?.trim() ?? "");
-    if (!match) return "ordinary";
-    const actual = closedByteRange(`bytes=${match[1]}`);
-    const total = byteCount(match[2]);
-    if (!actual || match[2] !== "*" && (total === null || actual.end >= total)) return "ordinary";
-    if (actual.start < requested.start || actual.end > requested.end) return "outside-range";
-    const expectedEnd = total === null ? requested.end : Math.min(requested.end, total - 1);
-    return actual.start === requested.start && actual.end === expectedEnd && length === actual.length ? "complete" : "ordinary";
-  }
-  __name(classifyAudioRange, "classifyAudioRange");
-
   // src-v2/adapters/transport/xhr-request.ts
   function createXhrRequestState(getMetadata) {
     const waiting = /* @__PURE__ */ __name((xhr, meta) => getMetadata(xhr) === meta && meta.phase === "waiting", "waiting");
@@ -11376,37 +11609,30 @@
     }
   }
   __name(resetXhrTransform, "resetXhrTransform");
-  function createXhrCompletion(xhr, meta, self, retry, current, accepted, responseUrlGetter, audioRange, readers) {
+  function createXhrCompletion(xhr, meta, self, retry, current, accepted, responseUrlGetter, mediaRange, readers) {
     let nativeBytes = 0;
-    const rangeRequest = meta.request?.audioRangeEligible ? meta.request : null;
-    let rangeAtHeaders = null;
-    const readRange = /* @__PURE__ */ __name((event, terminal) => {
-      if (!audioRange || !rangeRequest || !readers || !event.isTrusted || event.target !== xhr || meta.phase !== "sent" || meta.settled || !current() || !accepted())
-        return null;
-      try {
-        const state = readers.readyState.call(xhr);
-        if (terminal ? state !== 4 : state !== 2 && state !== 3) return null;
-        const status = readers.status.call(xhr);
-        if (status !== 200 && status !== 206) return null;
-        const url = readers.responseUrl.call(xhr);
-        if (typeof url !== "string" || !sameUrl(url, meta.targetUrl)) return null;
-        const verdict = classifyAudioRange(
-          audioRange,
-          status,
-          readers.responseHeader.call(xhr, "Content-Length"),
-          status === 206 ? readers.responseHeader.call(xhr, "Content-Range") : null
-        );
-        return current() && !meta.settled ? verdict : null;
-      } catch {
-        return null;
-      }
-    }, "readRange");
+    const segment = mediaRangeResponse(self.routes, meta.request, mediaRange);
+    const native = segment ? readers : null;
+    const readStatus = /* @__PURE__ */ __name(() => native ? native.status.call(xhr) : xhr.status, "readStatus");
     const noteRangeHeaders = /* @__PURE__ */ __name((event) => {
-      if (rangeAtHeaders !== null || !audioRange || !rangeRequest) return;
-      rangeAtHeaders = readRange(event, false);
-      if (rangeAtHeaders !== "oversized") return;
-      self.routes.noteXhrAudioRange(rangeRequest, audioRange, "oversized");
-      self.noteOversizedAudio(rangeRequest);
+      if (!segment || segment.reported || !readers || !event.isTrusted || event.target !== xhr || meta.phase !== "sent" || meta.settled || !current() || !accepted())
+        return;
+      try {
+        const terminal = event.type === "load";
+        const state = readers.readyState.call(xhr);
+        if (terminal ? state !== 4 : state !== 2 && state !== 3) return;
+        const status = readers.status.call(xhr);
+        if (status !== 200 && status !== 206) return;
+        const url = readers.responseUrl.call(xhr);
+        if (typeof url !== "string" || !sameUrl(url, meta.targetUrl)) return;
+        const length = readers.responseHeader.call(xhr, "Content-Length");
+        const interval = status === 206 ? readers.responseHeader.call(xhr, "Content-Range") : null;
+        if (!current() || meta.settled) return;
+        const delivered = terminal && nativeBytes === meta.bytes ? nativeBytes : 0;
+        segment.read(status, length, interval, delivered);
+        if (segment.reported && segment.issue(status)) meta.rangeInvalid = true;
+      } catch {
+      }
     }, "noteRangeHeaders");
     const timeoutTarget = meta.async && meta.method === "GET" && meta.request?.attributionStatus === "matched" ? meta.request.targetHost : null;
     let timeoutHeadersMatch;
@@ -11418,9 +11644,9 @@
         return false;
       }
     }, "timeoutSourceMatches");
-    const noteHeaders = /* @__PURE__ */ __name(() => {
-      if (!current() || meta.responseTick !== null) return;
-      const readyState = xhr.readyState;
+    const noteHeaders = /* @__PURE__ */ __name((event) => {
+      if (!current() || meta.responseTick !== null || native && !event.isTrusted) return;
+      const readyState = native ? native.readyState.call(xhr) : xhr.readyState;
       if (readyState >= 2) {
         meta.responseAt = self.now();
         meta.responseTick = self.tick();
@@ -11431,29 +11657,34 @@
       }
     }, "noteHeaders");
     const progress = /* @__PURE__ */ __name((event) => {
-      if (!current()) return;
-      noteHeaders();
-      meta.bytes = Math.max(meta.bytes, Number(event.loaded) || 0);
-      if (event.isTrusted && Number.isSafeInteger(event.loaded) && event.loaded >= 0)
-        nativeBytes = Math.max(nativeBytes, event.loaded);
-      retry.progress(xhr, meta, event);
+      if (!current() || native && (!event.isTrusted || event.target !== xhr)) return;
+      noteHeaders(event);
+      let loaded;
+      try {
+        loaded = Number(readers?.loaded ? readers.loaded.call(event) : event.loaded);
+      } catch {
+        return;
+      }
+      if (event.isTrusted && Number.isSafeInteger(loaded) && loaded >= 0)
+        nativeBytes = Math.max(nativeBytes, loaded);
+      meta.bytes = native ? nativeBytes : Math.max(meta.bytes, loaded || 0);
+      if (event.isTrusted && event.target === xhr && current()) retry.progress(xhr, meta, loaded);
     }, "progress");
     const settle = /* @__PURE__ */ __name((outcome, failure, nativeTimeout = false, event) => {
       if (meta.settled || !current()) return;
-      if (audioRange && rangeRequest && readers && event) {
+      if (segment && readers && event) {
         if (!event.isTrusted) return;
         if (event.type === "load" && readers.readyState.call(xhr) !== 4) return;
+        if (event.type === "load" && outcome === "success") noteRangeHeaders(event);
+        if (!current() || meta.settled) return;
       }
-      const rangeVerdict = event && outcome === "success" ? rangeAtHeaders ?? readRange(event, true) : rangeAtHeaders;
-      if (rangeVerdict === "complete" && audioRange && rangeRequest && outcome === "success" && event?.type === "load" && event.isTrusted && event.target === xhr && accepted() && current())
-        self.routes.noteXhrAudioRange(rangeRequest, audioRange, "complete");
       meta.measurement = self.freezeMeasurement(meta.startedTick, meta.responseTick, "xhr-terminal");
       let payloadValid = false;
       try {
         payloadValid = measuredPayload(
           meta.bytes,
-          xhr.getResponseHeader("Content-Length"),
-          xhr.getResponseHeader("Content-Range")
+          native ? native.responseHeader.call(xhr, "Content-Length") : xhr.getResponseHeader("Content-Length"),
+          native ? native.responseHeader.call(xhr, "Content-Range") : xhr.getResponseHeader("Content-Range")
         );
       } catch {
       }
@@ -11463,27 +11694,29 @@
         speedEligible: meta.measurement.speedEligible && payloadValid
       };
       if (event && !event.isTrusted && retry.tracks(meta)) return;
-      const verifiedBytes = outcome === "success" ? retry.verifiedBytes(xhr, meta) : null;
+      const verifiedBytes = outcome === "success" && !meta.rangeInvalid ? retry.verifiedBytes(xhr, meta) : null;
       const controlledTimeout = retry.terminal(xhr, meta, nativeTimeout ? "timeout" : outcome);
       if (controlledTimeout) {
         outcome = "abort";
         failure = void 0;
       }
-      meta.settled = true;
-      meta.cleanup();
-      if (meta.responseAt > 0 || xhr.status > 0) {
-        self.count("responseObserved");
-        self.noteResponse(meta.request, Number(xhr.status) || 0);
-      }
-      if (!meta.applied || !meta.request) return;
+      const status = readStatus();
       const finalUrl = (() => {
         try {
-          return xhr.responseURL || "";
+          return (native ? native.responseUrl.call(xhr) : xhr.responseURL) || "";
         } catch {
           return "";
         }
       })();
-      const status = xhr.status;
+      if (!current() || meta.settled) return;
+      meta.settled = true;
+      meta.cleanup();
+      if (meta.responseAt > 0 || status > 0) {
+        self.count("responseObserved");
+        self.noteResponse(meta.request, Number(status) || 0);
+      }
+      if (!meta.applied || !meta.request) return;
+      const mediaRangeIssue = segment?.issue(status);
       const observation = self.observation(
         meta.request,
         meta.applied,
@@ -11505,13 +11738,13 @@
           trustedTerminal: ownedTerminal,
           circuitVerified: ownedTerminal && nativeBytes >= 65536,
           ...observation,
-          ...rangeVerdict && rangeVerdict !== "complete" && rangeVerdict !== "ordinary" ? { audioRangeIssue: rangeVerdict } : {},
+          ...mediaRangeIssue ? { mediaRangeIssue } : {},
           ...nativeXhrTimeout ? { nativeXhrTimeout: true } : {},
           ...verifiedBytes !== null ? { retryVerifiedBytes: verifiedBytes } : {}
         })
       );
     }, "settle");
-    return { noteHeaders, noteRangeHeaders, progress, settle };
+    return { noteHeaders, noteRangeHeaders, progress, settle, readStatus };
   }
   __name(createXhrCompletion, "createXhrCompletion");
 
@@ -11656,7 +11889,7 @@
     }
     #response(flight) {
       const xhr = flight.xhr;
-      if (!this.#owns(flight) || !this.routes?.earlyRetryRequestCurrent(flight.meta.request))
+      if (flight.meta.rangeInvalid || !this.#owns(flight) || !this.routes?.earlyRetryRequestCurrent(flight.meta.request))
         return false;
       try {
         if (this.#ready?.get?.call(xhr) < 2 || this.#ready?.get?.call(xhr) >= 4 || this.#status?.get?.call(xhr) !== 206 || !sameUrl(String(this.#responseUrl?.get?.call(xhr) ?? ""), flight.meta.targetUrl))
@@ -11695,10 +11928,9 @@
       } catch {
       }
     }
-    progress(xhr, meta, event) {
+    progress(xhr, meta, loaded) {
       const flight = meta.request ? this.#active.get(meta.request.requestId) : null;
-      if (!flight || flight.xhr !== xhr || !event.isTrusted || !this.#response(flight)) return;
-      const loaded = Number(event.loaded);
+      if (!flight || flight.xhr !== xhr || !this.#response(flight)) return;
       if (!Number.isSafeInteger(loaded) || loaded < flight.loaded || loaded > flight.total) {
         const permit = flight.lease?.permit;
         if (permit) {
@@ -11788,7 +12020,7 @@
         this.#capable = false;
       }
     }
-    select(xhr, meta) {
+    select(xhr, meta, mediaRange) {
       if (!this.#enabled() || !meta.async || meta.method !== "GET") return null;
       const headers = meta.headers.filter(([name]) => name.toLowerCase() === "range");
       if (headers.length !== 1) return null;
@@ -11800,7 +12032,11 @@
           continue;
         if (action.replacement && action.replacement !== meta) continue;
         if (!this.routes.earlyRetryRequestCurrent(action.flight.meta.request)) continue;
-        const applied = this.routes.applyEarlyRetry(meta.originalUrl, action.permit);
+        const applied = this.routes.applyEarlyRetry(
+          meta.originalUrl,
+          action.permit,
+          mediaRange !== null
+        );
         if (applied) {
           if (!action.replacement)
             action.observations.push(Object.freeze({ at: this.context.now(), state: "claimed" }));
@@ -11848,7 +12084,7 @@
               return false;
             }
           })();
-          action.state = kind === "success" && direct && flight?.total !== null && flight?.loaded === action.flight.end - action.flight.start + 1 ? "succeeded" : "failed";
+          action.state = kind === "success" && !meta.rangeInvalid && direct && flight?.total !== null && flight?.loaded === action.flight.end - action.flight.start + 1 ? "succeeded" : "failed";
         }
       return ownTimeout;
     }
@@ -11956,10 +12192,16 @@
       const responseUrlGetter = Object.getOwnPropertyDescriptor(proto, "responseURL")?.get;
       const readyStateDescriptor = Object.getOwnPropertyDescriptor(proto, "readyState");
       const originalAdd = proto.addEventListener;
+      const originalRemove = proto.removeEventListener;
       const addDescriptor = Object.getOwnPropertyDescriptor(proto, "addEventListener");
-      if (![originalOpen, originalSend, originalAbort, originalSetHeader, originalAdd].every(
-        (method) => typeof method === "function"
-      ) || !readyStateDescriptor?.get || !readyStateDescriptor.configurable || !responseDescriptor?.get || !responseDescriptor.configurable || !responseTextDescriptor?.get || !responseTextDescriptor.configurable)
+      if (![
+        originalOpen,
+        originalSend,
+        originalAbort,
+        originalSetHeader,
+        originalAdd,
+        originalRemove
+      ].every((method) => typeof method === "function") || !readyStateDescriptor?.get || !readyStateDescriptor.configurable || !responseDescriptor?.get || !responseDescriptor.configurable || !responseTextDescriptor?.get || !responseTextDescriptor.configurable)
         return null;
       const nativeReadyState = readyStateDescriptor.get;
       const nativeStatus = Object.getOwnPropertyDescriptor(proto, "status")?.get, nativeHeader = Object.getOwnPropertyDescriptor(proto, "getResponseHeader")?.value;
@@ -11967,7 +12209,8 @@
         readyState: nativeReadyState,
         status: nativeStatus,
         responseUrl: responseUrlGetter,
-        responseHeader: nativeHeader
+        responseHeader: nativeHeader,
+        loaded: typeof ProgressEvent === "function" ? Object.getOwnPropertyDescriptor(ProgressEvent.prototype, "loaded")?.get : void 0
       } : null;
       const withRelay = /* @__PURE__ */ new WeakSet();
       const relayLifetime = new AbortController();
@@ -11993,14 +12236,15 @@
           signal: relayLifetime.signal
         });
         if (rangeReaders)
-          originalAdd.call(xhr, "readystatechange", relayRangeHeaders, {
-            capture: true,
-            signal: relayLifetime.signal
-          });
+          for (const type of ["readystatechange", "load"])
+            originalAdd.call(xhr, type, relayRangeHeaders, {
+              capture: true,
+              signal: relayLifetime.signal
+            });
         withRelay.add(xhr);
       }, "ensureRelays");
       const addEventListener2 = /* @__PURE__ */ __name(function(type, listener) {
-        if (listener != null && (type === "timeout" || type === "readystatechange" || typeof type !== "string")) {
+        if (listener != null && (type === "timeout" || type === "readystatechange" || type === "load" || typeof type !== "string")) {
           try {
             nativeReadyState.call(this);
             ensureRelays(this);
@@ -12097,7 +12341,7 @@
         const range = closedByteRange(
           meta.headers.filter(([key]) => key.toLowerCase() === "range").map(([, value]) => value).join(",")
         );
-        const audioRange = rangeReaders && meta.async && meta.method === "GET" && !meta.headers.some(([key]) => key.toLowerCase() === "if-range") ? range : null;
+        const mediaRange = rangeReaders && meta.async && meta.method === "GET" && !meta.headers.some(([key]) => key.toLowerCase() === "if-range") ? range : null;
         let nativeAccepted = false;
         const dispatch = /* @__PURE__ */ __name(() => {
           if (!waiting(this, meta)) return;
@@ -12135,9 +12379,9 @@
                   false,
                   range?.length ?? null,
                   "xhr-terminal",
-                  audioRange !== null
+                  mediaRange
                 ) : self.routes.inspectOriginal(meta.originalUrl);
-                applied = retry.select(this, meta) ?? applied;
+                applied = retry.select(this, meta, mediaRange) ?? applied;
                 if (applied.url) targetUrl = applied.url;
               }
               if (self.settings.get().blockHttpDns && isHttpDnsUrl(meta.originalUrl, location.href)) {
@@ -12185,7 +12429,7 @@
             );
             self.routes.requestStarted(meta.request);
           }
-          const { noteHeaders, noteRangeHeaders, progress, settle } = createXhrCompletion(
+          const { noteHeaders, noteRangeHeaders, progress, settle, readStatus } = createXhrCompletion(
             this,
             meta,
             self,
@@ -12193,13 +12437,14 @@
             () => xhrMeta.get(this) === meta,
             () => nativeAccepted,
             responseUrlGetter,
-            audioRange,
+            mediaRange,
             rangeReaders
           );
           const load = /* @__PURE__ */ __name((event) => {
+            const status = readStatus();
             settle(
-              this.status >= 200 && this.status < 400 ? "success" : "failure",
-              responseFailure(meta.applied?.decision.routeType, this.status),
+              status >= 200 && status < 400 ? "success" : "failure",
+              responseFailure(meta.applied?.decision.routeType, status),
               false,
               event
             );
@@ -12209,25 +12454,27 @@
             if (terminalCurrent(event)) settle("failure", "network", false, event);
           }, "error"), timeout = /* @__PURE__ */ __name((event) => {
             if (terminalCurrent(event)) settle("failure", "timeout", true, event);
-          }, "timeout"), abort2 = /* @__PURE__ */ __name((event) => settle("abort", void 0, false, event), "abort");
-          this.addEventListener("readystatechange", noteHeaders);
-          this.addEventListener("progress", progress);
-          this.addEventListener("load", load);
-          this.addEventListener("error", error);
+          }, "timeout"), abort2 = /* @__PURE__ */ __name((event) => {
+            if (terminalCurrent(event)) settle("abort", void 0, false, event);
+          }, "abort");
+          originalAdd.call(this, "readystatechange", noteHeaders);
+          originalAdd.call(this, "progress", progress);
+          originalAdd.call(this, "load", load);
+          originalAdd.call(this, "error", error);
           meta.onTimeout = timeout;
-          if (audioRange && meta.request?.audioRangeEligible) meta.onRangeHeaders = noteRangeHeaders;
+          if (mediaRange && meta.request?.mediaRangeEligible) meta.onRangeHeaders = noteRangeHeaders;
           originalAdd.call(this, "timeout", timeout, true);
-          this.addEventListener("abort", abort2);
+          originalAdd.call(this, "abort", abort2);
           meta.cleanup = () => {
             delete meta.onTimeout;
             delete meta.onRangeHeaders;
             retry.cleanup(this, meta);
-            this.removeEventListener("readystatechange", noteHeaders);
-            this.removeEventListener("progress", progress);
-            this.removeEventListener("load", load);
-            this.removeEventListener("error", error);
-            this.removeEventListener("timeout", timeout, true);
-            this.removeEventListener("abort", abort2);
+            originalRemove.call(this, "readystatechange", noteHeaders);
+            originalRemove.call(this, "progress", progress);
+            originalRemove.call(this, "load", load);
+            originalRemove.call(this, "error", error);
+            originalRemove.call(this, "timeout", timeout, true);
+            originalRemove.call(this, "abort", abort2);
           };
           meta.startedTick = self.tick();
           const currentTarget = !meta.request || !meta.applied || self.fixedDispatchCurrent(meta.request, meta.applied);
@@ -12768,7 +13015,7 @@ h2,h3,p{margin:0}h2{font-size:21px;font-weight:600}h3{font-size:15px;font-weight
 .routes{display:grid;grid-template-columns:repeat(2,minmax(0,1fr))}.route{padding:18px;min-width:0}.route+.route{border-left:1px solid var(--line)}.route-host{font-size:16px;margin:9px 0;overflow-wrap:anywhere}
 .activity{padding:16px 18px;display:grid;gap:10px}.event{font-size:12px;color:var(--muted)}
 .activity .detail,.activity .event{white-space:pre-line}
-.activity h3,.detail,.event,.supply{overflow-wrap:anywhere}.supply{font-weight:600;color:var(--blue)}.supply:empty{display:none}
+.activity h3,.detail,.event,.supply{overflow-wrap:anywhere}.supply{white-space:pre-line;font-weight:600;color:var(--blue)}.supply:empty{display:none}
 .grid{display:grid;gap:8px}.row{display:flex;align-items:center;gap:16px;padding:15px 18px;border:1px solid var(--line);border-radius:10px;background:var(--surface);flex-wrap:wrap}
 .row label{flex:1;min-width:150px;overflow-wrap:anywhere}.row input{width:19px;height:19px;flex:none;accent-color:var(--blue);cursor:pointer}.row select{max-width:100%;min-width:0}.restriction{flex-basis:100%}.restriction:empty{display:none}
 .tools{padding:14px 18px}.tools summary{cursor:pointer;color:var(--muted);font-size:13px}.tools[open] summary{margin-bottom:14px}.tools .btn{margin:5px 8px 5px 0}.confirmation:empty{display:none}.confirmation{margin-top:12px;padding:14px;border:1px solid var(--line);border-radius:9px}
@@ -12818,6 +13065,15 @@ h2,h3,p{margin:0}h2{font-size:21px;font-weight:600}h3{font-size:15px;font-weight
     const key = String(value);
     return Object.hasOwn(labels, key) ? labels[key] ?? fallback : fallback;
   }, "plain");
+  var mediaRangeLabels = Object.freeze({
+    oversized: "分段回應超量",
+    "unverified-200": "分段交付未確認",
+    "outside-range": "回應超出請求範圍"
+  });
+  function transferLabel(row) {
+    return row.outcome === "success" && row.mediaRangeIssue ? plain(row.mediaRangeIssue, mediaRangeLabels) : plain(row.outcome, { success: "成功", failure: "失敗", abort: "已取消" });
+  }
+  __name(transferLabel, "transferLabel");
   var earlyRetryLabels = Object.freeze({
     waiting: "觀察中",
     armed: "已要求原生逾時",
@@ -13034,6 +13290,22 @@ h2,h3,p{margin:0}h2{font-size:21px;font-weight:600}h3{font-size:15px;font-weight
     return notes.join(" · ");
   }
   __name(stabilityNotice, "stabilityNotice");
+  function rangeNotices({ routes, settings, session }) {
+    if (settings.disabled || session.disabled) return [];
+    return (routes.mediaRanges ?? []).map((row) => {
+      const media = row.kind === "video" ? "影片" : "音訊";
+      const action = plain(row.action, {
+        pending: "等待下一筆請求",
+        alternative: "已改用其他來源",
+        retained: "本次保留目前來源",
+        fixed: "維持指定節點",
+        emergency: "緩衝不足，已緊急回用原站"
+      });
+      const remaining = Number.isSafeInteger(row.remainingSeconds) && row.remainingSeconds > 0 ? " · 暫避剩餘 " + row.remainingSeconds + " 秒" : "";
+      return media + plain(row.issue, mediaRangeLabels) + " · " + action + remaining;
+    });
+  }
+  __name(rangeNotices, "rangeNotices");
   function measurementNotice(model, currentHost) {
     const { measurement, routes, session, settings } = model;
     const { state, reason, host } = measurement;
@@ -13043,7 +13315,7 @@ h2,h3,p{margin:0}h2{font-size:21px;font-weight:600}h3{font-size:15px;font-weight
     if (settings.fixedHost) return "嚴格固定，暫停測速";
     if (routes.connection) return "等待網路恢復，暫停測速";
     const latest = routes.latest.video;
-    const delivery = currentHost && routes.attribution === "confirmed" && latest?.outcome === "success" && latest.attributionStatus === "matched" && latest.generation === session.generation && latest.epoch === session.epoch && latest.representation === session.representation && latest.decisionId === routes.activePlan?.id && latest.targetHost === currentHost && latest.responseHost === currentHost ? "影片供片 · " + currentHost + "\n" : "";
+    const delivery = currentHost && routes.attribution === "confirmed" && latest?.outcome === "success" && !latest.mediaRangeIssue && latest.attributionStatus === "matched" && latest.generation === session.generation && latest.epoch === session.epoch && latest.representation === session.representation && latest.decisionId === routes.activePlan?.id && latest.targetHost === currentHost && latest.responseHost === currentHost ? "影片供片 · " + currentHost + "\n" : "";
     const target = host && /^[a-z0-9.-]+\.[a-z]+$/i.test(host) ? " · " + host : "";
     return delivery + "背景測速" + target + " · " + measurementLabel(state, reason);
   }
@@ -13073,7 +13345,7 @@ h2,h3,p{margin:0}h2{font-size:21px;font-weight:600}h3{font-size:15px;font-weight
       supply: [
         supplyNotice(model),
         capacity && routes.attribution === "confirmed" ? stabilityNotice(model, historical ? "unknown" : level) : ""
-      ].filter(Boolean).join(" · "),
+      ].filter(Boolean).concat(rangeNotices(model)).join("\n"),
       measurement: measurementNotice(model, capacity?.host),
       route: model.settings.disabled ? "網站自行選擇 CDN" : model.settings.fixedHost ? "嚴格固定 · " + model.settings.fixedHost : "自動 CDN · " + (plan?.host ?? model.session.affinity?.host ?? "尚未確認"),
       capacityConfidence: confidence,
@@ -13103,7 +13375,7 @@ h2,h3,p{margin:0}h2{font-size:21px;font-weight:600}h3{font-size:15px;font-weight
         observed,
         requested,
         host: observed?.responseHost ?? "尚未確認回應主機",
-        detail: observed ? plain(observed.outcome, { success: "成功", failure: "失敗", abort: "已取消" }) + " · HTTP " + observed.status + " · " + age + " 秒前" + (now - observed.observedAt > 6e4 ? "（較早的回應）" : "") : requested ? "已送往 " + requested.targetHost + "，等待回應" : "目前尚未觀察到請求"
+        detail: observed ? transferLabel(observed) + " · HTTP " + observed.status + " · " + age + " 秒前" + (now - observed.observedAt > 6e4 ? "（較早的回應）" : "") : requested ? "已送往 " + requested.targetHost + "，等待回應" : "目前尚未觀察到請求"
       };
     });
     return {
@@ -13208,7 +13480,6 @@ h2,h3,p{margin:0}h2{font-size:21px;font-weight:600}h3{font-size:15px;font-weight
       summary += "\n請求攔截未完整，無法確認影音只依內建 CDN 選路；請以 Chrome「網路」面板核對。";
     }
     const lastHook = hook.lastMediaRequest;
-    if (hook.lastOversizedAudio) summary += "\n音訊分段回應超量（HTTP 200）";
     if (lastHook)
       summary += `
 最近一筆影音請求：${plain(lastHook.kind, { video: "影片", audio: "音訊", unknown: "尚未分類" })}，送往 ${lastHook.targetHost ?? "未知"}｜${lastHook.nativeCalled ? "已交給瀏覽器" : "未交給瀏覽器"}｜${lastHook.responseObserved ? `收到回應${lastHook.status ? `（HTTP ${lastHook.status}）` : ""}` : "尚未看到回應"}`;
@@ -13271,11 +13542,7 @@ ${label}：${transfer.detail}`;
         continue;
       }
       const age = Math.max(0, Math.floor((now - Number(row.observedAt)) / 1e3));
-      const outcome = row.outcome === "success" && row.audioRangeIssue ? plain(row.audioRangeIssue, {
-        oversized: "音訊分段回應超量",
-        "unverified-200": "分段交付未確認",
-        "outside-range": "回應超出請求範圍"
-      }) : plain(row.outcome, { success: "成功", failure: "失敗", abort: "已取消" });
+      const outcome = transferLabel(row);
       summary += `
 ${label}：送往 ${row.targetHost ?? "未知"} → ${row.responseHost ? `回應來自 ${row.responseHost}` : "尚未取得回應來源"}｜${age} 秒前｜${outcome}${row.status ? `（HTTP ${row.status}）` : ""}
   腳本在送出前換 CDN：${row.hostChanged === true ? "有" : row.hostChanged === false ? "沒有" : "尚未確認"}｜提供播放器時換 CDN：${row.playurlHostChanged === true ? "有" : row.playurlHostChanged === false ? "沒有" : "尚未確認"}｜這筆請求：${attributionLabel(row.attributionStatus)}`;

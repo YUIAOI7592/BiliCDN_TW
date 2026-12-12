@@ -1,14 +1,14 @@
 # 目前工作
 
-現行版本 **v2.3.2**。本頁只維護工作狀態、未完成項目及停止邊界。驗收結果見 [TEST_REPORT](TEST_REPORT.md)，歷史證據由 [HISTORY](HISTORY.md) 追溯。
+現行版本 **v2.3.3**。本頁只維護工作狀態、未完成項目及停止邊界。驗收結果見 [TEST_REPORT](TEST_REPORT.md)，歷史證據由 [HISTORY](HISTORY.md) 追溯。
 
 <a name="另案處理的產品契約"></a>
 
 ## 目前狀態
 
-v2.3.2 已統一 Auto 影片的容量換站條件，驗證範圍與離線對照見[本版驗收](TEST_REPORT.md#驗收結論)。[v2.3.1 片頭調查](../archive/retired/docs/TEST_REPORT_HISTORY.md#v231-auto-2x)當時未重現卡頓，使用者現場的成因仍未確認。
+v2.3.3 的影音分段回應辨識、短期暫避及緊急回用見[本版驗收](TEST_REPORT.md#驗收結論)。實際安裝驗收另行安排，本次不啟動瀏覽器觀察。[v2.3.1 片頭調查](../archive/retired/docs/TEST_REPORT_HISTORY.md#v231-auto-2x)當時未重現卡頓，使用者現場的成因仍未確認。
 
-v2.3.2 已發布。[IAB 安裝查證](TEST_REPORT.md#v232-installed-auto)載入的仍為前版。待原安裝實際更新且核對完整本體一致後，再執行尚未啟動的 BV1hNHxzhEDv P1 單次 2× Auto 120 秒窗口。保留設定和歷史，不注入故障，不為自然未觸發的條件追加窗口。
+先前 [v2.3.2 IAB 安裝查證](../archive/retired/docs/TEST_REPORT_HISTORY.md#v232-installed-auto)載入的仍為 v2.3.1，BV1hNHxzhEDv P1 單次 2× Auto 120 秒窗口未啟動。原案須核對相符版本的完整本體，保留設定和歷史，不注入故障，不為自然未觸發的條件追加窗口。換版不自動重啟或移轉該窗口。
 
 Auto 選到 2160p／60 fps 後的 2× 畫格掉落仍另案調查。先區分解碼、呈現與背景排程，當次 CDN 供片及判斷依據見 [R1 報告](TEST_REPORT.md#v2226-r1-安裝驗收與供片調查)。
 
