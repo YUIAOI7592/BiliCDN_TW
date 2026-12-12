@@ -621,6 +621,32 @@ for (const reuse of [true, false]) {
   })
 }
 
+test('V231 a late network error after DONE cannot settle or protect a replacement XHR', async (t) => {
+  const f = await timeoutRetryFixture(t, false, true)
+  const xhr = f.open(1000)
+  xhr.addEventListener(
+    'readystatechange',
+    () => {
+      if (xhr.readyState !== 4) return
+      xhr.open('GET', f.sourceUrl)
+      xhr.setRequestHeader('Range', f.range)
+      xhr.send()
+    },
+    { once: true, capture: true },
+  )
+  xhr.send()
+  xhr.failNative()
+  assert.equal(xhr.nativeSends, 2)
+  assert.equal(f.routes.networkProtected('video'), false)
+  f.clock.advance(100)
+  xhr.receiveHeaders(206, { 'content-range': 'bytes 65536-131071/262144' }, xhr.url)
+  f.clock.advance(50)
+  xhr.completeNative(65536)
+  await f.finishWrite()
+  await new Promise<void>((resolve) => setImmediate(resolve))
+  assert.equal(f.evidence.get(f.first, 'video')?.samples[0]?.outcome, 'success')
+})
+
 test('V2227 a timeout delivered after DONE reopened the XHR cannot settle the replacement', async (t) => {
   const f = await timeoutRetryFixture(t, false)
   const xhr = f.open(10)

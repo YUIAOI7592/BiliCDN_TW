@@ -534,6 +534,7 @@
       "tests": [
         ["native-transport", "V2227 capture before open routes the reused XHR retry before persistence"],
         ["native-transport", "V2227 capture before open routes the new XHR retry before persistence"],
+        ["native-transport", "V231 a late network error after DONE cannot settle or protect a replacement XHR"],
         ["native-transport", "V2227 a timeout delivered after DONE reopened the XHR cannot settle the replacement"],
         ["native-transport", "V2227 XHR listener registration keeps native conversion, removal, borrowed receivers and cleanup"],
         ["native-transport", "pending XHR timeout routes the Native immediate website retry away from its failed host before persistence"],
@@ -1013,6 +1014,7 @@
       "id": "probe-direct-range",
       "rule": "探測只接納直接授權 HTTPS 206、受限 bytes 和合法 Content-Range，讀取失敗釋放，不納入有效證據。",
       "tests": [
+        ["adapter-boundaries", "V231 probe rejects non-HTTPS, credentials, custom ports and host mismatch before dispatch"],
         ["adapter-boundaries", "probe caps consumed bytes at its declared limit [1]"],
         ["adapter-boundaries", "probe rejects status/response authority: 200, https://upos-sz-mirrorcos.bilivideo.com/test.m4s, false [2] / 0"],
         ["adapter-boundaries", "probe rejects status/response authority: 206, https://other.example/test, false [2] / 1"],

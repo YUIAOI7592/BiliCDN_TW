@@ -392,11 +392,14 @@ export class XhrHookAdapter {
             event,
           )
         }
-        const error = (event: Event): void => settle('failure', 'network', false, event),
+        // A DONE readystatechange handler may already have sent the replacement on this object.
+        const terminalCurrent = (event: Event): boolean =>
+          !event.isTrusted || nativeReadyState.call(this) === 4
+        const error = (event: Event): void => {
+            if (terminalCurrent(event)) settle('failure', 'network', false, event)
+          },
           timeout = (event: Event): void => {
-            // A DONE readystatechange handler may already have sent the replacement on this object.
-            if (!event.isTrusted || nativeReadyState.call(this) === 4)
-              settle('failure', 'timeout', true, event)
+            if (terminalCurrent(event)) settle('failure', 'timeout', true, event)
           },
           abort = (event: Event): void => settle('abort', undefined, false, event)
         this.addEventListener('readystatechange', noteHeaders)

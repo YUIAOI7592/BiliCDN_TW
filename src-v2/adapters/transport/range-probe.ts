@@ -4,6 +4,7 @@ import {
   type RangeProbeResult,
 } from '../../application/measurement/measurement-contracts.ts'
 import { parseProbeRange, type ProbeRange } from '../../domain/probe-range.ts'
+import { directProbeUrl } from '../../domain/url-policy.ts'
 import { measuredTiming, readMonotonic } from '../../domain/measurement-time.ts'
 export class RangeProbeAdapter implements RangeProbePort {
   constructor(
@@ -58,6 +59,7 @@ export class RangeProbeAdapter implements RangeProbePort {
         return result(null, false, 'invalid-range')
       if (input.signal.aborted)
         return result(null, false, input.signal.reason === 'timeout' ? 'timeout' : 'cancelled')
+      if (!directProbeUrl(input.url, input.host)) return result(null, false, 'invalid-origin')
       startedAt = readMonotonic(this.now)
       const response = await this.nativeFetch(input.url, {
         method: 'GET',
@@ -70,13 +72,7 @@ export class RangeProbeAdapter implements RangeProbePort {
       responseAt = readMonotonic(this.now)
       let direct = false
       try {
-        const url = new URL(response.url)
-        direct =
-          !response.redirected &&
-          !!input.host &&
-          url.protocol === 'https:' &&
-          !url.port &&
-          url.hostname.toLowerCase() === input.host
+        direct = !response.redirected && directProbeUrl(response.url, input.host)
       } catch {
         /* missing response URL is not evidence */
       }

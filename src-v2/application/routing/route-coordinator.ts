@@ -55,6 +55,7 @@ import {
   isOversizedBilibiliMedia,
   mediaIdentity,
   parseMediaUrl,
+  directProbeUrl,
   replaceUrlHost,
 } from '../../domain/url-policy.ts'
 import {
@@ -2218,16 +2219,18 @@ export class RouteCoordinator implements RouteCoordinatorPort {
       }),
     ]
     const native = this.vault.candidates(rep, policy.unlockedNative(rep)).native
-    const permitted = pool.filter(
-      (c) =>
-        c.type !== 'native-signed' ||
-        native.some(
-          (n) =>
-            n.activelyExplorable &&
-            n.host === c.host &&
-            this.vault.resolve(n.handle, context) === c.url,
-        ),
-    )
+    const permitted = pool
+      .filter((c) => directProbeUrl(c.url, c.host))
+      .filter(
+        (c) =>
+          c.type !== 'native-signed' ||
+          native.some(
+            (n) =>
+              n.activelyExplorable &&
+              n.host === c.host &&
+              this.vault.resolve(n.handle, context) === c.url,
+          ),
+      )
     const open = permitted.filter((c) => !this.#hardRestriction(c.host, kind))
     if (open.length) return open
     // No legal ordinary route may be bypassed, even if it isn't actively explorable.

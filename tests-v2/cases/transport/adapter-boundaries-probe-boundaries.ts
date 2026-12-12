@@ -42,6 +42,27 @@ function responseFixture(status: number, responseUrl: string, redirected = false
   }
 }
 
+test('V231 probe rejects non-HTTPS, credentials, custom ports and host mismatch before dispatch', async () => {
+  let calls = 0
+  const adapter = new RangeProbeAdapter(
+    async () => {
+      calls++
+      throw Error('unexpected dispatch')
+    },
+    () => 10,
+  )
+  for (const url of [
+    `http://${host}/test`,
+    `https://${host}:8443/test`,
+    `https://user@${host}/test`,
+    'https://other.example/test',
+  ]) {
+    const result = await adapter.read({ ...input(), url })
+    assert.equal(result.directRange, false)
+    assert.equal(calls, 0)
+  }
+})
+
 test('probe caps consumed bytes at its declared limit [1]', { timeout: 5000 }, async () => {
   const f = responseFixture(206, url)
   let requestInit: RequestInit | undefined

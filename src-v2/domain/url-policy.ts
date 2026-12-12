@@ -31,6 +31,23 @@ const hasMediaPath = (url: Pick<URL, 'pathname'>): boolean =>
   url.pathname.startsWith('/v1/resource') ||
   url.pathname.includes('/live-bvc/')
 
+/** Active reads may only target the already authorized HTTPS origin. */
+export function directProbeUrl(value: string, host: string | null): boolean {
+  try {
+    const url = new URL(value)
+    return (
+      !!host &&
+      url.protocol === 'https:' &&
+      !url.username &&
+      !url.password &&
+      !url.port &&
+      url.hostname === host
+    )
+  } catch {
+    return false
+  }
+}
+
 export const parseMediaUrl = (value: string): ParsedMediaUrl | null => {
   if (!value || value.length > MEDIA_URL_MAX_LENGTH) return null
   let url: URL
