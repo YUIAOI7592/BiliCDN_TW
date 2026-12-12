@@ -11,6 +11,7 @@
 ## 版本
 
 - [v2.3.1 慢速選路、網路恢復與嚴格固定（2026-12-13）](TEST_REPORT.md#驗收結論)。
+- [v2.3.1 片頭 2× 自動選路調查（2026-12-13）](TEST_REPORT.md#v231-auto-2x)。
 - [v2.3.0 播放器、選路及工具重構（2026-12-07）](../archive/retired/docs/TEST_REPORT_HISTORY.md#v230-完整正文保存2026-12-13)。
 - [v2.2.28 音訊分段修復與成品驗收（2026-12-05）](../archive/retired/docs/TEST_REPORT_HISTORY.md#v2228-完整正文保存2026-12-07)。
 - [v2.2.27 八項功能修復與正式成品驗收（2026-12-03）](../archive/retired/docs/TEST_REPORT_HISTORY.md#v2227-完整正文保存2026-12-05)。
@@ -242,6 +243,7 @@
 - [起播探測回報缺檔後的備援重選，v2.2.24](../archive/retired/docs/TEST_REPORT_HISTORY.md#v2224-完整正文保存2026-11-22)
 - [尋位期間的首次派送與起播測速，v2.2.25](../archive/retired/docs/TEST_REPORT_HISTORY.md#v2225-完整正文保存2026-11-22)
 - [持續慢速、網路異常保護與固定節點，v2.3.1](TEST_REPORT.md#自動驗證)
+- [片頭實際供片與跨版本容量回切對照，v2.3.1](TEST_REPORT.md#v231-auto-2x)
 - [播放器、選路、傳輸與工具重構，v2.3.0](../archive/retired/docs/TEST_REPORT_HISTORY.md#v230-完整正文保存2026-12-13)
 - [音訊 Range 超量回應與合法備援，v2.2.28](../archive/retired/docs/TEST_REPORT_HISTORY.md#v2228-完整正文保存2026-12-07)
 - [逾時重送、路線預覽與量測取消，v2.2.27](../archive/retired/docs/TEST_REPORT_HISTORY.md#v2227-完整正文保存2026-12-05)
@@ -447,6 +449,7 @@
 ## 日期
 
 - 2026-12-13 的 [v2.3.1 慢速選路、網路恢復與嚴格固定](TEST_REPORT.md#驗收結論)。
+- 2026-12-13 的 [v2.3.1 片頭 2× 自動選路調查](TEST_REPORT.md#v231-auto-2x)。
 - 2026-12-07 的 [v2.3.0 相容性重構](../archive/retired/docs/TEST_REPORT_HISTORY.md#v230-完整正文保存2026-12-13)。
 - 2026-12-05：[v2.2.28 音訊分段修復與成品驗收](../archive/retired/docs/TEST_REPORT_HISTORY.md#v2228-完整正文保存2026-12-07)。
 - 2026-12-03：[v2.2.27 八項功能修復與正式成品驗收](../archive/retired/docs/TEST_REPORT_HISTORY.md#v2227-完整正文保存2026-12-05)。
