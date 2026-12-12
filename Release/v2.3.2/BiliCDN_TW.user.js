@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Bilibili CDN 台灣優化
 // @namespace    BiliCDN_TW
-// @version      2.3.1
+// @version      2.3.2
 // @description  台灣 CDN 與播放整合：自動選路、香港節點、起播與健康量測、慢請求重試及三頁控制中心
 // @author       jiyunshi <chocosensei214@gmail.com>
 // @license      MIT
@@ -1238,11 +1238,14 @@
   // src-v2/domain/route-capacity.ts
   var ROUTE_HEADROOM = 1;
   var EARLY_RETRY_HEADROOM = 1.35;
+  var STABLE_BUFFER_SEC = 10;
+  var EMERGENCY_BUFFER_SEC = 6;
+  var SLOW_RATIO = 0.8;
   function capacityGrade(ratio) {
     if (ratio === null || !Number.isFinite(ratio) || ratio <= 0) return "unknown";
     if (ratio >= EARLY_RETRY_HEADROOM) return "ample";
     if (ratio >= ROUTE_HEADROOM) return "adequate";
-    if (ratio >= 0.8) return "marginal";
+    if (ratio >= SLOW_RATIO) return "marginal";
     if (ratio >= 0.5) return "slow";
     return "critical";
   }
@@ -1251,6 +1254,23 @@
     return recentCapacity(current) && recentCapacity(next) && current.safeThroughputMbps !== null && current.safeThroughputMbps > 0 && next.safeThroughputMbps !== null && next.safeThroughputMbps >= 1.25 * current.safeThroughputMbps && (current.estimatedCompletionMs === null || next.estimatedCompletionMs === null || next.estimatedCompletionMs <= current.estimatedCompletionMs * 0.8);
   }
   __name(improvesSlowRoute, "improvesSlowRoute");
+  function bufferTrend(samples) {
+    const first = samples[0], last = samples[2];
+    if (!first || !last || last.sampledTick - first.sampledTick < 2e3) return "steady";
+    if (samples.every((s) => s.playableBufferSec >= STABLE_BUFFER_SEC)) return "recovered";
+    return last.playableBufferSec < STABLE_BUFFER_SEC && first.playableBufferSec - last.playableBufferSec >= 1 ? "pressure" : "steady";
+  }
+  __name(bufferTrend, "bufferTrend");
+  function capacityMove(current, next, state, returning, revalidated) {
+    if (current.demandRatio === null || current.demandRatio >= ROUTE_HEADROOM || !improvesSlowRoute(current, next))
+      return null;
+    if (!state.pressured && (!state.severe || current.demandRatio >= SLOW_RATIO || !adequateCapacity(next)))
+      return null;
+    if (!state.cooling && !returning) return "ordinary";
+    if (!state.urgent || returning && (!revalidated || !adequateCapacity(next))) return null;
+    return "emergency";
+  }
+  __name(capacityMove, "capacityMove");
   function recentCapacity(row) {
     return row.capacityConfidence === "sufficient" || row.capacityConfidence === "provisional";
   }
@@ -3294,34 +3314,47 @@
     #samples = [];
     #buffers = [];
     #switches = [];
+    #emergency = null;
+    #observing = false;
     reset() {
       this.invalidate();
       this.#switches = [];
+      this.#emergency = null;
+      this.#observing = false;
     }
     invalidate() {
       this.#receipts = /* @__PURE__ */ new WeakSet();
       this.#samples = [];
       this.#buffers = [];
     }
-    started(request, previous, switchTick) {
-      if (previous?.selectionRevision !== request.selectionRevision || previous?.targetHost !== request.targetHost) {
-        if (previous && switchTick !== null) {
-          this.#switches.push({ host: previous.targetHost, tick: switchTick });
-          this.#switches = this.#switches.slice(-2);
-        }
+    started(request, previous) {
+      if (previous?.selectionRevision !== request.selectionRevision) this.reset();
+      else if (previous?.targetHost !== request.targetHost || previous?.routeRevision !== request.routeRevision) {
         this.invalidate();
+        this.#observing = previous?.targetHost !== request.targetHost;
       }
       if (request.attributionStatus === "matched") this.#receipts.add(request);
     }
-    record(request, belowDemand, tick) {
-      if (!this.#receipts.delete(request)) return;
-      if (!belowDemand) {
-        this.#samples = [];
-        return;
-      }
+    switched(host, tick, emergency) {
+      this.#switches = this.#switches.filter((s) => tick - s.tick < RETURN_GAP_MS && s.host !== host);
+      this.#switches.push({ host, tick, revalidated: false });
+      this.#switches = this.#switches.slice(-4);
+      if (emergency) this.#emergency = tick;
+    }
+    revalidate(host, started, now) {
+      const item = this.returning(host, now);
+      if (item && started > item.tick && started <= now) item.revalidated = true;
+    }
+    returning(host, now) {
+      return this.#switches.find((item) => item.host === host && now - item.tick < RETURN_GAP_MS);
+    }
+    record(request, ratio, tick) {
+      if (!this.#receipts.delete(request) || !Number.isFinite(ratio) || ratio <= 0) return;
       if (this.#samples.some((s) => s.id === request.requestId)) return;
-      this.#samples.push({ id: request.requestId, tick });
+      this.#samples.push({ id: request.requestId, tick, ratio });
+      this.#samples.sort((a, b) => a.tick - b.tick);
       this.#samples = this.#samples.slice(-2);
+      if (this.#samples.length === 2) this.#observing = false;
     }
     playback(facts) {
       const last = this.#buffers.at(-1);
@@ -3331,16 +3364,28 @@
       else if (last?.sampledTick === facts.sampledTick) return;
       this.#buffers.push(facts);
       this.#buffers = this.#buffers.slice(-3);
+      if (this.#emergency !== null && facts.sampledTick - this.#emergency >= SWITCH_GAP_MS && bufferTrend(this.#buffers) === "recovered")
+        this.#emergency = null;
     }
-    sustained(now) {
-      return now !== null && this.#samples.length === 2 && this.#samples.every((s) => now >= s.tick && now - s.tick <= SLOW_WINDOW_MS);
+    sustained(now, limit = 1) {
+      return now !== null && this.#samples.length === 2 && this.#samples.every((s) => s.ratio < limit && now >= s.tick && now - s.tick <= SLOW_WINDOW_MS);
     }
-    pressured(now) {
-      const first = this.#buffers[0], last = this.#buffers[2];
-      return !!first && !!last && last.sampledTick - first.sampledTick >= 2e3 && now >= last.sampledTick && now - last.sampledTick <= 2e3 && first.playableBufferSec - last.playableBufferSec >= 1 && last.playableBufferSec < 10 && this.#switches.every((item) => now - item.tick >= SWITCH_GAP_MS);
-    }
-    cooling(host, now) {
-      return this.#switches.some((item) => item.host === host && now - item.tick < RETURN_GAP_MS);
+    state(now) {
+      const last = this.#buffers.at(-1);
+      if (!last || now < last.sampledTick || now - last.sampledTick > 2e3) return null;
+      const pressured = bufferTrend(this.#buffers) === "pressure";
+      const previous = this.#switches.at(-1);
+      const remaining = previous ? Math.max(0, previous.tick + SWITCH_GAP_MS - now) : 0;
+      return {
+        pressured,
+        severe: last.playableBufferSec >= STABLE_BUFFER_SEC && this.sustained(now, SLOW_RATIO),
+        cooling: remaining > 0,
+        urgent: pressured && last.playableBufferSec < EMERGENCY_BUFFER_SEC && this.#emergency === null,
+        samples: this.#samples.length,
+        observing: this.#observing,
+        cooldownSeconds: Math.ceil(remaining / 1e3),
+        emergencyUsed: this.#emergency !== null
+      };
     }
   };
 
@@ -4446,13 +4491,20 @@
     #pendingXhrTimeouts = new PendingXhrTimeouts();
     #audioRanges = new AudioRangeHistory();
     #slow = new SlowTransfers();
+    #acceptedVideo;
+    #moves = /* @__PURE__ */ new Map();
+    #resetCapacity() {
+      this.#slow.reset();
+      this.#moves.clear();
+      this.#acceptedVideo = void 0;
+    }
     subscribe(listener) {
       this.#listeners.add(listener);
       return () => this.#listeners.delete(listener);
     }
     resetEpoch() {
       this.#connection.reset(true);
-      this.#slow.reset();
+      this.#resetCapacity();
       this.#audioRanges.reset();
       this.#circuits.reset("content-changed");
       this.#retryEvidence.reset();
@@ -4482,7 +4534,7 @@
     }
     invalidateForUserSetting() {
       this.#connection.reset(false);
-      this.#slow.reset();
+      this.#resetCapacity();
       this.#audioRanges.reset();
       this.#circuits.invalidate("policy-changed");
       this.#playbackFacts = null;
@@ -4508,14 +4560,63 @@
     fixedDispatchCurrent(request, applied) {
       const { context, decision } = applied;
       if (!this.#decisionAllowed(decision, context, request.kind)) return false;
+      if (decision.reason === "slow-alternative") {
+        const owner = this.#ownership.owner(request);
+        const move = this.#moves.get(decision.id);
+        return !!owner && !this.settings.get().fixedHost && this.#circuitOwnerCurrent(owner) && this.#requested.get("video") === owner && (!move || this.#moveCurrent(move, owner));
+      }
       const state = this.session.get();
       return request.routePolicyRevision === this.#policyRevision && request.generation === state.generation && request.epoch === state.epoch && (!context || this.vault.isCurrentIdentity(context)) && request.targetHost === decision.host && request.targetHost === this.settings.get().fixedHost;
     }
     prepareRequest(request) {
+      const move = request.decisionId && this.#moves.get(request.decisionId);
       return this.#ownership.prepare(
         request,
-        (representation) => this.#planRevisions.get(representation) ?? 0
+        (representation) => move ? move.revision : this.#planRevisions.get(representation) ?? 0
       );
+    }
+    #moveCurrent(move, owner) {
+      const tick = this.#circuitTick();
+      return tick !== null && !this.networkProtected("video") && this.#slow.sustained(tick) && this.#slow.state(tick) !== null && this.#playbackFacts === move.facts && this.#acceptedVideo === move.owner && this.#moves.get(move.decision.id) === move && this.#requested.get("video") === owner && owner.routeRevision === move.revision && this.#plans.get(move.identity.representation) === move.decision && this.vault.isCurrentIdentity(move.identity);
+    }
+    dispatchAccepted(request) {
+      const owner = this.#ownership.owner(request);
+      if (!owner || owner.kind !== "video" || !owner.representation || this.#requested.get("video") !== owner || this.#acceptedVideo === owner)
+        return;
+      const move = owner.decisionId && this.#moves.get(owner.decisionId);
+      const tick = move ? this.#circuitTick() : null;
+      if (owner.routePolicyRevision !== this.#policyRevision || owner.authorityRevision !== this.vault.identity(owner.representation)?.authorityRevision || this.#requested.get("video") !== owner || this.#acceptedVideo === owner || this.#planRevisions.get(owner.representation) !== owner.routeRevision)
+        return;
+      const previous = this.#acceptedVideo;
+      this.#acceptedVideo = owner;
+      this.#slow.started(owner, previous);
+      if (move && tick !== null && previous === move.owner && previous.targetHost !== owner.targetHost && this.#moves.get(move.decision.id) === move && this.#plans.get(owner.representation) === move.decision)
+        this.#slow.switched(previous.targetHost, tick, move.emergency);
+      this.#moves.clear();
+    }
+    dispatchRejected(request) {
+      const owner = this.#ownership.owner(request);
+      if (!owner || owner.kind !== "video" || !owner.representation || this.#requested.get("video") !== owner || this.#acceptedVideo === owner)
+        return;
+      const move = owner.decisionId && this.#moves.get(owner.decisionId);
+      if (!move) {
+        const accepted = this.#acceptedVideo;
+        if (accepted?.representation === owner.representation && accepted.selectionRevision === owner.selectionRevision && accepted.routeRevision === this.#planRevisions.get(owner.representation) && accepted.decisionId === this.#plans.get(owner.representation)?.id && accepted.authorityRevision === this.vault.identity(owner.representation)?.authorityRevision)
+          this.#requested.set("video", accepted);
+        return;
+      }
+      if (this.#acceptedVideo !== move.owner || this.#plans.get(owner.representation) !== move.decision || this.#planRevisions.get(owner.representation) !== move.revision || this.vault.identity(owner.representation) !== move.identity)
+        return;
+      const outer = move.outer?.get(owner);
+      if (outer) {
+        move.outer?.delete(owner);
+        this.#requested.set("video", outer);
+        return;
+      }
+      this.#moves.delete(move.decision.id);
+      this.#plans.set(owner.representation, move.previous);
+      this.#planRevisions.set(owner.representation, move.owner.routeRevision);
+      this.#requested.set("video", move.owner);
     }
     #controlCurrent(observation) {
       const request = observation.request;
@@ -4558,12 +4659,15 @@
         }
       }
       if (stamped.kind === "video") {
-        const plan = stamped.representation ? this.#plans.get(stamped.representation) : null;
-        this.#slow.started(
-          stamped,
-          current,
-          plan?.reason === "slow-alternative" && plan.id === stamped.decisionId && current?.targetHost !== stamped.targetHost ? this.#circuitTick() : null
-        );
+        const move = stamped.decisionId && this.#moves.get(stamped.decisionId);
+        if (move && current && current !== stamped && current.decisionId === move.decision.id && current.routeRevision === move.revision) {
+          move.outer ??= /* @__PURE__ */ new WeakMap();
+          move.outer.set(stamped, current);
+        }
+        if (move && move.owner === this.#acceptedVideo && move.identity === this.vault.identity(move.identity.representation) && this.#plans.get(move.identity.representation) === move.previous && this.#planRevisions.get(move.identity.representation) === move.owner.routeRevision) {
+          this.#plans.set(move.identity.representation, move.decision);
+          this.#planRevisions.set(move.identity.representation, move.revision);
+        }
       }
       if (stamped.kind === "audio") {
         const identity = stamped.representation ? this.vault.identity(stamped.representation) : null;
@@ -5680,6 +5784,12 @@
       );
       if (saved.status === "unconfirmed") throw saved.error ?? Error("Evidence write unconfirmed");
       if (saved.status !== "committed") return false;
+      const started = measurement?.startedTick;
+      if (context.kind === "video" && started != null && measurement?.timingBasis === "probe-reader" && measurement.speedEligible === true && bytes >= 64 * 1024 && Number.isSafeInteger(bytes) && elapsedMs > 0 && Number.isFinite(elapsedMs)) {
+        const now = this.#circuitTick();
+        if (now !== null && this.#acceptedVideo?.representation === context.representation && this.#acceptedVideo.authorityRevision === context.authorityRevision && !this.networkProtected("video") && valid())
+          this.#slow.revalidate(applied.decision.host, started, now);
+      }
       if (context.kind === "video" && valid() && applied.decision.host && this.#plans.get(context.representation)?.host === applied.decision.host)
         this.#lastVideoEvidence = {
           host: applied.decision.host,
@@ -5726,10 +5836,16 @@
         return;
       this.#connection.protect(identity, tick, this.#ownership.dispatchSequence, this.clock.now());
       if (identity.kind === "video") {
+        const pending = this.#requested.get("video");
+        const move = pending?.decisionId && this.#moves.get(pending.decisionId);
+        if (pending && move) {
+          delete move.outer;
+          this.dispatchRejected(pending);
+        }
         this.#retryPermits.clear();
         this.#retryEvidence.reset();
         this.#pendingXhrTimeouts.clear();
-        this.#slow.reset();
+        this.#resetCapacity();
       }
     }
     // Probe-only admission. Normal player requests always go through the full restrictions.
@@ -6186,7 +6302,17 @@
         )
       );
       const selection = this.#ownership.selection;
+      const owner = this.#acceptedVideo;
+      const tick = this.#circuitTick();
+      const stable = tick !== null && owner?.representation && owner.representation === activeRepresentation && !this.settings.get().fixedHost && this.#slowOwnerCurrent(owner.representation, owner.targetHost, "record") ? this.#slow.state(tick) : null;
       return Object.freeze({
+        stability: stable ? Object.freeze({
+          samples: stable.samples,
+          cooldownSeconds: stable.cooldownSeconds,
+          emergencyUsed: stable.emergencyUsed,
+          observing: stable.observing,
+          pressured: stable.pressured
+        }) : null,
         connection: this.#connection.status(this.#circuitTick()),
         insufficient: !!session.representation && this.slowChallengeNeeded(session.representation),
         currentCapacity,
@@ -6275,14 +6401,15 @@
       if (!request?.representation || request.kind !== "video" || request.targetHost !== observation.finalHost || request.targetHost !== observation.targetHost || observation.responseUrlMatchesRequest !== true || observation.timingBasis === "probe-reader" || observation.speedEligible === false || sample.throughputMbps === null || terminalTick === null || !this.#slowOwnerCurrent(request.representation, request.targetHost, "record"))
         return;
       const demand = this.#demandFor(request.representation, "video");
-      this.#slow.record(request, sample.throughputMbps < demand.requiredMbps, terminalTick);
+      if (this.#acceptedVideo?.routeRevision === request.routeRevision && this.#acceptedVideo?.decisionId === request.decisionId)
+        this.#slow.record(request, sample.throughputMbps / demand.requiredMbps, terminalTick);
     }
     #slowOwnerCurrent(representation, host, action) {
       const facts = this.#playbackFacts, request = this.#requested.get("video");
       if (!facts || !request || facts.representation !== representation || request.representation !== representation || request.targetHost !== host || this.#ownership.selection?.phase !== "confirmed" || this.#ownership.selection.revision !== facts.selectionRevision || this.networkProtected("video") || !this.#circuitOwnerCurrent(request))
         return false;
       const tick = this.#circuitTick();
-      return tick !== null && tick >= facts.sampledTick && tick - facts.sampledTick <= 2e3 && this.#playbackFacts === facts && this.#requested.get("video") === request && this.#plans.get(representation)?.id === request.decisionId && facts.playbackRate === this.#effectiveRate && (action === "record" || this.#slow.sustained(tick)) && (action !== "switch" || this.#slow.pressured(tick));
+      return tick !== null && tick >= facts.sampledTick && tick - facts.sampledTick <= 2e3 && this.#playbackFacts === facts && this.#requested.get("video") === request && this.#plans.get(representation)?.id === request.decisionId && facts.playbackRate === this.#effectiveRate && (action === "record" || this.#slow.sustained(tick));
     }
     slowChallengeNeeded(representation) {
       if (!this.#slow.sustained(this.#circuitTick()) || this.settings.get().fixedHost) return false;
@@ -6357,26 +6484,41 @@
         boundary,
         failedHost
       };
-      const ranked = rankRoutes(input, this.clock.now());
-      const automaticTick = boundary === "request" && context.kind === "video" && !settings.fixedHost && !preview && currentRoute ? this.#circuitTick() : null;
-      const ranking = automaticTick !== null && ranked.some((row) => row.eligible && row.candidate.host === currentRoute?.host) ? ranked.filter(
-        (row) => row.candidate.host === currentRoute?.host || !this.#slow.cooling(row.candidate.host, automaticTick)
-      ) : ranked;
-      const reusable = reuse && this.#decisionAllowed(reuse, context, demand.kind) && retainedRoute(input, ranking)?.candidate.host === reuse.host ? reuse : null;
-      const pending = audioRange && !settings.fixedHost ? this.#audioRanges.avoided(context, this.#circuitTick()) : sourceUrl && boundary === "request" && timingBasis2 === "xhr-terminal" && context.kind === "video" && this.#pendingXhrTimeouts.size ? this.#pendingXhrTimeoutHosts(context) : null;
+      const ranking = rankRoutes(input, this.clock.now());
+      const auto = boundary === "request" && context.kind === "video" && !settings.fixedHost && !preview;
+      const tick = auto ? this.#circuitTick() : null;
+      const pending = audioRange && !settings.fixedHost ? this.#audioRanges.avoided(context, this.#circuitTick()) : auto && sourceUrl && timingBasis2 === "xhr-terminal" && this.#pendingXhrTimeouts.size ? this.#pendingXhrTimeoutHosts(context) : null;
+      const waiting = auto ? this.#connection.waiting("video", tick) : void 0;
+      const avoided = waiting?.identity === context ? /* @__PURE__ */ new Set([...pending ?? [], waiting.host]) : pending;
+      const allowed = reuse && this.#decisionAllowed(reuse, context, demand.kind) ? reuse : null;
+      const active = allowed && ranking.find((row) => row.eligible && row.candidate.host === allowed.host);
+      const last = this.#acceptedVideo;
       let improvement = null;
-      if (reusable && !pending?.has(reusable.host ?? "")) {
-        if (automaticTick !== null && sourceUrl && timingBasis2 && timingBasis2 !== "probe-reader" && this.#slow.sustained(automaticTick) && this.#slow.pressured(automaticTick))
-          improvement = this.#slowAlternative(context, sourceUrl, input, ranking, pending);
-        if (!improvement) return reusable;
+      if (auto && allowed && active && !avoided?.has(active.candidate.host) && last?.representation === context.representation && last.authorityRevision === context.authorityRevision && last.routePolicyRevision === this.#policyRevision) {
+        if (last.decisionId !== allowed.id || !sourceUrl || !timingBasis2 || timingBasis2 === "probe-reader" || tick === null || this.networkProtected("video"))
+          return allowed;
+        improvement = this.#capacityAlternative(
+          context,
+          sourceUrl,
+          input,
+          ranking,
+          avoided,
+          active,
+          allowed,
+          last,
+          tick
+        );
+        if (!improvement) return allowed;
       }
+      const reusable = allowed && retainedRoute(input, ranking)?.candidate.host === allowed.host ? allowed : null;
+      if (!improvement && reusable && !avoided?.has(reusable.host ?? "")) return reusable;
       const id2 = improvement?.id ?? (preview ? decisionId("output-preview") : this.#nextId());
       const ordinary = improvement ?? reusable ?? chooseRoute(input, this.clock, id2, ranking);
-      const decision = sourceUrl && ordinary.action !== "block" && ordinary.host && pending?.has(ordinary.host) ? this.#chooseAlternative(
+      const decision = sourceUrl && ordinary.action !== "block" && ordinary.host && avoided?.has(ordinary.host) ? this.#chooseAlternative(
         context,
         sourceUrl,
         input,
-        ranking.filter((row) => !pending.has(row.candidate.host)),
+        ranking.filter((row) => !avoided.has(row.candidate.host)),
         id2,
         reuse
       ) ?? ordinary : ordinary;
@@ -6386,16 +6528,37 @@
       this.#emit({ type: "route-planned", at: this.clock.now(), decision });
       return decision;
     }
-    #slowAlternative(context, source, input, ranking, avoided) {
-      const active = ranking.find((row) => row.eligible && row.candidate.host === input.current?.host);
-      if (!active || adequateCapacity(active) || !this.#slowOwnerCurrent(context.representation, active.candidate.host, "switch"))
-        return null;
-      const candidates = ranking.filter(
-        (row) => row.eligible && !avoided?.has(row.candidate.host) && improvesSlowRoute(active, row)
-      );
-      if (!candidates.length) return null;
-      const better = this.#chooseAlternative(context, source, input, candidates, this.#nextId());
-      return better && better.action !== "block" && this.#slowOwnerCurrent(context.representation, active.candidate.host, "switch") ? { ...better, reason: "slow-alternative", ranking } : null;
+    #capacityAlternative(context, source, input, ranking, avoided, active, previous, owner, tick) {
+      const facts = this.#playbackFacts;
+      const state = this.#slow.state(tick);
+      const current = /* @__PURE__ */ __name(() => this.#slowOwnerCurrent(context.representation, owner.targetHost, "switch") && this.#acceptedVideo === owner && this.#playbackFacts === facts && this.#plans.get(context.representation) === previous && this.vault.isCurrentIdentity(context), "current");
+      if (!facts || !state || adequateCapacity(active) || !current()) return null;
+      for (const returning of [false, true]) {
+        if (returning && !state.urgent) break;
+        const candidates = ranking.filter((row) => {
+          if (!row.eligible || row.candidate.host === owner.targetHost || avoided?.has(row.candidate.host))
+            return false;
+          const departure = this.#slow.returning(row.candidate.host, tick);
+          return !!departure === returning && capacityMove(active, row, state, returning, !!departure?.revalidated) !== null;
+        });
+        if (!candidates.length) continue;
+        const better = this.#chooseAlternative(context, source, input, candidates, this.#nextId());
+        if (!better || better.action === "block") continue;
+        if (!current()) return null;
+        const decision = { ...better, reason: "slow-alternative", ranking };
+        this.#moves.set(decision.id, {
+          decision,
+          previous,
+          owner,
+          identity: context,
+          facts,
+          revision: ++this.#routeSerial,
+          emergency: returning || state.cooling
+        });
+        while (this.#moves.size > 32) this.#moves.delete(this.#moves.keys().next().value);
+        return decision;
+      }
+      return null;
     }
     #chooseAlternative(context, url, input, ranking, id2, reuse) {
       let remaining = ranking;
@@ -6510,6 +6673,7 @@
     #currentPlan(representation) {
       const current = this.vault.identity(representation), prior = this.#planIdentities.get(representation);
       if (prior && prior !== current) {
+        if (this.#acceptedVideo?.representation === representation) this.#resetCapacity();
         this.#plans.delete(representation);
         this.#planIdentities.delete(representation);
         this.#unlockedNative.delete(representation);
@@ -6541,6 +6705,7 @@
     }
     #saveAppliedPlan(decision, context, streamKey) {
       this.#remember(decision.id);
+      if (decision.reason === "slow-alternative") return;
       if (context) {
         this.#savePlan(context.representation, decision);
         this.#requestedRepresentations.add(context.representation);
@@ -7348,7 +7513,7 @@
       const controller = new AbortController();
       const cancel = /* @__PURE__ */ __name(() => controller.abort(round.signal.reason), "cancel");
       round.signal.addEventListener("abort", cancel, { once: true });
-      const started = slow ? readMonotonic(this.monotonicNow) : null;
+      const started = readMonotonic(this.monotonicNow);
       const stopTimeout = this.scheduler.timeout(
         () => controller.abort("timeout"),
         slow ? LIMITED_PROBE_MS : TIMEOUT_MS
@@ -7416,7 +7581,7 @@
         ok ? "success" : "failure",
         failure,
         () => workCurrent() && applied.isCurrent() && workCurrent(),
-        result
+        { ...result, startedTick: started }
       );
       if (!workCurrent()) return;
       if (ok && !saved && !applied.isCurrent()) {
@@ -10562,7 +10727,7 @@
     }
     // Request-start subscribers and native getters can revoke the prepared target.
     fixedDispatchCurrent(request, applied) {
-      return !this.settings.get().fixedHost || this.routes.fixedDispatchCurrent(request, applied);
+      return !this.settings.get().fixedHost && applied.decision.reason !== "slow-alternative" || this.routes.fixedDispatchCurrent(request, applied);
     }
     blocked(method, url, reason) {
       this.#stats.blocked++;
@@ -10668,6 +10833,13 @@
     noteNativeCall(request) {
       if (request && this.#lastMedia?.requestId === request.requestId)
         this.#lastMedia.nativeCalled = true;
+    }
+    noteDispatch(request, accepted) {
+      try {
+        if (accepted) this.routes.dispatchAccepted(request);
+        else this.routes.dispatchRejected(request);
+      } catch {
+      }
     }
     noteResponse(request, status) {
       if (request && this.#lastMedia?.requestId === request.requestId) {
@@ -10796,17 +10968,18 @@
       const wrapped = /* @__PURE__ */ __name(async function(input, init) {
         self.count("enteredFetch");
         let activeRequest = null;
-        const native = /* @__PURE__ */ __name(async (source, originalInit = true) => {
-          self.count("nativeCalled");
-          self.noteNativeCall(activeRequest);
-          const response2 = await Reflect.apply(
-            original,
-            this,
-            originalInit ? [source, init] : [source]
-          );
+        const observeResponse = /* @__PURE__ */ __name(async (pending2) => {
+          const response2 = await pending2;
           self.count("responseObserved");
           self.noteResponse(activeRequest, response2.status);
           return response2;
+        }, "observeResponse");
+        const native = /* @__PURE__ */ __name((source, originalInit = true) => {
+          self.count("nativeCalled");
+          self.noteNativeCall(activeRequest);
+          const pending2 = Reflect.apply(original, this, originalInit ? [source, init] : [source]);
+          if (activeRequest) self.noteDispatch(activeRequest, true);
+          return observeResponse(pending2);
         }, "native");
         if (self.settings.get().disabled) return await native(input);
         const sourceRequest = new Request(input, init);
@@ -10911,18 +11084,25 @@
           "fetch-consumer"
         );
         activeRequest = request;
-        self.routes.requestStarted(request);
-        let response;
-        const startedTick = self.tick();
-        if (!self.fixedDispatchCurrent(request, applied)) {
-          self.blocked(method, originalUrl, "host-lock");
+        let startedTick, pending;
+        try {
+          self.routes.requestStarted(request);
+          startedTick = self.tick();
+          if (!self.fixedDispatchCurrent(request, applied)) {
+            self.blocked(method, originalUrl, "host-lock");
+            throw new TypeError("BiliCDN blocked media request: host-lock");
+          }
+          pending = native(outbound, false);
+        } catch (error) {
+          self.noteDispatch(request, false);
           self.observeInBackground(
             self.observeFetch(request, applied, applied.url, null, startedAt, 0, 0, "abort")
           );
-          throw new TypeError("BiliCDN blocked media request: host-lock");
+          throw error;
         }
+        let response;
         try {
-          response = await native(outbound, false);
+          response = await pending;
         } catch (error) {
           const signal = sourceRequest.signal;
           const aborted = signal?.aborted === true || error instanceof DOMException && error.name === "AbortError";
@@ -11919,7 +12099,7 @@
         );
         const audioRange = rangeReaders && meta.async && meta.method === "GET" && !meta.headers.some(([key]) => key.toLowerCase() === "if-range") ? range : null;
         let nativeAccepted = false;
-        const perform = /* @__PURE__ */ __name(() => {
+        const dispatch = /* @__PURE__ */ __name(() => {
           if (!waiting(this, meta)) return;
           const { nativeReady, reopen } = createXhrPreparation(this, meta, waiting, {
             open: originalOpen,
@@ -12092,11 +12272,19 @@
             throw error2;
           }
           nativeAccepted = true;
+          if (meta.request) self.noteDispatch(meta.request, true);
           try {
             retry.accepted(this, meta);
             retry.register(this, meta);
           } catch {
             retry.cancel();
+          }
+        }, "dispatch");
+        const perform = /* @__PURE__ */ __name(() => {
+          try {
+            dispatch();
+          } finally {
+            if (meta.request && !nativeAccepted) self.noteDispatch(meta.request, false);
           }
         }, "perform");
         if (meta.async && !meta.playurl && meta.method === "GET" && self.routes.recognizesMedia(meta.originalUrl) && !self.settings.get().disabled && self.measurement.willGateStartup(meta.originalUrl)) {
@@ -12579,7 +12767,8 @@ h2,h3,p{margin:0}h2{font-size:21px;font-weight:600}h3{font-size:15px;font-weight
 .metric{padding:17px 18px;min-width:0}.number{display:flex;align-items:baseline;gap:6px;margin:7px 0}.value{font-size:30px;font-weight:500;letter-spacing:-.8px;font-variant-numeric:tabular-nums}.unit,.detail{font-size:12px;color:var(--muted)}
 .routes{display:grid;grid-template-columns:repeat(2,minmax(0,1fr))}.route{padding:18px;min-width:0}.route+.route{border-left:1px solid var(--line)}.route-host{font-size:16px;margin:9px 0;overflow-wrap:anywhere}
 .activity{padding:16px 18px;display:grid;gap:10px}.event{font-size:12px;color:var(--muted)}
-.activity h3,.detail,.supply{overflow-wrap:anywhere}.supply{font-weight:600;color:var(--blue)}.supply:empty{display:none}
+.activity .detail,.activity .event{white-space:pre-line}
+.activity h3,.detail,.event,.supply{overflow-wrap:anywhere}.supply{font-weight:600;color:var(--blue)}.supply:empty{display:none}
 .grid{display:grid;gap:8px}.row{display:flex;align-items:center;gap:16px;padding:15px 18px;border:1px solid var(--line);border-radius:10px;background:var(--surface);flex-wrap:wrap}
 .row label{flex:1;min-width:150px;overflow-wrap:anywhere}.row input{width:19px;height:19px;flex:none;accent-color:var(--blue);cursor:pointer}.row select{max-width:100%;min-width:0}.restriction{flex-basis:100%}.restriction:empty{display:none}
 .tools{padding:14px 18px}.tools summary{cursor:pointer;color:var(--muted);font-size:13px}.tools[open] summary{margin-bottom:14px}.tools .btn{margin:5px 8px 5px 0}.confirmation:empty{display:none}.confirmation{margin-top:12px;padding:14px;border:1px solid var(--line);border-radius:9px}
@@ -12690,7 +12879,7 @@ h2,h3,p{margin:0}h2{font-size:21px;font-weight:600}h3{font-size:15px;font-weight
   ), "recoveryReasonLabel");
   var measurementLabel = /* @__PURE__ */ __name((state, reason) => {
     const why = String(reason);
-    if (why.startsWith("candidate-")) return "正在測試 CDN 速度";
+    if (/^candidate-[123]$/.test(why)) return "測試中 " + why.at(-1) + " / 3";
     if (why.startsWith("http-")) return `測試網址收到 HTTP ${why.slice(5)}，沒有取得有效速度`;
     return plain(
       why,
@@ -12823,6 +13012,42 @@ h2,h3,p{margin:0}h2{font-size:21px;font-weight:600}h3{font-size:15px;font-weight
     return routes.insufficient ? "供片速度不足 · 目前已測節點均未達播放需求" : "";
   }
   __name(supplyNotice, "supplyNotice");
+  function stabilityNotice(model, grade) {
+    const { routes, settings, monitor } = model;
+    const state = routes.stability;
+    if (!state || settings.fixedHost || routes.connection || monitor.recoveryActive) return "";
+    const buffer = monitor.video.playableBufferSec;
+    const notes = [];
+    if (state.pressured)
+      notes.push(buffer < EMERGENCY_BUFFER_SEC ? "緩衝即將耗盡" : "可播緩衝持續下降");
+    if (state.emergencyUsed) notes.push("已使用緊急換站");
+    if (state.observing) notes.push(`新節點觀察中 · 有效傳輸 ${state.samples} / 2`);
+    if (state.cooldownSeconds > 0) notes.push(`換站冷卻剩餘 ${state.cooldownSeconds} 秒`);
+    if (!state.observing && !state.pressured && !routes.insufficient) {
+      if (grade === "marginal")
+        notes.push(
+          buffer >= STABLE_BUFFER_SEC ? "供片餘裕偏低 · 緩衝充足，繼續觀察" : "供片餘裕偏低 · 觀察緩衝變化"
+        );
+      else if (grade === "adequate" || grade === "ample") notes.push("維持目前節點");
+      else if (grade === "slow" || grade === "critical") notes.push("供片速度不足 · 觀察換站條件");
+    }
+    return notes.join(" · ");
+  }
+  __name(stabilityNotice, "stabilityNotice");
+  function measurementNotice(model, currentHost) {
+    const { measurement, routes, session, settings } = model;
+    const { state, reason, host } = measurement;
+    if (settings.disabled || session.disabled) return "腳本已停用";
+    if (state !== "running" || !/^(?:candidate-[123]|slow-candidate-[12])$/.test(reason))
+      return "主動量測 · " + measurementLabel(state, reason);
+    if (settings.fixedHost) return "嚴格固定，暫停測速";
+    if (routes.connection) return "等待網路恢復，暫停測速";
+    const latest = routes.latest.video;
+    const delivery = currentHost && routes.attribution === "confirmed" && latest?.outcome === "success" && latest.attributionStatus === "matched" && latest.generation === session.generation && latest.epoch === session.epoch && latest.representation === session.representation && latest.decisionId === routes.activePlan?.id && latest.targetHost === currentHost && latest.responseHost === currentHost ? "影片供片 · " + currentHost + "\n" : "";
+    const target = host && /^[a-z0-9.-]+\.[a-z]+$/i.test(host) ? " · " + host : "";
+    return delivery + "背景測速" + target + " · " + measurementLabel(state, reason);
+  }
+  __name(measurementNotice, "measurementNotice");
   function routePresentation(model) {
     const routes = model.routes, plan = routes.activePlan;
     const candidate = routes.currentCapacity;
@@ -12835,7 +13060,8 @@ h2,h3,p{margin:0}h2{font-size:21px;font-weight:600}h3{font-size:15px;font-weight
     const margin = safeMbps !== null && requiredMbps !== null ? safeMbps / requiredMbps : null;
     const ratio = positive3(margin) ? margin : null;
     const missing = model.settings.disabled ? "腳本已停用" : model.interception.hookState !== "installed" || !model.interception.fetchInstalled || !model.interception.xhrInstalled ? "請求攔截未完整" : !capacity ? routes.attribution === "awaiting-second-video-transfer" ? "等待第二筆影片資料" : routes.attribution === "awaiting-matched-video" ? "等待可辨識影片資料" : "尚未建立目前路線" : capacity.sampleStatus === "expired" ? "目前路線的速度樣本已過期" : "目前路線尚無有效速度樣本";
-    const grade = plain(capacityGrade(ratio), {
+    const level = capacityGrade(ratio);
+    const grade = plain(level, {
       ample: "充裕",
       adequate: "足速",
       marginal: "偏慢",
@@ -12844,7 +13070,11 @@ h2,h3,p{margin:0}h2{font-size:21px;font-weight:600}h3{font-size:15px;font-weight
       unknown: "未知"
     });
     return {
-      supply: supplyNotice(model),
+      supply: [
+        supplyNotice(model),
+        capacity && routes.attribution === "confirmed" ? stabilityNotice(model, historical ? "unknown" : level) : ""
+      ].filter(Boolean).join(" · "),
+      measurement: measurementNotice(model, capacity?.host),
       route: model.settings.disabled ? "網站自行選擇 CDN" : model.settings.fixedHost ? "嚴格固定 · " + model.settings.fixedHost : "自動 CDN · " + (plan?.host ?? model.session.affinity?.host ?? "尚未確認"),
       capacityConfidence: confidence,
       historical,
@@ -12930,13 +13160,15 @@ h2,h3,p{margin:0}h2{font-size:21px;font-weight:600}h3{font-size:15px;font-weight
     let summary = "";
     const sourceMode = settings.considerNativeSources ? "可參考 B 站原生來源" : "僅內建 CDN";
     const mode = settings.disabled ? "腳本已停用，網站自行選擇 CDN" : settings.fixedHost ? `嚴格固定 ${settings.fixedHost}（無法使用時等待）` : `自動挑選 CDN（${sourceMode}）`;
+    const display = overviewPresentation(model, now);
     const recovery = model.recovery, measurement = model.measurement;
     summary = `腳本：${settings.disabled ? "已停用" : "已啟用"}｜CDN：${mode}
 選定路線：${affinity}（實際請求見下方）
 播放：${monitorPlaybackLabel(monitor)}｜已緩衝約 ${monitor.video.playableBufferSec.toFixed(1)} 秒可播放內容｜${monitor.video.effectiveRate} 倍速
-播放器：${recoveryLabel(recovery.state)}｜測速：${measurementLabel(measurement.state, measurement.reason)}`;
+播放器：${recoveryLabel(recovery.state)}`;
     if (recovery.state === "failed" || recovery.state === "recovered-paused")
       summary += `｜${recoveryReasonLabel(recovery.reason)}`;
+    summary += "\n" + display.measurement;
     if (measurement.startup) {
       const startup = measurement.startup;
       summary += `
@@ -13004,7 +13236,6 @@ h2,h3,p{margin:0}h2{font-size:21px;font-weight:600}h3{font-size:15px;font-weight
     const routes = model.routes, latest = routes.latest;
     for (const row of routes.circuits) summary += `
 ${row.host}：${circuitPresentation(row)}`;
-    const display = overviewPresentation(model, now);
     if (display.supply) summary += "\n" + display.supply;
     const activePlan = routes.activePlan;
     if (activePlan?.host)
@@ -13143,7 +13374,7 @@ ${label}備用路線：${row.plannedHost}｜${stage}` + (row.responseHost ? `｜
       const start2 = model.measurement.startup;
       startup.textContent = "起播：" + (start2 ? startupLabel(start2.state, start2.reason, start2.result) + (start2.elapsedMs != null && Number.isFinite(start2.elapsedMs) ? " · " + Math.round(start2.elapsedMs) + " ms" : "") : "尚無起播量測");
       const range = model.measurement.range;
-      measurement.textContent = "主動量測 · " + measurementLabel(model.measurement.state, model.measurement.reason) + (range ? " · " + (range.mode === "middle" ? "中段" : "首段") + " · " + (range.sizeKnown ? "大小已驗證" : "大小未知") : "");
+      measurement.textContent = display.measurement + (range ? " · " + (range.mode === "middle" ? "中段" : "首段") + " · " + (range.sizeKnown ? "大小已驗證" : "大小未知") : "");
       retry.textContent = "提前重試：" + (!model.settings.earlyRetryEnabled ? "關閉" : model.earlyRetry ? plain(model.earlyRetry.state, {
         ...earlyRetryLabels,
         idle: "等待資格",
@@ -13323,7 +13554,7 @@ ${label}備用路線：${row.plannedHost}｜${stage}` + (row.responseHost ? `｜
       route.textContent = display.route;
       supply.textContent = display.supply;
       capacity.textContent = display.safeMbps === null ? display.speedHint : "安全吞吐 " + display.safeMbps.toFixed(2) + " Mbps · " + display.marginHint + (display.ratio === null ? "" : " · 需求餘裕 " + display.ratio.toFixed(2) + " 倍");
-      measurement.textContent = measurementLabel(model.measurement.state, model.measurement.reason);
+      measurement.textContent = display.measurement;
       if (!pending) mode.value = model.settings.fixedHost ?? "";
       native.refresh(model);
       for (const node of nodes) {
