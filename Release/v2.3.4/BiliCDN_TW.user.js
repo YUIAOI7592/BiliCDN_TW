@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Bilibili CDN 台灣優化
 // @namespace    BiliCDN_TW
-// @version      2.3.3
+// @version      2.3.4
 // @description  台灣 CDN 與播放整合：自動選路、香港節點、起播與健康量測、慢請求重試及三頁控制中心
 // @author       jiyunshi <chocosensei214@gmail.com>
 // @license      MIT
@@ -296,7 +296,6 @@
     "native-timeout-unavailable",
     "port-failure",
     "owner-changed",
-    "disabled-setting",
     "disabled",
     "route-mode",
     "hidden",
@@ -437,13 +436,6 @@
     const parsed = parseMediaUrl(value);
     return parsed ? `${parsed.url.pathname}?${parsed.url.searchParams.toString()}` : null;
   }, "mediaIdentity");
-  var isHttpDnsUrl = /* @__PURE__ */ __name((value, baseUrl2) => {
-    try {
-      return new URL(value, baseUrl2).hostname === "httpdns.bilivideo.com";
-    } catch {
-      return false;
-    }
-  }, "isHttpDnsUrl");
 
   // src-v2/adapters/transport/range-probe.ts
   var RangeProbeAdapter = class {
@@ -593,12 +585,7 @@
     ...HK_CATALOG_HOSTS
   ]);
   var TRUSTED_CATALOG_SET = new Set(TRUSTED_CATALOG);
-  var DEFAULT_UNAVAILABLE_HOSTS = /* @__PURE__ */ new Set([
-    "upos-sz-mirrorcosov.bilivideo.com",
-    "upos-sz-mirrorhwov.bilivideo.com",
-    "upos-sz-mirrorhw.bilivideo.com",
-    "upos-hz-mirroraliov.bilivideo.com"
-  ]);
+  var DEFAULT_UNAVAILABLE_HOSTS = /* @__PURE__ */ new Set();
   var isCatalogHost = /* @__PURE__ */ __name((host) => TRUSTED_CATALOG_SET.has(host.toLowerCase()), "isCatalogHost");
   var PLAYURL_PATH = /\/player\/.*playurl/i;
   var classifyPlayurlApi = /* @__PURE__ */ __name((value, baseUrl2) => {
@@ -1173,7 +1160,7 @@
       let routeSettings = this.settings.get();
       this.#stops.push(
         this.settings.subscribe((state) => {
-          if (!state.earlyRetryEnabled || state.disabled) this.earlyRetry?.cancel("settings");
+          if (state.disabled) this.earlyRetry?.cancel("settings");
           this.visibility.setEnabled(!state.disabled);
           if (sameMeasurementSettings(state, routeSettings)) return;
           const routeChanged = !sameRouteSettings(state, routeSettings);
@@ -1521,7 +1508,6 @@
       }
     }
     #unsafe(status) {
-      if (!status.enabled) return "disabled-setting";
       if (status.disabled) return "disabled";
       if (status.fixedHost) return "route-mode";
       if (!status.visible) return "hidden";
@@ -1963,20 +1949,7 @@
 
   // src-v2/state/settings-store.ts
   var SETTINGS_KEY = "bilicdn.v2.settings";
-  var BOOLEAN_DEFAULTS = Object.freeze({
-    disabled: false,
-    considerNativeSources: true,
-    earlyRetryEnabled: true,
-    blockWebRtc: true,
-    blockHttpDns: true
-  });
-  var booleanSettings = /* @__PURE__ */ __name((raw) => Object.fromEntries(
-    Object.entries(BOOLEAN_DEFAULTS).map(([key, fallback]) => {
-      const value = raw[key];
-      return [key, typeof value === "boolean" ? value : fallback];
-    })
-  ), "booleanSettings");
-  var SUPPRESSED_SETTINGS = ["earlyRetryEnabled", "considerNativeSources"];
+  var BOOLEAN_DEFAULTS = Object.freeze({ disabled: false, considerNativeSources: true });
   var defaultSettings = /* @__PURE__ */ __name((now) => Object.freeze({
     schema: 2,
     ...BOOLEAN_DEFAULTS,
@@ -1995,9 +1968,11 @@
       }
     }
     const fixedHost = typeof raw.fixedHost === "string" && isCatalogHost(raw.fixedHost) ? raw.fixedHost : null;
+    const { disabled, considerNativeSources } = raw;
     return Object.freeze({
       schema: 2,
-      ...booleanSettings(raw),
+      disabled: typeof disabled === "boolean" ? disabled : BOOLEAN_DEFAULTS.disabled,
+      considerNativeSources: typeof considerNativeSources === "boolean" ? considerNativeSources : BOOLEAN_DEFAULTS.considerNativeSources,
       fixedHost,
       catalogOverrides: Object.freeze(overrides),
       updatedAt: Number.isFinite(raw.updatedAt) ? Math.min(now + 5 * 6e4, Math.max(0, Number(raw.updatedAt))) : now
@@ -2017,28 +1992,21 @@
     static {
       __name(this, "SettingsStore");
     }
-    #pendingOff = {
-      earlyRetryEnabled: 0,
-      considerNativeSources: 0
-    };
+    #pendingNativeOff = 0;
     #state;
     #revision = 0;
     #listeners = /* @__PURE__ */ new Set();
     #stopRemote;
     get() {
-      if (!SUPPRESSED_SETTINGS.some((key) => this.#pendingOff[key] > 0)) return this.#state;
-      const suppressed = SUPPRESSED_SETTINGS.filter((key) => this.#pendingOff[key] > 0);
-      return Object.freeze({
-        ...this.#state,
-        ...Object.fromEntries(suppressed.map((key) => [key, false]))
-      });
+      if (!this.#pendingNativeOff) return this.#state;
+      return Object.freeze({ ...this.#state, considerNativeSources: false });
     }
-    #holdOff(keys) {
-      for (const key of keys) this.#pendingOff[key]++;
-      if (keys.length) this.#emit();
+    #holdNativeOff() {
+      this.#pendingNativeOff++;
+      this.#emit();
       return () => {
-        for (const key of keys) this.#pendingOff[key]--;
-        if (keys.length) this.#emit();
+        this.#pendingNativeOff--;
+        this.#emit();
       };
     }
     #readForWrite(now) {
@@ -2079,12 +2047,7 @@
       return () => this.#listeners.delete(listener);
     }
     async update(change) {
-      const releaseEarlyRetry = this.#holdOff(
-        change.earlyRetryEnabled === false ? ["earlyRetryEnabled"] : []
-      );
-      const releaseNative = this.#holdOff(
-        change.considerNativeSources === false ? ["considerNativeSources"] : []
-      );
+      const releaseNative = change.considerNativeSources === false ? this.#holdNativeOff() : null;
       try {
         return await this.storage.withLock("settings", () => {
           const current = this.#readForWrite();
@@ -2092,8 +2055,7 @@
           return this.#publishSaved(this.#save({ ...current, ...change }, current, now));
         });
       } finally {
-        releaseEarlyRetry();
-        releaseNative();
+        releaseNative?.();
       }
     }
     async setCatalogEnabled(host, enabled) {
@@ -2110,7 +2072,7 @@
       });
     }
     async reset() {
-      const release = this.#holdOff(["considerNativeSources", "earlyRetryEnabled"]);
+      const release = this.#holdNativeOff();
       try {
         const saved = await this.storage.withLock("settings", () => {
           const now = this.now(), current = this.#readForWrite(now);
@@ -4813,7 +4775,7 @@
       const plan = request.representation ? this.#plans.get(request.representation) : null;
       const preparedRetry = this.#retryPermits.applied()?.decision.id === request.decisionId;
       const currentOwner = !owned || this.#ownership.selection?.representation === request.representation && this.#ownership.selection.revision === owned.selectionRevision && (preparedRetry || plan?.id === request.decisionId && owned.routeRevision === this.#planRevisions.get(request.representation));
-      return currentOwner && !this.networkProtected("video") && settings.earlyRetryEnabled && !settings.disabled && !state.disabled && !settings.fixedHost && (!this.#ownership.selection || this.#ownership.selection.phase === "confirmed") && request.kind === "video" && request.routeType === "catalog-generated" && request.attributionStatus === "matched" && request.generation === state.generation && request.epoch === state.epoch && request.routePolicyRevision === this.#policyRevision && !!request.representation && state.representation === request.representation && request.authorityRevision === this.vault.identity(request.representation)?.authorityRevision;
+      return currentOwner && !this.networkProtected("video") && !settings.disabled && !state.disabled && !settings.fixedHost && (!this.#ownership.selection || this.#ownership.selection.phase === "confirmed") && request.kind === "video" && request.routeType === "catalog-generated" && request.attributionStatus === "matched" && request.generation === state.generation && request.epoch === state.epoch && request.routePolicyRevision === this.#policyRevision && !!request.representation && state.representation === request.representation && request.authorityRevision === this.vault.identity(request.representation)?.authorityRevision;
     }
     earlyRetryAlternatives(request, demand) {
       const context = this.#earlyRetryContext(request, demand);
@@ -8751,7 +8713,6 @@
         this.earlyRetry?.cancel("network-protected");
       else
         this.earlyRetry?.tick({
-          enabled: retrySettings.earlyRetryEnabled === true,
           disabled,
           catalogOnly: !retrySettings.considerNativeSources,
           fixedHost: !!retrySettings.fixedHost,
@@ -11213,15 +11174,6 @@
         if (self.settings.get().disabled) return await native(input);
         const sourceRequest = new Request(input, init);
         const originalUrl = sourceRequest.url;
-        if (self.settings.get().blockHttpDns && isHttpDnsUrl(originalUrl, location.href)) {
-          return new Response(
-            JSON.stringify({ code: -1, message: "HTTPDNS blocked by BiliCDN v2" }),
-            {
-              status: 503,
-              headers: { "content-type": "application/json; charset=utf-8" }
-            }
-          );
-        }
         const endpoint = classifyPlayurlApi(originalUrl, location.href);
         if (endpoint) self.noteApiEndpoint("fetch", endpoint);
         if (endpoint === "ogv-precheck") return await native(sourceRequest, false);
@@ -11860,7 +11812,7 @@
     #ready;
     #header;
     #enabled() {
-      return this.#capable && this.#ownsDescriptor() && !!this.routes && this.context.settings.get().earlyRetryEnabled === true && !this.context.settings.get().disabled;
+      return this.#capable && this.#ownsDescriptor() && !!this.routes && !this.context.settings.get().disabled;
     }
     #ownsDescriptor() {
       const current = Object.getOwnPropertyDescriptor(this.proto, "timeout");
@@ -12383,10 +12335,6 @@
                 ) : self.routes.inspectOriginal(meta.originalUrl);
                 applied = retry.select(this, meta, mediaRange) ?? applied;
                 if (applied.url) targetUrl = applied.url;
-              }
-              if (self.settings.get().blockHttpDns && isHttpDnsUrl(meta.originalUrl, location.href)) {
-                rejectLocal(this, meta);
-                return;
               }
               const reason = self.dispatchFailure({
                 generation: meta.generation,
@@ -12941,10 +12889,8 @@
     #unsubscribe = null;
     install() {
       if (this.#unsubscribe) return;
-      this.#apply(!this.settings.get().disabled && this.settings.get().blockWebRtc);
-      this.#unsubscribe = this.settings.subscribe(
-        (state) => this.#apply(!state.disabled && state.blockWebRtc)
-      );
+      this.#apply(!this.settings.get().disabled);
+      this.#unsubscribe = this.settings.subscribe((state) => this.#apply(!state.disabled));
     }
     dispose() {
       this.#unsubscribe?.();
@@ -12981,7 +12927,8 @@
       for (const [name, entry] of this.#original) {
         try {
           const current = Object.getOwnPropertyDescriptor(unsafeWindow, name);
-          if (current?.get !== entry.getter || current.set !== entry.setter) continue;
+          if (current?.get !== entry.getter || current.set !== entry.setter || current.enumerable !== (entry.descriptor?.enumerable ?? true) || !current.configurable)
+            continue;
           if (entry.descriptor) Object.defineProperty(unsafeWindow, name, entry.descriptor);
           else delete unsafeWindow[name];
         } catch {
@@ -13006,7 +12953,7 @@ h2,h3,p{margin:0}h2{font-size:21px;font-weight:600}h3{font-size:15px;font-weight
 .foot{display:flex;gap:9px;flex-wrap:wrap;padding:16px 28px;border-top:1px solid var(--line)}.foot:empty{display:none}
 .notice:empty{display:none}.notice{padding:10px 28px;color:light-dark(#b14242,#f59b9b)}
 .btn,select{font:inherit;color:var(--ink);background:var(--surface);border:1px solid var(--line);border-radius:8px;padding:9px 13px;cursor:pointer}
-.btn:disabled{opacity:.55;cursor:wait}.btn.danger{color:light-dark(#b14242,#f59b9b)}.power[aria-pressed=true]{color:var(--green)}
+.btn:disabled,.btn[aria-disabled=true]{opacity:.55;cursor:wait}.btn.danger{color:light-dark(#b14242,#f59b9b)}.power[aria-pressed=true]{color:var(--green)}
 :focus-visible{outline:2px solid var(--blue);outline-offset:3px}
 .hero{display:flex;align-items:center;justify-content:space-between;gap:12px}.playback{font-size:20px}.badge{font-size:12px;color:var(--muted);border:1px solid var(--line);padding:5px 10px;border-radius:8px}
 .metrics{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:12px}
@@ -13018,7 +12965,9 @@ h2,h3,p{margin:0}h2{font-size:21px;font-weight:600}h3{font-size:15px;font-weight
 .activity h3,.detail,.event,.supply{overflow-wrap:anywhere}.supply{white-space:pre-line;font-weight:600;color:var(--blue)}.supply:empty{display:none}
 .grid{display:grid;gap:8px}.row{display:flex;align-items:center;gap:16px;padding:15px 18px;border:1px solid var(--line);border-radius:10px;background:var(--surface);flex-wrap:wrap}
 .row label{flex:1;min-width:150px;overflow-wrap:anywhere}.row input{width:19px;height:19px;flex:none;accent-color:var(--blue);cursor:pointer}.row select{max-width:100%;min-width:0}.restriction{flex-basis:100%}.restriction:empty{display:none}
-.tools{padding:14px 18px}.tools summary{cursor:pointer;color:var(--muted);font-size:13px}.tools[open] summary{margin-bottom:14px}.tools .btn{margin:5px 8px 5px 0}.confirmation:empty{display:none}.confirmation{margin-top:12px;padding:14px;border:1px solid var(--line);border-radius:9px}
+.tool{padding:18px;display:grid;gap:8px}.tool .btn{justify-self:end;margin-top:4px}
+.confirmation:empty,.tool-status:empty{display:none}.confirmation{padding:16px;display:flex;gap:10px;flex-wrap:wrap;justify-content:flex-end;border:1px solid var(--line);border-radius:10px}
+.confirmation p{flex-basis:100%}.tool-status{font-size:13px}
 .summary{font-size:12px;white-space:pre-wrap;overflow-wrap:anywhere;color:var(--muted)}.status-details:empty{display:none}
 @media(max-width:560px){.backdrop{padding:8px}.head{padding:18px}.tabs{padding:0 18px;gap:8px}.body{padding:20px 18px}.metrics,.routes{grid-template-columns:1fr}.metric{display:grid;grid-template-columns:1fr 1fr;gap:6px;align-items:center}.metric .detail:last-child{grid-column:1/-1}.number{margin:0}.route+.route{border-left:0;border-top:1px solid var(--line)}.foot{padding:14px 18px}h2{font-size:19px}.brand{min-width:170px}.row select{width:100%}}
 `;
@@ -13470,7 +13419,7 @@ h2,h3,p{margin:0}h2{font-size:21px;font-weight:600}h3{font-size:15px;font-weight
     const retry = model.earlyRetry;
     if (retry)
       summary += `
-慢請求提前重試：${settings.earlyRetryEnabled ? "開啟" : "關閉"}｜${plain(retry.state, { ...earlyRetryLabels, idle: "尚未開始", suspended: "本分頁已停止提前重試" })}｜本分頁已嘗試 ${retry.attempts} 次`;
+慢請求提前重試：${plain(retry.state, { ...earlyRetryLabels, idle: "尚未開始", suspended: "本分頁已停止提前重試" })}｜本分頁已嘗試 ${retry.attempts} 次`;
     if (hook.lastApiEndpoint)
       summary += `
 播放入口：${plain(hook.lastApiEndpoint.kind, { playurl: "一般播放資料", "ogv-playview": "OGV 正片", "ogv-precheck": "OGV 片頭檢查（原文傳遞）" })}`;
@@ -13642,7 +13591,7 @@ ${label}備用路線：${row.plannedHost}｜${stage}` + (row.responseHost ? `｜
       startup.textContent = "起播：" + (start2 ? startupLabel(start2.state, start2.reason, start2.result) + (start2.elapsedMs != null && Number.isFinite(start2.elapsedMs) ? " · " + Math.round(start2.elapsedMs) + " ms" : "") : "尚無起播量測");
       const range = model.measurement.range;
       measurement.textContent = display.measurement + (range ? " · " + (range.mode === "middle" ? "中段" : "首段") + " · " + (range.sizeKnown ? "大小已驗證" : "大小未知") : "");
-      retry.textContent = "提前重試：" + (!model.settings.earlyRetryEnabled ? "關閉" : model.earlyRetry ? plain(model.earlyRetry.state, {
+      retry.textContent = "提前重試：" + (model.earlyRetry ? plain(model.earlyRetry.state, {
         ...earlyRetryLabels,
         idle: "等待資格",
         suspended: "本分頁已停止"
@@ -13651,6 +13600,94 @@ ${label}備用路線：${row.plannedHost}｜${stage}` + (row.responseHost ? `｜
     return { refresh };
   }
   __name(renderOverview, "renderOverview");
+
+  // src-v2/ui/maintenance-view.ts
+  function renderMaintenance(commands, frame, actions) {
+    const confirmation = document.createElement("div");
+    confirmation.className = "confirmation";
+    const status = document.createElement("p");
+    status.className = "tool-status";
+    status.setAttribute("role", "status");
+    const buttons = [];
+    let pending = false;
+    const setPending = /* @__PURE__ */ __name((busy) => {
+      pending = busy;
+      for (const button of buttons) button.setAttribute("aria-disabled", String(busy));
+    }, "setPending");
+    const resetDetail = "啟用腳本，恢復自動選路、允許原生來源並啟用全部內建 CDN。測速紀錄、黑名單與故障標記將保留。";
+    const tools = [
+      {
+        title: "清除測速紀錄、黑名單與故障標記",
+        detail: "清除已學習的速度與節點限制資料，保留目前使用者設定。",
+        label: "清除紀錄",
+        prompt: "確定清除測速紀錄、黑名單與故障標記？此操作無法復原。",
+        command: /* @__PURE__ */ __name(() => commands.clearLearning(), "command"),
+        success: "已清除測速紀錄、黑名單與故障標記。"
+      },
+      {
+        title: "還原預設設定",
+        detail: resetDetail,
+        label: "還原預設",
+        prompt: "確定還原預設設定？將" + resetDetail,
+        command: /* @__PURE__ */ __name(() => commands.resetSettings(), "command"),
+        success: "已還原預設設定，測速紀錄已保留。"
+      }
+    ];
+    for (const tool of tools) {
+      const card = document.createElement("section");
+      card.className = "panel tool";
+      const heading = document.createElement("h3");
+      heading.textContent = tool.title;
+      const description = document.createElement("p");
+      description.className = "detail";
+      description.textContent = tool.detail;
+      const button = createButton(tool.label, () => {
+        if (!actions.ownsView() || pending) return;
+        status.textContent = "";
+        const message = document.createElement("p");
+        message.id = "maintenance-prompt";
+        message.textContent = tool.prompt;
+        const cancel = createButton("取消", () => {
+          if (!actions.ownsView() || !cancel.isConnected) return;
+          confirmation.replaceChildren();
+          button.focus();
+        });
+        const confirm = createButton(
+          "確認執行",
+          async () => {
+            if (!actions.ownsView() || !confirm.isConnected || pending) return;
+            setPending(true);
+            confirmation.replaceChildren();
+            status.textContent = "執行中…";
+            button.focus();
+            if (!actions.ownsView()) return;
+            let result;
+            try {
+              await tool.command();
+              result = tool.success;
+            } catch {
+              result = tool.label + "未能完成，請稍後再試。";
+            }
+            if (!actions.ownsView()) return;
+            setPending(false);
+            status.textContent = result;
+            actions.refresh();
+          },
+          "danger"
+        );
+        cancel.setAttribute("aria-describedby", message.id);
+        confirm.setAttribute("aria-describedby", message.id);
+        confirmation.replaceChildren(message, cancel, confirm);
+        cancel.focus();
+      });
+      buttons.push(button);
+      card.append(heading, description, button);
+      frame.body.append(card);
+    }
+    frame.body.append(confirmation, status);
+    return null;
+  }
+  __name(renderMaintenance, "renderMaintenance");
 
   // src-v2/ui/setting-controls.ts
   function settingToggle(label, value, update, actions, model, detail = "") {
@@ -13683,79 +13720,6 @@ ${label}備用路線：${row.plannedHost}｜${stage}` + (row.responseHost ? `｜
     };
   }
   __name(settingToggle, "settingToggle");
-
-  // src-v2/ui/settings-view.ts
-  function renderSettings(commands, frame, actions, initialModel) {
-    const rows = document.createElement("div");
-    rows.className = "grid";
-    const toggles = [
-      [
-        "earlyRetryEnabled",
-        "慢請求提前重試",
-        "緩衝不足且替代路線證據充足時，讓網站提早重試。效用評估仍未達原定門檻。"
-      ],
-      ["blockWebRtc", "阻止網頁使用 WebRTC", "阻止網頁建立點對點連線。"],
-      ["blockHttpDns", "阻止網頁使用 HTTPDNS", "阻止網頁透過 HTTPDNS 另行尋找 CDN。"]
-    ].map(
-      ([key, label, detail]) => settingToggle(
-        label,
-        (m) => m.settings[key],
-        (value) => commands.updateSettings({ [key]: value }),
-        actions,
-        initialModel,
-        detail
-      )
-    );
-    rows.append(...toggles.map((t) => t.row));
-    const note = document.createElement("p");
-    note.className = "detail";
-    note.textContent = "影片格式交由 B 站設定。變更功能後，請以新的播放情境比較效果。";
-    const tools = document.createElement("details");
-    tools.className = "panel tools";
-    const title = document.createElement("summary");
-    title.textContent = "維護工具";
-    const confirm = document.createElement("div");
-    confirm.className = "confirmation";
-    const ask = /* @__PURE__ */ __name((message, command) => {
-      if (!actions.ownsView()) return;
-      const text3 = document.createElement("p");
-      text3.textContent = message;
-      confirm.replaceChildren(
-        text3,
-        createButton(
-          "確認執行",
-          () => {
-            if (!actions.ownsView()) return;
-            confirm.replaceChildren();
-            return actions.refreshAfter(command());
-          },
-          "danger"
-        ),
-        createButton("取消", () => confirm.replaceChildren())
-      );
-    }, "ask");
-    tools.append(
-      title,
-      createButton(
-        "清除測速紀錄、黑名單與故障標記",
-        () => ask("清除已學習的速度與限制資料？", () => commands.clearLearning()),
-        "danger"
-      ),
-      createButton(
-        "還原預設設定（不清除測速紀錄）",
-        () => ask("還原所有設定？三個功能開關與節點將使用新版預設。", () => commands.resetSettings()),
-        "danger"
-      ),
-      confirm
-    );
-    frame.body.append(rows, note, tools);
-    return {
-      refresh: /* @__PURE__ */ __name((model) => {
-        for (const toggle of toggles) toggle.refresh(model);
-      }, "refresh")
-    };
-  }
-  __name(renderSettings, "renderSettings");
 
   // src-v2/ui/cdn-view.ts
   function renderCdn(commands, frame, actions, initialModel) {
@@ -13972,7 +13936,7 @@ ${label}備用路線：${row.plannedHost}｜${stage}` + (row.responseHost ? `｜
       for (const [page, label] of [
         ["overview", "總覽"],
         ["cdn", "CDN"],
-        ["settings", "播放設定"]
+        ["maintenance", "維護工具"]
       ]) {
         const tab = createButton(label, () => {
           if (this.#open && this.#tabs[page] === tab) this.#navigate(page);
@@ -14017,7 +13981,7 @@ ${label}備用路線：${row.plannedHost}｜${stage}` + (row.responseHost ? `｜
       };
       const model = this.deps.model.snapshot();
       if (!this.#ownsView(version)) return;
-      this.#binding = page === "overview" ? renderOverview(this.#frame, actions, this.deps.now, model) : page === "cdn" ? renderCdn(this.deps.commands, this.#frame, actions, model) : renderSettings(this.deps.commands, this.#frame, actions, model);
+      this.#binding = page === "overview" ? renderOverview(this.#frame, actions, this.deps.now, model) : page === "cdn" ? renderCdn(this.deps.commands, this.#frame, actions, model) : renderMaintenance(this.deps.commands, this.#frame, actions);
       this.#refresh(model);
     }
     #refresh(model) {

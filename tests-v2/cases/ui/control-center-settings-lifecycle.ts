@@ -119,6 +119,12 @@ async function maintenance(t: TestContext) {
 
 test('V234 UI: confirmed reset preserves learning and restores all CDN defaults', async (t) => {
   const f = await maintenance(t)
+  f.storage.remote('bilicdn.v2.settings', {
+    ...f.settings.get(),
+    disabled: true,
+    updatedAt: f.clock.now() + 2,
+  })
+  assert.equal(f.settings.get().disabled, true)
   const evidence = f.deps.evidence.list()
   const restrictions = f.deps.restrictions.list()
   const reset = f.button('還原預設')
@@ -132,7 +138,7 @@ test('V234 UI: confirmed reset preserves learning and restores all CDN defaults'
   assert.equal(f.storage.tasks.length, 0)
   reset.emit('click')
   const confirm = f.button('確認執行')
-  assert.ok(f.doc.flatten().some((e) => e.textContent.includes('確定還原預設設定？')))
+  assert.ok(f.doc.flatten().some((e) => e.textContent.includes('確定還原預設設定？將啟用腳本')))
   assert.equal(f.storage.tasks.length, 0)
   confirm.emit('click')
   confirm.emit('click')
@@ -142,6 +148,7 @@ test('V234 UI: confirmed reset preserves learning and restores all CDN defaults'
   assert.ok(f.doc.flatten().some((e) => e.textContent === '已還原預設設定，測速紀錄已保留。'))
   assert.deepEqual(f.deps.evidence.list(), evidence)
   assert.deepEqual(f.deps.restrictions.list(), restrictions)
+  assert.equal(f.settings.get().disabled, false)
   assert.equal(f.settings.get().fixedHost, null)
   assert.equal(f.settings.get().considerNativeSources, true)
   assert.deepEqual(f.settings.get().catalogOverrides, {})
