@@ -294,6 +294,28 @@ test('V232 capacity: a reentrant acceptance owns the only switch despite stale c
   assert.equal(f.choose(), f.backup)
 })
 
+for (const accept of [true, false])
+  test(`V232 capacity: nested refusal restores the outer send accepted=${accept}`, async (t) => {
+    const f = await scenario(t)
+    await f.transfer(5)
+    await f.transfer(5)
+    await f.alternative(20)
+    const outer = prepare(f, f.url, 101, 'video', 'xhr-terminal')
+    const inner = prepare(f, f.url, 102, 'video', 'xhr-terminal')
+    assert.equal(inner.request.targetHost, f.backup)
+    assert.equal(f.routes.fixedDispatchCurrent(inner.request, inner.applied), true)
+    f.routes.dispatchRejected(inner.request)
+    assert.equal(f.routes.latestRequested('video')?.requestId, outer.request.requestId)
+    assert.equal(f.routes.fixedDispatchCurrent(outer.request, outer.applied), true)
+    if (accept) f.routes.dispatchAccepted(outer.request)
+    else f.routes.dispatchRejected(outer.request)
+    f.routes.dispatchAccepted(inner.request)
+    f.sample(14)
+    assert.equal(f.routes.latestRequested('video')?.targetHost, accept ? f.backup : f.current)
+    assert.equal(f.routes.snapshot().stability?.cooldownSeconds ?? 0, accept ? 29 : 0)
+    if (!accept) assert.equal(send(f, 103).request.targetHost, f.backup)
+  })
+
 test('V232 emergency: revoking playback before dispatch releases the emergency opportunity', async (t) => {
   const f = await switched(t)
   await slowAgain(f)

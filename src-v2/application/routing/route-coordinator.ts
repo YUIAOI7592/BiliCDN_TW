@@ -122,6 +122,7 @@ import {
 import { type RuntimeIdPort } from '../../platform/runtime-id-port.ts'
 
 interface CapacityProposal {
+  outer?: WeakMap<RequestContext, RequestContext>
   readonly decision: RouteDecision
   readonly previous: RouteDecision
   readonly owner: RequestContext
@@ -371,6 +372,14 @@ export class RouteCoordinator implements RouteCoordinatorPort {
       this.vault.identity(owner.representation) !== move.identity
     )
       return
+    // A nested send can reuse the provisional route. Refusing only that send
+    // must leave its still-running native caller free to accept or roll back.
+    const outer = move.outer?.get(owner)
+    if (outer) {
+      move.outer?.delete(owner)
+      this.#requested.set('video', outer)
+      return
+    }
     this.#moves.delete(move.decision.id)
     this.#plans.set(owner.representation, move.previous)
     this.#planRevisions.set(owner.representation, move.owner.routeRevision!)
@@ -445,6 +454,16 @@ export class RouteCoordinator implements RouteCoordinatorPort {
     if (stamped.kind === 'video') {
       // Reserve the target only during native dispatch. A synchronous rejection rolls it back.
       const move = stamped.decisionId && this.#moves.get(stamped.decisionId)
+      if (
+        move &&
+        current &&
+        current !== stamped &&
+        current.decisionId === move.decision.id &&
+        current.routeRevision === move.revision
+      ) {
+        move.outer ??= new WeakMap()
+        move.outer.set(stamped, current)
+      }
       if (
         move &&
         move.owner === this.#acceptedVideo &&
@@ -2322,7 +2341,11 @@ export class RouteCoordinator implements RouteCoordinatorPort {
     this.#connection.protect(identity, tick, this.#ownership.dispatchSequence, this.clock.now())
     if (identity.kind === 'video') {
       const pending = this.#requested.get('video')
-      if (pending?.decisionId && this.#moves.has(pending.decisionId)) this.dispatchRejected(pending)
+      const move = pending?.decisionId && this.#moves.get(pending.decisionId)
+      if (pending && move) {
+        delete move.outer
+        this.dispatchRejected(pending)
+      }
       this.#retryPermits.clear()
       this.#retryEvidence.reset()
       this.#pendingXhrTimeouts.clear()
