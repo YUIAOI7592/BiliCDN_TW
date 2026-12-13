@@ -35,6 +35,12 @@ v2.3.3 儲存庫完整報告 23,133 bytes 已逐位元組追加，原歷史前�
 
 未啟動瀏覽器、私人 Chrome 觀察或實際安裝驗收。合成請求由本機模型接收，不對外發送。未測量 HTTPDNS 放行對播放速度的淨影響，未增加測速預算。提前重試既有獨立效益評估仍為 FAIL，相關研究及低緩衝補驗保持暫緩。
 
+### v2.3.4 公開交付核對（2026-12-13）
+
+發布時遠端 main 與 `v2.3.4` 標籤同指 [40999c9](https://github.com/YUIAOI7592/BiliCDN_TW/commit/40999c9ab2b8ae2562ae5248fba314b945532bc4)。[正式 Release](https://github.com/YUIAOI7592/BiliCDN_TW/releases/tag/v2.3.4) 已列為 latest，唯一附件為 `BiliCDN_TW.user.js`。從[公開更新入口](https://github.com/YUIAOI7592/BiliCDN_TW/releases/latest/download/BiliCDN_TW.user.js)獨立下載，標頭版本 `2.3.4`，651,635 bytes，SHA-256 為 `40062cfb1629de6d8591894edc6ca9f64d88d3282cefef6a18ff8a4ebcacefec`，與 GitHub 附件摘要、本機正式腳本及暫存驗證建置一致。
+
+正式封裝前與五項成品登記後的 `npm run verify` 均退出 0，兩次通過的 2,578 個正式案例與 78 個成品案例名稱、順序及結果相同，152 條業務契約全部通過。公開封存完整還原檢查與 `git diff --check` 通過。此處確認公開交付，尚未執行安裝與播放驗收。
+
 <a name="v232-installed-auto"></a>
 
 [v2.3.2 公開交付與安裝查證](https://github.com/YUIAOI7592/BiliCDN_TW/blob/main/archive/retired/docs/TEST_REPORT_HISTORY.md#v232-installed-auto)

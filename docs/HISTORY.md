@@ -10,7 +10,7 @@
 
 ## 版本
 
-- [v2.3.4 內建節點預設與控制中心簡化（2026-12-13）](TEST_REPORT.md#驗收結論)。
+- [v2.3.4 內建節點預設與控制中心簡化（2026-12-13）](TEST_REPORT.md#驗收結論)及[公開交付核對](TEST_REPORT.md#v234-公開交付核對2026-12-13)。
 - [v2.3.3 影音分段傳輸可靠性改善與公開交付核對（2026-12-13）](../archive/retired/docs/TEST_REPORT_HISTORY.md#v233-完整正文保存2026-12-13)。
 - [v2.3.2 自動選路穩定性與防震盪（2026-12-13）](../archive/retired/docs/TEST_REPORT_HISTORY.md#v232-完整正文保存2026-12-13)。
 - [v2.3.2 公開交付與安裝查證（2026-12-13）](../archive/retired/docs/TEST_REPORT_HISTORY.md#v232-installed-auto)。
