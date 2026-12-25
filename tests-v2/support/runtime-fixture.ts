@@ -201,7 +201,7 @@ export function fixture(
   )
   runtime.install()
   lifecycle.start()
-  const commands = new ControlCommands(settings, restrictions, evidence, meta, routes)
+  const commands = new ControlCommands(settings, restrictions, evidence, meta)
   const transport = {
     snapshot: (): TransportSnapshot => ({
       enteredFetch: 0,

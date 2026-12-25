@@ -1,8 +1,4 @@
-import {
-  restorePositionMatches,
-  restorePositionMismatch,
-  restoreTransition,
-} from '../../domain/restore-policy.ts'
+import { restorePositionMatches, restorePositionMismatch } from '../../domain/restore-policy.ts'
 import type {
   RecoveryPlayerPort,
   RecoverySnapshot,
@@ -43,9 +39,10 @@ export interface RestorePlan {
   result: NonNullable<RecoverySnapshot['restoration']>['result']
 }
 
+const nextPhase = { position: 'rate', rate: 'play', play: 'progress', progress: null } as const
+
 export function advanceRestore(plan: RestorePlan, next: RestoreStep): boolean {
-  const transition = restoreTransition(plan.step.phase, 'verified')
-  if (transition.reason !== 'accepted' || transition.next !== next.phase) return false
+  if (nextPhase[plan.step.phase] !== next.phase) return false
   plan.step = next
   return true
 }

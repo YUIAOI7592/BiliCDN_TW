@@ -105,6 +105,10 @@ function dragFixture(
   })
   const sdk = {
     __core: () => state.core,
+    seek: (target: number) => {
+      video.currentTime = target
+      video.seeking = true
+    },
     reload: () => {
       state.reloads++
     },
@@ -188,8 +192,87 @@ function dragFixture(
     seeking(target)
     send(end, hit)
   }
-  return { clock, state, video, player, recovery, send, drag, seeking, volume: new Hit('volume') }
+  return {
+    clock,
+    state,
+    video,
+    player,
+    sdk,
+    recovery,
+    send,
+    drag,
+    seeking,
+    volume: new Hit('volume'),
+  }
 }
+
+for (const rate of [1, 2])
+  for (const source of ['controls', 'SDK'])
+    test(`V246 SeekRoute pairs the same pre-release ${source} target at ${rate}x`, (t) => {
+      const f = dragFixture(t)
+      f.video.playbackRate = rate
+      f.send('pointerdown')
+      if (source === 'SDK') f.sdk.seek(75)
+      else {
+        f.video.currentTime = 75
+        f.video.seeking = true
+        f.player.controls()
+      }
+      f.send('pointerup')
+      assert.equal(f.state.offers.length, 0)
+      f.clock.advance(5)
+      f.seeking(75)
+      f.video.addEventListener('seeking', () => f.state.wakes++)
+      f.clock.advance(100)
+      assert.equal(f.state.wakes, 1)
+      assert.equal(f.state.offers.length, 1)
+      assert.equal(f.state.route?.current(), true)
+      f.seeking(90)
+      assert.equal(f.state.offers.length, 1)
+      assert.equal(f.state.route, null)
+    })
+
+for (const when of ['during', 'after'])
+  test(`V246 SeekRoute rejects another SDK seek ${when} the initial frame read`, (t) => {
+    const f = dragFixture(t)
+    f.send('pointerdown')
+    if (when === 'during')
+      f.state.onFrameRead = () => {
+        f.state.onFrameRead = () => {}
+        f.sdk.seek(75)
+      }
+    f.seeking(75)
+    if (when === 'after') f.sdk.seek(75)
+    f.send('pointerup')
+    assert.equal(f.state.offers.length, 0)
+    f.video.addEventListener('seeking', () => f.state.wakes++)
+    f.clock.advance(100)
+    assert.equal(f.state.wakes, 1)
+  })
+
+for (const change of ['target', 'SDK', 'cancel', 'network', 'expiry', 'synthetic', 'reentry'])
+  test(`V246 SeekRoute rejects a pre-release target after ${change}`, (t) => {
+    const f = dragFixture(t)
+    f.send('pointerdown')
+    f.video.currentTime = 75
+    f.video.seeking = true
+    if (change === 'synthetic') f.video.dispatchEvent(new Event('seeking'))
+    else f.player.controls()
+    f.send(change === 'cancel' ? 'pointercancel' : 'pointerup')
+    if (change === 'network') f.state.networkRevision++
+    if (change === 'SDK') f.sdk.seek(75)
+    f.clock.advance(change === 'expiry' ? 100 : 5)
+    if (change === 'reentry')
+      f.state.onFrameRead = () => {
+        f.state.onFrameRead = () => {}
+        f.sdk.seek(75)
+      }
+    f.seeking(change === 'target' ? 90 : 75)
+    assert.equal(f.state.offers.length, 0)
+    f.video.addEventListener('seeking', () => f.state.wakes++)
+    f.clock.advance(100)
+    assert.equal(f.state.wakes, 1)
+  })
 
 for (const rate of [1, 2]) {
   test(`V241 SeekRoute busy release admits one early request without a wake at ${rate}x`, (t) => {

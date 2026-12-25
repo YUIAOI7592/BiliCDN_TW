@@ -966,7 +966,302 @@ async function standbyHealth(artifact: Artifact, sufficient: boolean) {
   })
 }
 
+async function playbackDeadline(artifact: Artifact, rate: number, interrupted: boolean) {
+  await onPage(async (page) => {
+    const { video, clock } = page
+    Object.assign(video, {
+      playbackRate: rate,
+      currentTime: 0,
+      frames: 1,
+      buffer: 0,
+      readyState: 2,
+    })
+    video.buffered.length = 0
+    await loadManifest(page, artifact)
+    await websiteRead(page, page.mediaUrl('video'))
+    video.seeking = false
+    assert.equal(
+      page.observations.find(
+        (row) => row.kind === 'dispatch' && row.media === 'video' && row.value === 'website',
+      )?.at,
+      100,
+    )
+    for (let second = 1; second <= 60; second++) {
+      if (interrupted && [1, 2, 10].includes(second)) {
+        video.currentTime += rate
+        video.frames += 30
+      }
+      await clock.advance(1000)
+    }
+    assert.deepEqual(
+      page.observations.filter((row) => row.kind === 'reload').map((row) => row.at),
+      [interrupted ? 15000 : 20000],
+    )
+  })
+}
+
+async function dragAcrossTick(artifact: Artifact, rate: number) {
+  await onPage(async (page) => {
+    const { clock, video } = page
+    const { pointer } = progressBar(page)
+    const { wire, read, probes } = await apiHistory(page, artifact, rate)
+    const before = probes()
+    await clock.advance(990 - (clock.relative() % 1000))
+    const at = clock.relative()
+    const events: boolean[] = []
+    video.addEventListener('seeking', (event) => events.push(event.isTrusted))
+    pointer('pointerdown')
+    video.buffered.length = 0
+    Object.assign(video, { readyState: 1, currentTime: 240, seeking: true })
+    await clock.advance(20)
+    pointer('pointerup')
+    await clock.advance(5)
+    video.dispatchEvent(new PageEvent('seeking', { trusted: true }))
+    await clock.advance(9)
+    await read(3, page.mediaUrl('video', alternative))
+    await clock.advance(100)
+    assert.deepEqual(wire.slice(4), [{ host: first, range: seekRange(3), at: at + 34 }])
+    assert.equal(probes(), before)
+    assert.deepEqual(events, [true])
+    assert.equal(video.currentTime, 240)
+    assert.equal(video.playbackRate, rate)
+  })
+}
+
+function dashReply(primary: string, backup?: string) {
+  const entry = {
+    id: 80,
+    codecid: 7,
+    codecs: 'avc1.640028',
+    height: 720,
+    bandwidth: 4_000_000,
+    base_url: primary,
+    backup_url: backup ? [backup] : [],
+  }
+  return Response.json({ code: 0, data: { dash: { video: [entry], audio: [] } } })
+}
+
+async function dashOutput(response: Response) {
+  type Row = { base_url: string; backup_url: string[] }
+  assert.equal(response.status, 200)
+  const result = (await response.json()) as {
+    code: number
+    data: { dash: { video: Row[]; audio: Row[] } }
+  }
+  assert.equal(result.code, 0)
+  return result.data.dash
+}
+
+async function pendingStartup(artifact: Artifact, seek: boolean) {
+  await onPage(async (page) => {
+    const { video, clock } = page
+    const sent: { at: number; range: string | null }[] = []
+    const probes: AbortSignal[] = []
+    const events: boolean[] = []
+    video.addEventListener('seeking', (event) => events.push(event.isTrusted))
+    video.seeking = true
+    const origin = page.mediaUrl('video', first)
+    const backup = page.mediaUrl('video', alternative)
+    const next = api.replace('100001', '100002')
+    page.remoteSettings({
+      considerNativeSources: seek,
+      fixedHost: null,
+      catalogOverrides: seek ? catalogOverrides([first, alternative]) : {},
+    })
+    page.fetchHandler = async (request) => {
+      if (request.url === api) return seek ? dashReply(origin, backup) : dashReply(backup)
+      if (request.url === next) return dashReply(origin.replaceAll('100001', '100002'))
+      if (!request.headers.has('x-site-segment')) {
+        probes.push(request.signal)
+        return new Promise<Response>((_, reject) =>
+          request.signal.addEventListener('abort', () => reject(request.signal.reason), {
+            once: true,
+          }),
+        )
+      }
+      sent.push({ at: clock.relative(), range: request.headers.get('Range') })
+      return new Response(null, { status: 204 })
+    }
+    page.start(artifact)
+    await clock.advance(0)
+    const fetch = page.window.fetch as typeof globalThis.fetch
+    await dashOutput(await fetch(api))
+    video.seeking = false
+    const segment = (range: string) =>
+      fetch(seek ? origin : backup, { headers: { Range: range, 'x-site-segment': '1' } })
+    const firstRead = segment('bytes=0-65535')
+    await clock.advance(100)
+    const count = probes.length
+    assert.ok(count > 0 && sent.length === 0)
+    if (seek) {
+      Object.assign(video, { seeking: true, currentTime: 230, readyState: 1, buffer: 0 })
+      video.dispatchEvent(new PageEvent('seeking', { trusted: true }))
+      const second = segment('bytes=65536-131071')
+      await clock.advance(3000)
+      assert.deepEqual(
+        (await Promise.all([firstRead, second])).map((r) => r.status),
+        [204, 204],
+      )
+      assert.deepEqual(sent, [
+        { at: 100, range: 'bytes=65536-131071' },
+        { at: 100, range: 'bytes=0-65535' },
+      ])
+      assert.deepEqual(events, [true])
+    } else {
+      await Promise.all([
+        assert.rejects(firstRead, /blocked stale media request/),
+        fetch(next)
+          .then(dashOutput)
+          .then(() => clock.advance(3000)),
+      ])
+      assert.deepEqual(sent, [])
+    }
+    assert.equal(probes.length, count)
+    assert.ok(probes.every((signal) => signal.aborted))
+  })
+}
+
+async function rejectedConnection(artifact: Artifact) {
+  await onPage(async (page) => {
+    const { clock, video } = page
+    const url = page.mediaUrl('video', first)
+    page.manualXhr = true
+    video.seeking = true
+    const probes: { host: string; at: number }[] = []
+    page.remoteSettings({ considerNativeSources: false, fixedHost: null })
+    page.fetchHandler = async (request) => {
+      if (request.url === api) return dashReply(url)
+      probes.push({ host: new URL(request.url).hostname, at: clock.relative() })
+      return new Response(null, { status: 503 })
+    }
+    page.start(artifact)
+    await clock.advance(0)
+    const fetch = page.window.fetch as typeof globalThis.fetch
+    await dashOutput(await fetch(api))
+    for (const status of [403, 0, 0]) {
+      const xhr = page.xhr()
+      xhr.open('GET', url)
+      xhr.setRequestHeader('Range', 'bytes=0-65535')
+      xhr.send()
+      await clock.advance(20)
+      if (status) xhr.complete('', status)
+      else xhr.fail()
+      await clock.advance(20)
+    }
+    video.seeking = false
+    video.buffer = 0
+    await clock.advance(62000)
+    const hosts = page.wire.map((row) => new URL(row.url).hostname)
+    assert.equal(new Set(hosts).size, 3)
+    assert.deepEqual(
+      probes.map((row) => row.at),
+      [3000, 6000, 11000, 21000, 41000, 61000],
+    )
+    assert.ok(probes.every((row) => row.host !== hosts[0]))
+  })
+}
+
+async function opaqueBackup(artifact: Artifact, fixed: boolean) {
+  await onPage(async (page) => {
+    page.video.seeking = true
+    page.remoteSettings({ considerNativeSources: false, fixedHost: fixed ? first : null })
+    page.fetchHandler = async () =>
+      dashReply(
+        'https://upos-hz-mirrorakam.akamaized.net/opaque/fixture',
+        page.mediaUrl('video', alternative),
+      )
+    page.start(artifact)
+    await page.clock.advance(0)
+    const fetch = page.window.fetch as typeof globalThis.fetch
+    const row = (await dashOutput(await fetch(api))).video[0]!
+    assert.equal(row.base_url, page.mediaUrl('video', first))
+    if (fixed) assert.deepEqual(row.backup_url, [])
+  })
+}
+
+async function separatedAudio(artifact: Artifact, variant: 'dolby' | 'flac') {
+  await onPage(async (page) => {
+    page.video.seeking = true
+    const src = page.mediaUrl('audio', alternative)
+    const audio = (url: string) => ({
+      id: 30280,
+      bandwidth: 192000,
+      base_url: url,
+      backup_url: [],
+      codecs: 'mp4a.40.2',
+      mime_type: 'audio/mp4',
+    })
+    const sent: { url: string; range: string | null }[] = []
+    let revision = 0
+    page.remoteSettings({ considerNativeSources: false, fixedHost: null })
+    page.fetchHandler = async (request) => {
+      if (request.url === api) {
+        const other = ++revision === 1 ? src : src + '?revision=2'
+        return Response.json({
+          code: 0,
+          data: { dash: { video: [], audio: [audio(src)], [variant]: { audio: audio(other) } } },
+        })
+      }
+      sent.push({ url: request.url, range: request.headers.get('Range') })
+      return new Response(null, { status: 204 })
+    }
+    page.start(artifact)
+    await page.clock.advance(0)
+    const fetch = page.window.fetch as typeof globalThis.fetch
+    const read = async () => (await dashOutput(await fetch(api))).audio[0]!
+    await read()
+    await read()
+    const row = await read()
+    const backup = row.backup_url[0]
+    assert.ok(backup && backup !== row.base_url)
+    await fetch(backup, { headers: { Range: 'bytes=0-65535' } })
+    assert.deepEqual(sent, [{ url: backup, range: 'bytes=0-65535' }])
+  })
+}
+
 export const v240Cases: readonly ArtifactCase[] = [
+  ...[1, 2].flatMap((rate): ArtifactCase[] => [
+    {
+      name: 'V246 cold startup respects its four-second deadline at ' + rate + 'x',
+      run: (artifact) => playbackDeadline(artifact, rate, false),
+    },
+    {
+      name: 'V246 brief progress keeps one stall reload at ' + rate + 'x',
+      run: (artifact) => playbackDeadline(artifact, rate, true),
+    },
+    {
+      name: 'V246 a drag across a monitor tick retains the faster route at ' + rate + 'x',
+      run: (artifact) => dragAcrossTick(artifact, rate),
+    },
+  ]),
+  {
+    name: 'V246 seeking releases both website reads without an extra wake',
+    run: (artifact) => pendingStartup(artifact, true),
+  },
+  {
+    name: 'V246 switching CID retires the waiting Catalog request',
+    run: (artifact) => pendingStartup(artifact, false),
+  },
+  {
+    name: 'V246 a rejected station permits bounded connection checks elsewhere',
+    run: rejectedConnection,
+  },
+  {
+    name: 'V246 a trusted backup supplies the Catalog source',
+    run: (artifact) => opaqueBackup(artifact, false),
+  },
+  {
+    name: 'V246 a trusted backup supplies only the fixed station',
+    run: (artifact) => opaqueBackup(artifact, true),
+  },
+  {
+    name: 'V246 Dolby separation allows an unambiguous backup again',
+    run: (artifact) => separatedAudio(artifact, 'dolby'),
+  },
+  {
+    name: 'V246 FLAC separation allows an unambiguous backup again',
+    run: (artifact) => separatedAudio(artifact, 'flac'),
+  },
   {
     name: 'V244 common history informs the first MPD dispatch before any playback tick',
     run: immediateHistory,

@@ -427,6 +427,118 @@ async function fixture(
 const blockedUrl = 'https://upos-sz-mirrorcosov.bilivideo.com/live-bvc/test/blocked.m4s'
 const ordinaryUrl = 'https://example.invalid/synthetic-control'
 
+for (const variant of ['dolby', 'flac'] as const) {
+  test(`V246 Vault: refreshed audio backup recovers after ${variant} stops sharing it`, async (t) => {
+    const f = await fixture(t, false)
+    const source = originalUrl.replace('30080', '30280')
+    const audio = (url: string) => ({
+      id: 30280,
+      bandwidth: 192000,
+      base_url: url,
+      backup_url: [] as string[],
+    })
+    const ingest = (sequence: number, variantUrl: string, ordinary = source) => {
+      const row = audio(ordinary)
+      const dash = { audio: [row], [variant]: { audio: audio(variantUrl) } }
+      const result = f.playurl.transform({ code: 0, data: { dash } }, 'trusted-api', undefined, {
+        contentId: '1000',
+        requestSequence: sequence,
+      })
+      assert.equal(result.accepted, true)
+      return row
+    }
+    const shared = ingest(1, source)
+    const backup = shared.backup_url[0]!
+    assert.ok(backup)
+    assert.equal(f.vault.match(backup).status, 'ambiguous')
+    const replacement = source + '&revision=2'
+    ingest(2, replacement)
+    const owner = f.vault.match(backup).context
+    assert.ok(owner)
+    assert.equal(f.vault.outputRole(owner.representation, backup), null)
+    const fresh = ingest(3, replacement)
+    assert.equal(fresh.backup_url[0], backup)
+    assert.equal(f.vault.match(backup).context, owner)
+    assert.equal(f.vault.outputRole(owner.representation, backup)?.role, 'backup')
+    assert.equal(f.vault.exactEntry(owner, backup), null)
+    await f.fakeWindow.fetch(backup, { headers: { Range: 'bytes=0-65535' } })
+    assert.deepEqual(f.fetchCalls, [backup])
+    ingest(4, source)
+    assert.equal(f.vault.match(backup).status, 'ambiguous')
+    assert.equal(f.vault.outputRole(owner.representation, backup), null)
+    ingest(5, replacement, source + '&revision=3')
+    assert.equal(f.vault.wasPlayerOutput(backup), false)
+  })
+}
+
+for (const mode of ['catalog', 'native', 'restricted', 'disabled'] as const) {
+  test(`V246 Fetch: content change during startup respects ${mode}`, async (t) => {
+    const probes = startupProbe()
+    const f = await fixture(t, mode !== 'catalog', false, undefined, undefined, probes.probe)
+    assert.ok(f.measurement instanceof MeasurementController)
+    const before = f.session.get()
+    const pending = f.fakeWindow.fetch(originalUrl)
+    assert.equal(f.measurement.snapshot().startup?.state, 'running')
+    assert.equal(f.fetchCalls.length, 0)
+    const next = payload(originalUrl.replaceAll('1000', '2000'))
+    assert.equal(f.playurl.transform(next, 'trusted-api').accepted, true)
+    assert.equal(f.session.get().generation, before.generation)
+    assert.notEqual(f.session.get().epoch, before.epoch)
+    if (mode === 'restricted')
+      await f.restrictions.add({
+        host: new URL(originalUrl).hostname,
+        type: 'black',
+        kind: 'all',
+        reason: 'user',
+        expireAt: f.now() + 60_000,
+      })
+    if (mode === 'disabled') await f.settings.update({ disabled: true })
+    f.measurement.reset()
+    probes.complete()
+    if (mode === 'catalog' || mode === 'restricted') {
+      await assert.rejects(pending, /blocked .*media request/)
+      assert.equal(f.fetchCalls.length, 0)
+    } else {
+      await pending
+      assert.deepEqual(f.fetchCalls, [originalUrl])
+    }
+    assert.equal(f.transport.snapshot().lastMediaRequest, null)
+    assert.equal(f.clock!.pendingCount, 0)
+  })
+}
+
+for (const kind of ['ordinary', 'playurl'] as const) {
+  test(`V246 XHR: ${kind} completion skips media headers and retains accounting`, async (t) => {
+    const f = await fixture(t, false)
+    const xhr = new f.NativeXhr()
+    let reads = 0
+    xhr.getResponseHeader = () => {
+      reads++
+      return null
+    }
+    xhr.open('GET', kind === 'playurl' ? apiUrl : ordinaryUrl)
+    xhr.send()
+    assert.equal(getEventListeners(xhr, 'progress').length, 0)
+    xhr.complete()
+    assert.equal(reads, 0)
+    assert.equal(xhr.nativeSends, 1)
+    assert.equal(f.transport.snapshot().responseObserved, 1)
+    assert.equal(f.transport.snapshot().lastMediaRequest, null)
+    assert.equal(getEventListeners(xhr, 'progress').length, 0)
+    if (kind === 'playurl') {
+      assert.equal(JSON.parse(xhr.responseText).code, 0)
+      assert.equal(f.transport.snapshot().lastPlayurl?.accepted, true)
+    } else assert.equal(xhr.responseText, xhr.raw)
+    xhr.open('GET', originalUrl)
+    xhr.send()
+    assert.equal(getEventListeners(xhr, 'progress').length, 1)
+    xhr.complete()
+    assert.equal(reads, 2)
+    assert.equal(f.transport.snapshot().responseObserved, 2)
+    assert.ok(f.transport.snapshot().lastMediaRequest?.responseObserved)
+  })
+}
+
 for (const mode of ['native', 'catalog', 'fixed'] as const) {
   for (const transport of ['Fetch', 'XHR'] as const) {
     test(`V234 HTTPDNS ${transport} dispatches once without media authorization or learning (${mode})`, async (t) => {

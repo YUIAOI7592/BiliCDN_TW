@@ -11,11 +11,7 @@ import {
 } from '../../domain/route-model.ts'
 import { type VaultCandidates } from '../../state/vault-contracts.ts'
 import { type StartupCandidate } from './route-contracts.ts'
-import {
-  type RoutingEvidenceReader,
-  type RoutingPolicyReader,
-  type RoutingVaultReader,
-} from './routing-ports.ts'
+import { type RoutingEvidenceReader, type RoutingPolicyReader } from './routing-ports.ts'
 export interface StartupAssemblyInput {
   readonly clock: Clock
   readonly evidence: RoutingEvidenceReader
@@ -48,8 +44,7 @@ export function* startupCandidates(input: StartupAssemblyInput): Generator<Start
       return null
     const checked = parseMediaUrl(candidateUrl)
     if (!checked || checked.kind !== 'normal' || checked.host !== host) return null
-    const key = mediaIdentity(candidateUrl)
-    if (key && policy.incompatible(candidateUrl, host)) return null
+    if (policy.incompatible(candidateUrl, host)) return null
     const prior = evidence.get(host, context.kind)
     const metrics = evidenceMetrics(prior, clock.now())
     const cachedSafeMbps =
@@ -57,11 +52,14 @@ export function* startupCandidates(input: StartupAssemblyInput): Generator<Start
     return { host, type, url: candidateUrl, original, cachedSafeMbps, context }
   }
   if (!policy.isCatalogOnly()) {
+    const originalOnly = policy.hostLocked(mediaIdentity(source))
+    if (originalOnly && parsed.url.href !== policy.vault.rootUrl(context.representation)) return
     const original = add(parsed.host, 'root-original', parsed.url.href, true)
     if (original) {
       yield original
       candidates.push(original)
     }
+    if (originalOnly) return
     const native = policy.vault.candidates(
       context.representation,
       policy.unlockedNative(context.representation),
@@ -96,16 +94,26 @@ export function selectionCandidates(
   context: RouteIdentity,
   root: string,
   routes: VaultCandidates,
-  vault: RoutingVaultReader,
-  catalogOnly: () => boolean,
-  incompatible: (url: string, host: string) => boolean,
+  policy: RoutingPolicyReader,
 ): RouteCandidate[] {
+  const { vault } = policy
+  if (policy.hostLocked(mediaIdentity(root))) {
+    // Vault candidates can start with a backup when the original host is invalid.
+    const primary = routes.root
+    if (
+      !primary?.handle ||
+      vault.resolve(primary.handle, context) !== root ||
+      policy.incompatible(root, primary.host)
+    )
+      return []
+    return [primary]
+  }
   const catalog = catalogCandidates(context.kind).filter(
     (candidate) =>
       !vault.isInvalid(context.representation, candidate.host) &&
-      !incompatible(root, candidate.host),
+      !policy.incompatible(root, candidate.host),
   )
-  return catalogOnly()
+  return policy.isCatalogOnly()
     ? catalog
     : [...(routes.root ? [routes.root] : []), ...routes.native, ...catalog]
 }

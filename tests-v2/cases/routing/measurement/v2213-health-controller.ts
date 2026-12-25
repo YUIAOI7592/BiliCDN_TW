@@ -124,6 +124,37 @@ test('V231 measurement: a buffer read withdrawing the selected route prevents th
   assert.equal(f.clock.pendingCount, 0)
 })
 
+for (const sent of [0, 1])
+  test(`V246 health: losing the launch buffer after ${sent} sends stops this round without charging the next host`, async (t) => {
+    const f = await createPriorityRound(t)
+    await f.evidence.clear()
+    f.routes.slowChallengeNeeded = () => true
+    const reserved: string[] = []
+    const commit = f.routes.commitChallenge.bind(f.routes)
+    f.routes.commitChallenge = (...args) => {
+      const candidate = commit(...args)
+      if (candidate) reserved.push(candidate.decision.host!)
+      return candidate
+    }
+    const controller = f.controller()
+    controller.tick({
+      ...slowStatus(f.status, 12.001),
+      playbackCurrent: (min) => !(f.clock.pendingCount && min === 12 && f.calls.length === sent),
+    })
+    await nextTurn()
+    assert.equal(f.calls.length, sent)
+    assert.equal(controller.snapshot().state, 'cancelled')
+    assert.equal(f.clock.pendingCount, 0)
+    assert.equal(f.meta.get().lastChallengeAt, sent ? f.clock.now() : 0)
+    assert.equal(reserved.length, sent + 1)
+    const host = reserved.at(-1)!
+    const other = new Set(TRUSTED_CATALOG.filter((item) => item !== host))
+    assert.equal(
+      f.routes.proposeChallenge(f.status.representation!, false, other)?.candidate.host,
+      host,
+    )
+  })
+
 test('V231 measurement: slow playback uses at most two shared candidates and consumes health cooldown', async (t) => {
   const f = await createPriorityRound(t)
   f.routes.slowChallengeNeeded = () => true
@@ -421,10 +452,134 @@ for (const phase of ['before-lock', 'after-lock', 'after-first'] as const)
     controller.tick(f.status)
     await nextTurn()
     assert.equal(f.calls.length, phase === 'after-first' ? 1 : 0)
-    assert.equal(f.meta.get().lastChallengeAt, phase === 'before-lock' ? 0 : f.clock.now())
-    assert.equal(f.meta.get().catalogCursor, phase === 'before-lock' ? 0 : 1)
+    assert.equal(f.meta.get().lastChallengeAt, phase === 'after-first' ? f.clock.now() : 0)
+    assert.equal(f.meta.get().catalogCursor, phase === 'after-first' ? 1 : 0)
+    if (phase === 'after-lock')
+      assert.equal(
+        (storage.values.get(MEASUREMENT_META_KEY) as { revalidationClaims: unknown[] })
+          .revalidationClaims.length,
+        1,
+      )
     assert.equal(f.clock.pendingCount, 0)
   })
+
+test('V246 health: an unsent ordinary attempt is immediately eligible again', async (t) => {
+  const storage = new HealthInterleavingStorage()
+  const f = await createPriorityRound(t, storage)
+  await f.evidence.clear()
+  const rep = f.status.representation!
+  const first = f.routes.proposeChallenge(rep, false)!
+  const excluded = new Set(TRUSTED_CATALOG.filter((host) => host !== first.candidate.host))
+  let visible = true
+  storage.afterMeasurementLock = () => {
+    visible = false
+    delete storage.afterMeasurementLock
+  }
+  const controller = f.controller(undefined, f.meta, () => visible)
+  controller.tick(f.status)
+  await nextTurn()
+  assert.equal(f.calls.length, 0)
+  assert.deepEqual(f.meta.get(), { lastChallengeAt: 0, catalogCursor: 0 })
+  assert.equal(controller.snapshot().reason, 'hidden')
+  assert.equal(
+    f.routes.proposeChallenge(rep, false, excluded)?.candidate.host,
+    first.candidate.host,
+  )
+  visible = true
+  controller.tick(f.status)
+  await nextTurn()
+  assert.equal(f.calls[0], first.candidate.host)
+  assert.equal(f.meta.get().lastChallengeAt, f.clock.now())
+  assert.equal(f.routes.proposeChallenge(rep, false, excluded), null)
+})
+
+for (const changed of ['generation', 'cursor', 'time'] as const)
+  test(`V246 health: cancelling before dispatch preserves another tab's ${changed}`, async (t) => {
+    const storage = new HealthInterleavingStorage()
+    const f = await createPriorityRound(t, storage)
+    let visible = true
+    storage.afterMeasurementLock = () => {
+      delete storage.afterMeasurementLock
+      visible = false
+      const key = MEASUREMENT_META_KEY
+      if (changed === 'generation')
+        storage.values.set(key, {
+          ...(storage.values.get(key) as object),
+          coordinationGeneration: 'another',
+        })
+      else if (changed === 'cursor') f.meta.update({ catalogCursor: 7 })
+      else f.meta.update({ lastChallengeAt: f.clock.now() - 1 })
+    }
+    f.controller(undefined, f.meta, () => visible).tick(f.status)
+    await nextTurn()
+    assert.equal(f.calls.length, 0)
+    assert.deepEqual(f.meta.get(), {
+      lastChallengeAt: f.clock.now() - Number(changed === 'time'),
+      catalogCursor: changed === 'cursor' ? 7 : 1,
+    })
+  })
+
+for (const fault of ['before lock', 'after write', 'after reset'])
+  test(`V246 health: an unsent refund failure ${fault} respects its owner and cooldown`, async (t) => {
+    const storage = new HealthInterleavingStorage()
+    const f = await createPriorityRound(t, storage)
+    await f.evidence.clear()
+    let visible = true
+    const controller = f.controller(undefined, f.meta, () => visible)
+    storage.afterMeasurementLock = () => {
+      visible = false
+      delete storage.afterMeasurementLock
+      const fail = () => {
+        if (fault === 'after reset') controller.reset()
+        throw Error('controlled refund failure')
+      }
+      if (fault === 'before lock') storage.beforeMeasurementLock = fail
+      else storage.afterMeasurementLock = fail
+    }
+    controller.tick(f.status)
+    await nextTurn()
+    assert.equal(f.calls.length, 0)
+    assert.equal(f.meta.get().lastChallengeAt, fault === 'before lock' ? f.clock.now() : 0)
+    assert.equal(
+      controller.snapshot().reason,
+      fault === 'after reset' ? 'generation' : 'measurement-error',
+    )
+    delete storage.beforeMeasurementLock
+    delete storage.afterMeasurementLock
+    visible = true
+    if (fault !== 'after reset') {
+      f.clock.advance(599999)
+      controller.tick(f.status)
+      await nextTurn()
+      assert.equal(f.calls.length, 0)
+      f.clock.advance(1)
+    }
+    controller.tick(f.status)
+    await nextTurn()
+    assert.ok(f.calls.length > 0)
+  })
+
+test('V246 health: shared cooldown skips the lock and observes a remote clear', async (t) => {
+  const storage = new HealthInterleavingStorage()
+  const f = await createPriorityRound(t, storage)
+  let locks = 0
+  storage.beforeMeasurementLock = () => locks++
+  f.meta.update({ lastChallengeAt: f.clock.now() })
+  const controller = f.controller()
+  for (let i = 0; i < 30; i++) {
+    controller.tick(f.status)
+    await nextTurn()
+    f.clock.advance(1000)
+  }
+  assert.equal(f.calls.length, 0)
+  assert.equal(controller.snapshot().reason, 'cross-tab-cooldown')
+  assert.ok(locks <= 1)
+  await f.meta.clear()
+  controller.tick(f.status)
+  await nextTurn()
+  assert.ok(f.calls.length > 0)
+  assert.ok(locks > 0)
+})
 
 async function createHealthSourceRenewal(t: TestContext, catalogFirst = false) {
   const scope = testScope(t),

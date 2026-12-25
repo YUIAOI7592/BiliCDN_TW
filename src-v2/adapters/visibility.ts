@@ -14,7 +14,6 @@ export class VisibilityAdapter {
   install(): void {
     if (this.#deactivate) return
     const hidden = Object.getOwnPropertyDescriptor(Document.prototype, 'hidden')
-    Object.getOwnPropertyDescriptor(Document.prototype, 'visibilityState')
     this.#nativeHidden = () => {
       try {
         return hidden?.get

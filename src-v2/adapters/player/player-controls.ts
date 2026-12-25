@@ -32,13 +32,15 @@ export interface PlayerControlEnvironment {
   readonly captureSeekStart?: () => SeekRouteWindow | null
 }
 interface ProgressDrag {
+  // undefined until the first seeking event, null when it did not qualify.
   start?: {
     window: SeekRouteWindow
     position: number
     rate: number
     frames: number
     playback: number
-  }
+    revision: number
+  } | null
   readonly seekRevision: number
   readonly routeCore: unknown
   readonly pointerId: number
@@ -106,6 +108,7 @@ export class PlayerControlObserver {
   #wakeEvent: Event | null = null
   #released: {
     drag: ProgressDrag
+    goal: PendingGoal | null
     pointer: number
     window: SeekRouteWindow
     rate: number
@@ -590,23 +593,39 @@ export class PlayerControlObserver {
         this.#seek.pointerRevision++
         if (event.type !== 'pointerup' || !drag.routeCore) return
         if (drag.start) return this.#offerSeekRoute(drag)
+        if (drag.start === null) return
         // Document capture can precede the site's pointerup handler and native seeking.
+        const pointer = this.#seek.pointerRevision,
+          user = this.#userRevision,
+          playback = this.#playbackRevision
         const window = this.environment.captureSeekStart?.()
-        if (window && drag.seekRevision === this.#seek.revision) {
-          this.#released = {
-            drag,
-            window,
-            pointer: this.#seek.pointerRevision,
-            rate: video.playbackRate,
-            user: this.#userRevision,
-          }
-        }
+        if (!window) return
+        // An SDK seek or controls() may already have observed this exact drag target.
+        const rate = video.playbackRate,
+          goal = video.seeking ? this.#seek.goal : null
+        if (
+          (drag.seekRevision !== this.#seek.revision &&
+            (!goal ||
+              drag.seekRevision + 1 !== this.#seek.revision ||
+              this.#seek.targetSec !== goal.position)) ||
+          pointer !== this.#seek.pointerRevision ||
+          user !== this.#userRevision ||
+          playback !== this.#playbackRevision
+        )
+          return
+        this.#released = { drag, goal, window, pointer, rate, user }
       }
     }
     this.#inputs.pointerRelease(release)
   }
 
-  #startSeekRoute(drag: ProgressDrag, position: number, window: SeekRouteWindow): void {
+  #startSeekRoute(
+    drag: ProgressDrag,
+    position: number,
+    window: SeekRouteWindow,
+    revision: number,
+  ): void {
+    if (revision === drag.seekRevision) return
     const video = drag.video
     try {
       const playback = this.#playbackRevision
@@ -625,7 +644,7 @@ export class PlayerControlObserver {
         playback !== this.#playbackRevision
       )
         return
-      drag.start = { window, position, rate, frames, playback }
+      drag.start = { window, position, rate, frames, playback, revision }
     } catch {
       // A missing media reading leaves the site's seek untouched.
     }
@@ -646,13 +665,11 @@ export class PlayerControlObserver {
       goal.video !== drag.video ||
       !Number.isFinite(drag.position) ||
       goal.position === drag.position ||
-      this.#seek.revision === drag.seekRevision ||
+      start.revision !== this.#seek.revision ||
       this.#seek.targetSec !== goal.position
     )
       return
     const pointer = this.#seek.pointerRevision,
-      revision = this.#seek.revision,
-      playback = this.#playbackRevision,
       video = drag.video
     const owned = () =>
       this.#seek.goal === goal &&
@@ -660,8 +677,8 @@ export class PlayerControlObserver {
       this.#seek.pending === null &&
       !this.#seek.internalDepth &&
       pointer === this.#seek.pointerRevision &&
-      revision === this.#seek.revision &&
-      playback === this.#playbackRevision &&
+      start.revision === this.#seek.revision &&
+      start.playback === this.#playbackRevision &&
       goal.userRevision === this.#userRevision
     try {
       const { rate, frames } = start
@@ -807,7 +824,7 @@ export class PlayerControlObserver {
       const released = this.#released
       this.#invalidatePlayback()
       const drag = this.#seek.drag
-      if (drag) delete drag.start
+      if (drag) drag.start = null
       const start =
         event.isTrusted && (drag?.routeCore || released)
           ? this.environment.captureSeekStart?.()
@@ -820,6 +837,7 @@ export class PlayerControlObserver {
       )
         this.#seek.revision++
       this.#seek.targetSec = position
+      const revision = this.#seek.revision
       this.#confirmKeyboardSeek()
       this.#pointerGoal(video)
       const goal = this.#seek.goal
@@ -841,12 +859,10 @@ export class PlayerControlObserver {
       )
         return
       if (drag?.routeCore && this.#seek.drag === drag) {
-        this.#startSeekRoute(drag, position, start)
+        this.#startSeekRoute(drag, position, start, revision)
       } else if (
         released &&
         !this.#seek.drag &&
-        released.pointer === this.#seek.pointerRevision &&
-        released.user === this.#userRevision &&
         released.rate === video.playbackRate &&
         start.at >= released.window.at &&
         start.at - released.window.at < 100 &&
@@ -857,9 +873,17 @@ export class PlayerControlObserver {
         released.drag.position !== position
       ) {
         if (!released.window.route()) return
-        this.#startSeekRoute(released.drag, position, start)
-        if (!released.drag.start) return
-        this.#setGoal(video, position)
+        this.#startSeekRoute(released.drag, position, start, revision)
+        if (
+          !released.drag.start ||
+          revision !== this.#seek.revision ||
+          released.pointer !== this.#seek.pointerRevision ||
+          released.user !== this.#userRevision ||
+          (released.goal &&
+            (released.goal !== this.#seek.goal || released.goal.position !== position))
+        )
+          return
+        if (!released.goal) this.#setGoal(video, position)
         this.#offerSeekRoute(released.drag)
       }
     })

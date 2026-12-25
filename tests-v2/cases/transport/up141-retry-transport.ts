@@ -32,9 +32,10 @@ async function routeFixture(
       ttfbMs: number
     }[]
   } = {},
+  existing?: ReturnType<typeof fixture> & { scope: ReturnType<typeof testScope> },
 ) {
-  const scope = testScope(t),
-    f = fixture(scope)
+  const scope = existing?.scope ?? testScope(t),
+    f = existing ?? fixture(scope)
   await f.settings.update({ considerNativeSources: native })
   const state = f.session.get(),
     original = media('retry', 'video.m4s')
@@ -485,6 +486,80 @@ async function xhrFixture(
     fetches,
   }
 }
+
+for (const change of ['epoch', 'generation'] as const)
+  test(`V246 XHR: an older ${change} cannot claim the live retry for the same bytes`, async (t) => {
+    const f = await xhrFixture(t)
+    await f.settings.update({ considerNativeSources: true })
+    const stale = new f.NativeXhr()
+    stale.open('GET', f.original)
+    stale.setRequestHeader('Range', 'Bytes=0-399999')
+    const current = change === 'epoch' ? f.session.beginEpoch() : f.session.beginGeneration()
+    f.vault.reset(current.generation, current.epoch)
+    f.routes.resetEpoch()
+    await routeFixture(t, { native: true }, f)
+    const xhr = f.open()
+    const retry = new f.NativeXhr()
+    xhr.addEventListener('timeout', () => {
+      stale.send()
+      retry.open('GET', f.original)
+      retry.setRequestHeader('Range', 'Bytes=0-399999')
+      retry.send()
+    })
+    const permit = await f.arm(xhr)
+    await Promise.resolve()
+    assert.equal(stale.nativeSends, 1)
+    assert.equal(stale.url, f.original)
+    assert.deepEqual(stale.headers, [['Range', 'Bytes=0-399999']])
+    assert.equal(retry.nativeSends, 1)
+    assert.equal(new URL(retry.url).hostname, alternative)
+    assert.equal(f.transport.state(permit), 'dispatched')
+    retry.complete()
+    stale.complete()
+    assert.equal(f.transport.state(permit), 'succeeded')
+  })
+
+test('V246 XHR: mixed-case byte units retain the exact retry interval', async (t) => {
+  const f = await xhrFixture(t)
+  const xhr = f.open('Bytes=0-399999')
+  xhr.contentRange = 'BYTES 0-399999/1000000'
+  const retry = new f.NativeXhr()
+  xhr.addEventListener('timeout', () => {
+    retry.open('GET', f.original)
+    retry.setRequestHeader('Range', 'BYTES=0-399999')
+    retry.send()
+  })
+  const permit = await f.arm(xhr)
+  await Promise.resolve()
+  assert.equal(f.transport.state(permit), 'dispatched')
+  assert.equal(new URL(retry.url).hostname, alternative)
+  assert.deepEqual(retry.headers, [['Range', 'BYTES=0-399999']])
+  retry.complete()
+  assert.equal(f.transport.state(permit), 'succeeded')
+})
+
+test('V246 XHR: mixed-case retry cannot claim a shifted interval of equal length', async (t) => {
+  const f = await xhrFixture(t)
+  const xhr = f.open('BYTES=0-399999')
+  const retry = new f.NativeXhr()
+  xhr.addEventListener('timeout', () => {
+    retry.open('GET', f.original)
+    retry.setRequestHeader('Range', 'Bytes=1-400000')
+    retry.send()
+  })
+  const permit = await f.arm(xhr)
+  await Promise.resolve()
+  assert.equal(f.transport.state(permit), 'timedout')
+  assert.equal(retry.nativeSends, 1)
+  assert.notEqual(new URL(retry.url).hostname, alternative)
+  assert.deepEqual(retry.headers, [['Range', 'Bytes=1-400000']])
+  retry.contentRange = 'Bytes 1-400000/1000000'
+  retry.complete()
+  assert.deepEqual(
+    f.transport.observations(permit).map((entry) => entry.state),
+    ['timedout'],
+  )
+})
 
 test('UP141-RETRY native timeout hands matching website retry to alternative only after native send', async (t) => {
   const f = await xhrFixture(t),

@@ -158,12 +158,12 @@ export class FetchHookAdapter {
         } else self.measurement.noteUnpreflighted('no-safe-startup-candidate')
       }
       if (self.settings.get().disabled) return await native(sourceRequest, false)
-      if (!self.session.isGeneration(generation)) {
+      if (!self.session.isGeneration(generation) || self.session.get().epoch !== epoch) {
         if (self.routes.isCatalogOnly()) {
           self.blocked(method, originalUrl, 'catalog-unavailable')
           throw new TypeError('BiliCDN blocked stale media request: catalog-unavailable')
         }
-        // Never apply an old route plan after SPA, but still enforce current host restrictions.
+        // Navigation and same-page content changes both retire the startup plan.
         const original = self.routes.inspectOriginal(originalUrl)
         if (original.decision.action === 'block' || !original.url) {
           self.blocked(method, originalUrl, original.decision.reason)

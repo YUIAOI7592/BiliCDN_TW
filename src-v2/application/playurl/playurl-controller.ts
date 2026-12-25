@@ -204,6 +204,7 @@ export class PlayurlController implements PlayurlControllerPort {
                     'trusted-api',
                     true,
                     rewriteItem,
+                    valid,
                   )
                 else rewriteItem(item, '', [])
               }
@@ -271,7 +272,7 @@ export class PlayurlController implements PlayurlControllerPort {
             item.height,
           )
           if (existing) {
-            this.#sanitizeKnownItem(item, existing, kind, 'trusted-api', false, rewriteItem)
+            this.#sanitizeKnownItem(item, existing, kind, 'trusted-api', false, rewriteItem, valid)
             return
           }
         }
@@ -297,7 +298,11 @@ export class PlayurlController implements PlayurlControllerPort {
           if (rep && kind === 'video') manifest?.add(rep)
           if (rep && source !== 'trusted-api' && this.vault.source(rep) === 'trusted-api') {
             if (source === 'page-hint' && catalogOnly)
-              this.#sanitizeKnownItem(item, rep, kind, 'page-hint', false, rewriteItem)
+              this.#sanitizeKnownItem(item, rep, kind, 'page-hint', false, rewriteItem, valid)
+            return
+          }
+          if (rep && source === 'trusted-api' && catalogOnly) {
+            this.#sanitizeKnownItem(item, rep, kind, source, true, rewriteItem, valid)
             return
           }
           if (source !== 'player-mpd') {
@@ -313,7 +318,7 @@ export class PlayurlController implements PlayurlControllerPort {
         if (rep && kind === 'video') manifest?.add(rep)
         if (rep && source !== 'trusted-api' && this.vault.source(rep) === 'trusted-api') {
           if (source === 'page-hint' && catalogOnly)
-            this.#sanitizeKnownItem(item, rep, kind, 'page-hint', false, rewriteItem)
+            this.#sanitizeKnownItem(item, rep, kind, 'page-hint', false, rewriteItem, valid)
           return
         }
         if (!rep) {
@@ -471,8 +476,16 @@ export class PlayurlController implements PlayurlControllerPort {
     source: 'trusted-api' | 'page-hint',
     recordOutput: boolean,
     rewriteItem: WriteOutput,
+    valid: () => boolean,
   ): void {
-    const original = this.vault.rootUrl(representation)
+    // Re-reading a rewritten object must use the same authorized Catalog
+    // source, even if the first admitted URL was an ineligible backup.
+    let original: string | null
+    if (this.routes.isCatalogOnly()) {
+      const identity = this.vault.identity(representation)
+      const handle = this.vault.catalogSourceHandle(representation)
+      original = handle && identity ? this.vault.resolve(handle, identity) : null
+    } else original = this.vault.rootUrl(representation)
     if (!original) {
       rewriteItem(item, '', [])
       return
@@ -488,6 +501,7 @@ export class PlayurlController implements PlayurlControllerPort {
           : 'startup'
         : 'output-preview',
     )
+    if (!valid()) return
     const output = this.routes.playerOutput(
       representation,
       original,

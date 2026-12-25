@@ -96,30 +96,30 @@ export function normalPlayerOutput(
   original: string,
   decision: RouteDecision,
   originals: readonly string[],
-  stream: string | null,
   policy: RoutingPolicyReader,
   allowed: OutputEligibility,
-  hostLocked: (stream: string) => boolean,
   materialize: () => string | null,
 ): PlayerOutputUrls | null {
-  const lockedOriginal = stream && hostLocked(stream) ? policy.vault.rootUrl(representation) : null
-  const primary = lockedOriginal && allowed(lockedOriginal) ? lockedOriginal : materialize()
+  if (policy.hostLocked(mediaIdentity(original))) {
+    const primary = policy.vault.rootUrl(representation)
+    const host = primary && parseMediaUrl(primary)?.host
+    return primary && host && allowed(primary) && !policy.incompatible(primary, host)
+      ? { primary, backups: [] }
+      : null
+  }
+  const primary = materialize()
   if (!primary || !allowed(primary)) return null
-  const locked = mediaIdentity(original)
-  const generated =
-    locked && hostLocked(locked)
-      ? []
-      : decision.ranking
-          .filter(
-            (row) =>
-              row.eligible &&
-              row.candidate.type === 'catalog-generated' &&
-              !policy.incompatible(original, row.candidate.host),
-          )
-          .flatMap((row) => {
-            const url = replaceUrlHost(original, row.candidate.host)
-            return url && allowed(url) ? [url] : []
-          })
+  const generated = decision.ranking
+    .filter(
+      (row) =>
+        row.eligible &&
+        row.candidate.type === 'catalog-generated' &&
+        !policy.incompatible(original, row.candidate.host),
+    )
+    .flatMap((row) => {
+      const url = replaceUrlHost(original, row.candidate.host)
+      return url && allowed(url) ? [url] : []
+    })
   const primaryHost = parseMediaUrl(primary)?.host
   const urls = [...new Set([...originals, ...generated])].filter((url) => url !== primary)
   const sufficient = measuredSufficientHosts(decision)
@@ -127,8 +127,6 @@ export function normalPlayerOutput(
     const host = parseMediaUrl(url)?.host ?? ''
     return { index, host, allowed: allowed(url), meetsHeadroom: sufficient.has(host) }
   })
-  const backups = backupOutputPlan(primaryHost ?? null, candidates, !!lockedOriginal).map(
-    (index) => urls[index]!,
-  )
+  const backups = backupOutputPlan(primaryHost ?? null, candidates).map((index) => urls[index]!)
   return { primary, backups }
 }

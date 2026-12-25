@@ -333,19 +333,18 @@ export class XhrHookAdapter {
                 strictManaged)
             ) {
               if (!meta.applied) self.count('mediaRecognized')
-              applied =
-                !stale && meta.method === 'GET'
-                  ? self.routes.apply(
-                      meta.originalUrl,
-                      null,
-                      undefined,
-                      false,
-                      range?.length ?? null,
-                      'xhr-terminal',
-                      mediaRange,
-                    )
-                  : self.routes.inspectOriginal(meta.originalUrl)
-              applied = retry.select(this, meta, mediaRange) ?? applied
+              if (sameContent && meta.method === 'GET') {
+                applied = self.routes.apply(
+                  meta.originalUrl,
+                  null,
+                  undefined,
+                  false,
+                  range?.length ?? null,
+                  'xhr-terminal',
+                  mediaRange,
+                )
+                if (range) applied = retry.select(this, meta, range, mediaRange !== null) ?? applied
+              } else applied = self.routes.inspectOriginal(meta.originalUrl)
               if (applied.url) targetUrl = applied.url
             }
             const reason = self.dispatchFailure({
@@ -376,8 +375,8 @@ export class XhrHookAdapter {
           nativeAccepted = true
           return
         }
-        meta.startedAt = self.now()
         if (meta.applied) {
+          meta.startedAt = self.now()
           meta.request = self.request(
             meta.applied,
             meta.originalUrl,
@@ -422,7 +421,7 @@ export class XhrHookAdapter {
             if (terminalCurrent(event)) settle('abort', undefined, false, event)
           }
         originalAdd.call(this, 'readystatechange', noteHeaders)
-        originalAdd.call(this, 'progress', progress as EventListener)
+        if (meta.request) originalAdd.call(this, 'progress', progress as EventListener)
         originalAdd.call(this, 'load', load)
         originalAdd.call(this, 'error', error)
         meta.onTimeout = timeout
@@ -435,13 +434,13 @@ export class XhrHookAdapter {
           delete meta.onRangeHeaders
           retry.cleanup(this, meta)
           originalRemove.call(this, 'readystatechange', noteHeaders)
-          originalRemove.call(this, 'progress', progress as EventListener)
+          if (meta.request) originalRemove.call(this, 'progress', progress as EventListener)
           originalRemove.call(this, 'load', load)
           originalRemove.call(this, 'error', error)
           originalRemove.call(this, 'timeout', timeout, true)
           originalRemove.call(this, 'abort', abort)
         }
-        meta.startedTick = self.tick()
+        if (meta.request) meta.startedTick = self.tick()
         const currentTarget =
           !meta.request || !meta.applied || self.fixedDispatchCurrent(meta.request, meta.applied)
         // A synchronous open during the last policy read owns the replacement send.
@@ -492,7 +491,7 @@ export class XhrHookAdapter {
         if (meta.request) self.noteDispatch(meta.request, true)
         try {
           retry.accepted(this, meta)
-          retry.register(this, meta)
+          if (meta.request && range) retry.register(this, meta, range)
         } catch {
           // A successful native send is final even when optional bookkeeping fails.
           retry.cancel()

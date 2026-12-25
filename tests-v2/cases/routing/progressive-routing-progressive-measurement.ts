@@ -511,6 +511,9 @@ async function checkFixedCatalogChangeCancelsAPendingStartupProbe6(t: TestContex
   assert.strictEqual(base.measurementResets, 1, 'fixed Catalog change requests measurement reset')
   assert.strictEqual(base.recoveryResets, 1, 'fixed Catalog change requests recovery reset')
   await base.settings.update({ catalogOverrides: { [TRUSTED_CATALOG[0]]: false } })
+  assert.equal(base.measurementResets, 1, 'an unrelated station cannot cancel fixed playback')
+  assert.equal(base.recoveryResets, 1)
+  await base.settings.setCatalogEnabled(TRUSTED_CATALOG[4], false)
   assert.strictEqual(
     base.measurementResets,
     2,

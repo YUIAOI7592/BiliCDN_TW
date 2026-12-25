@@ -43,7 +43,6 @@ export class PlayerMonitor implements MonitorPort {
   #stallTicks = 0
   #awaitingConnection = false
   #lastRecoveryAt = 0
-  #seekGraceUntil = 0
   #manifestTick = 0
   #manifestReady = false
   #startupRescue:
@@ -110,7 +109,6 @@ export class PlayerMonitor implements MonitorPort {
     this.#stallTicks = 0
     this.#awaitingConnection = false
     this.#lastRecoveryAt = 0
-    this.#seekGraceUntil = 0
     this.#manifestTick = 0
     this.#manifestReady = false
     this.#startupRescue = { phase: 'available' }
@@ -244,7 +242,7 @@ export class PlayerMonitor implements MonitorPort {
       progressObservation: this.#observation,
       playableBufferSec: video.playableBufferSec,
       visible,
-      seeking: video.seeking || controls.dragging || now < this.#seekGraceUntil,
+      seeking: video.seeking || controls.dragging,
       recovering: this.recovery.isRecovering(),
       disabled,
       playbackCurrent: (minimumBufferSec) => {
@@ -344,9 +342,12 @@ export class PlayerMonitor implements MonitorPort {
     progress: boolean,
     waitForNetwork: boolean,
   ): { readonly active: boolean; readonly ownedReload: boolean } {
+    // If playback relapses while confirming natural progress, prepare from the
+    // new position. The episode keeps its original deadline and fallback quota.
     if (
-      waitForNetwork &&
       this.#stall?.action === 'armed' &&
+      (waitForNetwork ||
+        (this.#observation === 'stalled' && this.#stall.progress.phase !== 'stalled')) &&
       this.#stall.reloadCount === this.recovery.snapshot().reloadCount
     ) {
       this.recovery.cancelStall(this.#stall.id)
@@ -384,6 +385,7 @@ export class PlayerMonitor implements MonitorPort {
       !video.ended &&
       !video.mediaError &&
       !controls.dragging
+    if (active && progress && this.#stall) this.#stall.targetSec = video.currentTime
     if (!active) this.#endStall()
     else if (this.#observation === 'progress') {
       if (this.#stall) {
@@ -412,8 +414,15 @@ export class PlayerMonitor implements MonitorPort {
         this.#observeStall(video, controls, now, false)
     }
     if (!disabled && !recoveryTicked) this.recovery.tick(video)
-    if (this.#stall?.action === 'armed' && !this.recovery.isRecovering())
-      this.#stall.action = 'spent'
+    if (this.#stall?.action === 'armed' && !this.recovery.isRecovering()) {
+      const result = this.recovery.snapshot()
+      this.#stall.action =
+        recoveryTicked &&
+        result.state === 'recovered' &&
+        result.reloadCount === this.#stall.reloadCount
+          ? 'waiting'
+          : 'spent'
+    }
     return { active, ownedReload }
   }
 
@@ -489,8 +498,7 @@ export class PlayerMonitor implements MonitorPort {
       !video.ended &&
       !video.mediaError &&
       video.playableBufferSec < 1 &&
-      !this.recovery.isRecovering() &&
-      now >= this.#seekGraceUntil
+      !this.recovery.isRecovering()
     ) {
       const requested = this.routes.latestRequested('video')
       if (
@@ -526,6 +534,7 @@ export class PlayerMonitor implements MonitorPort {
           this.#demand(video),
           requested.targetHost,
           this.measurement.startupFallbackHosts?.() ?? [],
+          'cold-start-fallback',
         )
         this.#startupRescueState = fallback ? 'fallback-submitted' : 'no-alternative'
         if (fallback) {

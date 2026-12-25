@@ -102,14 +102,14 @@ export class SettingsStore implements SettingsPort {
     return revision === this.#revision ? this.#publish(current) : this.#state
   }
 
-  #publishSaved(saved: { next: SettingsState; revision: number }): SettingsState {
-    return saved.revision === this.#revision ? this.#publish(saved.next) : this.#reconcile()
+  #publishSaved(saved: { next: SettingsState; revision: number }, notify = true): SettingsState {
+    return saved.revision === this.#revision ? this.#publish(saved.next, notify) : this.#reconcile()
   }
 
-  #publish(next: SettingsState): SettingsState {
+  #publish(next: SettingsState, notify = true): SettingsState {
     this.#revision++
     this.#state = next
-    this.#emit()
+    if (notify) this.#emit()
     return next
   }
 
@@ -154,8 +154,8 @@ export class SettingsStore implements SettingsPort {
           current = this.#readForWrite(now)
         return this.#save(defaultSettings(now), current, now)
       })
-      // Reset publishes after lock completion, unlike the update commands.
-      return this.#publishSaved(saved)
+      // Releasing the hold publishes the committed defaults as one effective policy.
+      return this.#publishSaved(saved, false)
     } finally {
       release()
     }

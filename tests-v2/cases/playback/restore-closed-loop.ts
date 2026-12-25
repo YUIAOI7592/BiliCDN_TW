@@ -3,6 +3,33 @@ import assert from 'node:assert/strict'
 import { rescuePlayerFixture } from '../../support/rescue-player.ts'
 import { deferred } from '../../support/deferred.ts'
 import { sustainedPlayback, type RescueProgressSample } from '../../support/rescue-acceptance.ts'
+import {
+  advanceRestore,
+  type RestorePlan,
+} from '../../../src-v2/application/playback/recovery-restore.ts'
+
+test('V246 restore: only consecutive verified steps advance the actual plan', () => {
+  const attempt = { kind: 'rate' as const, proof: {} }
+  const command = { attempt: null, positionAttempt: null, positionBaseline: null, issuedAt: 0 }
+  const steps: RestorePlan['step'][] = [
+    { phase: 'position', ...command },
+    { phase: 'rate', ...command },
+    { phase: 'play', attempt, issuedAt: 1 },
+    { phase: 'progress', attempt, issuedAt: 1, progress: { positionSec: 1, at: 2, restoredAt: 1 } },
+  ]
+  for (const [i, step] of steps.entries())
+    for (const [j, next] of steps.entries()) {
+      const plan: RestorePlan = {
+        targetSec: 1,
+        step,
+        nativeUsed: { position: false, rate: false },
+        channel: 'none',
+        result: 'pending',
+      }
+      assert.equal(advanceRestore(plan, next), j === i + 1)
+      assert.equal(plan.step, j === i + 1 ? next : step)
+    }
+})
 
 function fixture(
   t: TestContext,
@@ -98,6 +125,47 @@ function fixture(
 }
 
 for (const rate of [1, 2]) {
+  test(`V246 delayed SDK play waits for real progress at ${rate}x`, async (t) => {
+    const f = fixture(t, rate, 'none'),
+      pending = deferred<void>()
+    f.returns.play = () => pending.promise
+    f.tick()
+    f.clock.advance(1000 / rate + 1)
+    assert.equal(f.video().paused, true)
+    assert.equal(f.video().currentTime, f.target)
+    f.video().paused = false
+    pending.resolve()
+    await pending.promise
+    assert.equal(f.recovery.snapshot().state, 'waiting')
+    assert.equal(f.recovery.snapshot().restoration?.phase, 'progress')
+    f.progress()
+    assert.equal(f.recovery.snapshot().state, 'waiting')
+    f.progress()
+    assert.equal(f.recovery.snapshot().reason, 'recovered')
+    assert.equal(f.effects.filter((e) => e.method === 'play').length, 1)
+  })
+  for (const change of ['backwards', 'ahead', 'rate', 'owner'])
+    test(`V246 delayed SDK play rejects ${change} at ${rate}x`, async (t) => {
+      const f = fixture(t, rate, 'none'),
+        pending = deferred<void>()
+      f.returns.play = () => pending.promise
+      f.tick()
+      f.clock.advance(2000)
+      f.video().paused = false
+      if (change === 'backwards') f.video().currentTime = f.target - 1.01
+      if (change === 'ahead') f.video().currentTime = f.target + 2 * rate + 1.01
+      if (change === 'rate') f.video().playbackRate = 3
+      if (change === 'owner') f.pointer()
+      pending.resolve()
+      await pending.promise
+      f.tick()
+      assert.equal(f.recovery.snapshot().state, 'failed')
+      assert.equal(
+        f.recovery.snapshot().reason,
+        change === 'owner' ? 'ownership-ended' : 'restore-mismatch',
+      )
+      assert.equal(f.effects.filter((e) => e.method === 'play').length, 1)
+    })
   for (const fault of ['seek', 'rate', 'both', 'none'] as const)
     test(`SR2-I01 native verified restoration corrects ${fault} within six ticks and sustains fifteen seconds rate=${rate}`, (t) => {
       const f = fixture(t, rate, fault)

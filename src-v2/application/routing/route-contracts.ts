@@ -80,6 +80,7 @@ export interface CommittedChallenge extends AppliedRouteDecision {
   readonly url: string
   readonly context: RouteIdentity
   readonly isCurrent: () => boolean
+  readonly releaseUnsent: () => void
 }
 
 export interface StartupOptions {
@@ -343,6 +344,7 @@ export interface RouteCoordinatorPort {
     demand: PlaybackDemand,
     failedHost: string,
     preferredHosts: readonly string[],
+    reason?: 'cold-start-fallback' | 'startup-stall-fallback',
   ): RouteDecision | null
   apply(
     url: string,

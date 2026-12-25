@@ -110,7 +110,7 @@ test('UP141-ROUTE forbidden and incompatible rows never gain diversity admission
   )
 })
 
-test('UP141-ROUTE normal backup plan preserves locks and distinct-host priority', () => {
+test('UP141-ROUTE normal backup plan preserves distinct-host priority', () => {
   const candidates = [
     { index: 0, host: ali2, allowed: true, meetsHeadroom: true },
     { index: 1, host: alib, allowed: true, meetsHeadroom: true },
@@ -120,8 +120,7 @@ test('UP141-ROUTE normal backup plan preserves locks and distinct-host priority'
     { index: 5, host: bos, allowed: true, meetsHeadroom: true },
     { index: 6, host: cos, allowed: false, meetsHeadroom: true },
   ]
-  assert.deepEqual(backupOutputPlan(ali, candidates, false), [2, 3, 0, 1, 4])
-  assert.deepEqual(backupOutputPlan(ali, candidates, true), [])
+  assert.deepEqual(backupOutputPlan(ali, candidates), [2, 3, 0, 1, 4])
 })
 
 test('UP141-ROUTE unknown family gets no inferred diversity bonus', () => {
@@ -130,7 +129,7 @@ test('UP141-ROUTE unknown family gets no inferred diversity bonus', () => {
     { index: 1, host: 'unknown.example.invalid', allowed: true, meetsHeadroom: true },
     { index: 2, host: bos, allowed: true, meetsHeadroom: true },
   ]
-  assert.deepEqual(backupOutputPlan(ali, candidates, false), [2, 0, 1])
+  assert.deepEqual(backupOutputPlan(ali, candidates), [2, 0, 1])
 })
 
 test('UP141-ROUTE family labels require exact built-in hosts and make no location claim', () => {

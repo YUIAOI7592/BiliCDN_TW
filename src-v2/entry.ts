@@ -172,7 +172,7 @@ export const start = (): void => {
     monotonicNow,
   )
   const webRtc = new WebRtcAdapter(settings)
-  const commands = new ControlCommands(settings, restrictions, evidence, meta, routes)
+  const commands = new ControlCommands(settings, restrictions, evidence, meta)
   const version = GM_info?.script?.version ?? '未知'
   const center = new ControlCenter({
     version,

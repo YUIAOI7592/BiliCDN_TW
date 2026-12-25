@@ -6,7 +6,7 @@ interface RetrySuccess {
   readonly request: RequestContext
   readonly at: number
   readonly mbps: number
-  readonly payloadMbps: number | null
+  readonly payloadMbps: number
   readonly timingBasis: TimingBasis | undefined
   readonly ttfbMs: number
 }
@@ -45,6 +45,9 @@ export class RetryEvidence {
   }
 
   record(request: RequestContext, observation: TransportObservation, now: () => number): void {
+    const { ttfbMs, elapsedMs, retryVerifiedBytes } = observation
+    const timing = sampleTiming(retryVerifiedBytes, elapsedMs, ttfbMs)
+    if (!timing || ttfbMs === null || observation.speedEligible === false) return
     this.#successes = this.#successes.filter(
       (row) => row.request.requestId !== request.requestId && now() - row.at <= 60_000,
     )
@@ -52,17 +55,9 @@ export class RetryEvidence {
       request,
       at: observation.completedAt,
       timingBasis: observation.timingBasis,
-      mbps: (observation.retryVerifiedBytes! * 8) / observation.elapsedMs / 1000,
-      payloadMbps: sampleTiming(
-        observation.retryVerifiedBytes,
-        observation.elapsedMs,
-        observation.ttfbMs,
-      )
-        ? (observation.retryVerifiedBytes! * 8) /
-          (observation.elapsedMs - observation.ttfbMs!) /
-          1000
-        : null,
-      ttfbMs: observation.ttfbMs!,
+      mbps: (timing.bytes * 8) / elapsedMs / 1000,
+      payloadMbps: (timing.bytes * 8) / (elapsedMs - ttfbMs) / 1000,
+      ttfbMs,
     })
     this.#successes = this.#successes.slice(-32)
   }

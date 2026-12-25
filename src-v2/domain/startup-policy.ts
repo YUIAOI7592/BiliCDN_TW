@@ -1,46 +1,9 @@
-import { type FlowTransition } from './model.ts'
 import {
   capacityPriority,
   adequateCapacity,
   recentCapacity,
   type ComparedCapacity,
 } from './route-capacity.ts'
-export type StartupStage =
-  | 'available'
-  | 'reserved'
-  | 'probing'
-  | 'adequate'
-  | 'insufficient'
-  | 'unverified'
-  | 'exhausted'
-  | 'cancelled'
-export type StartupEvent =
-  'reserve' | 'probe' | 'adequate' | 'insufficient' | 'unverified' | 'exhausted' | 'cancel'
-export type StartupEffect = 'reserve-window' | 'probe-window' | 'commit-selection' | 'seal-window'
-export function startupTransition(
-  stage: StartupStage,
-  event: StartupEvent,
-): FlowTransition<StartupStage, StartupEffect> {
-  if (!['available', 'reserved', 'probing'].includes(stage))
-    return { next: stage, effects: [], reason: 'terminal' }
-  if (event === 'cancel' && stage !== 'available')
-    return { next: 'cancelled', effects: ['seal-window'], reason: 'accepted' }
-  if (stage === 'available' && event === 'reserve')
-    return { next: 'reserved', effects: ['reserve-window'], reason: 'accepted' }
-  if (stage === 'reserved' && event === 'probe')
-    return { next: 'probing', effects: ['probe-window'], reason: 'accepted' }
-  if (
-    stage === 'probing' &&
-    ['adequate', 'insufficient', 'unverified', 'exhausted'].includes(event)
-  )
-    return {
-      next: event as 'adequate' | 'insufficient' | 'unverified' | 'exhausted',
-      effects: event === 'exhausted' ? ['seal-window'] : ['commit-selection', 'seal-window'],
-      reason: 'accepted',
-    }
-  return { next: stage, effects: [], reason: 'illegal-event' }
-}
-
 /** Exploration uses admitted cursor order and shares the existing three-slot budget. */
 export function startupCapacityPool<
   T extends ComparedCapacity & { readonly revalidationRequired: boolean },

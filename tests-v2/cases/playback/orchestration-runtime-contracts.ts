@@ -28,6 +28,64 @@ import { FakeStorage } from '../../support/storage.ts'
 import { FakeClock } from '../../support/clock.ts'
 import { testScope } from '../../support/scope.ts'
 import { deferred } from '../../support/deferred.ts'
+import { fixture, media } from '../../support/runtime-fixture.ts'
+import { SETTINGS_KEY, defaultSettings } from '../../../src-v2/state/settings-store.ts'
+
+for (const fixedHost of [null, TRUSTED_CATALOG[0]]) {
+  test(`V246 settings: reset preserves a new plan created by the final ${fixedHost ? 'fixed' : 'automatic'} notification`, async (t) => {
+    const storage = new FakeStorage()
+    storage.values.set(SETTINGS_KEY, { ...defaultSettings(0), fixedHost })
+    const f = fixture(t, storage)
+    const payload = media(7)
+    const url = payload.data.dash.video[0]!.base_url
+    f.playurl.transform(payload, 'trusted-api', 'fixture', { contentId: '7', requestSequence: 1 })
+    const before = f.routes.policyRevision()
+    const observed: boolean[] = []
+    f.scope.defer(
+      f.settings.subscribe((state) => {
+        observed.push(state.considerNativeSources)
+        if (state.considerNativeSources) f.request(url)
+      }),
+    )
+    const pending = f.commands.resetSettings()
+    assert.equal(f.settings.get().considerNativeSources, false)
+    await pending
+    assert.ok(f.routes.snapshot().activePlan)
+    assert.ok(f.routes.latestRequested('video'))
+    assert.deepEqual(observed, [false, true])
+    assert.equal(f.routes.policyRevision() - before, fixedHost ? 1 : 2)
+  })
+}
+
+test('V246 settings: ineffective edits keep the plan while actual exclusions revoke it', async (t) => {
+  const [host, other] = TRUSTED_CATALOG
+  const storage = new FakeStorage()
+  storage.values.set(SETTINGS_KEY, defaultSettings(0))
+  const f = fixture(t, storage)
+  const before = f.routes.policyRevision()
+  await f.commands.setCatalogEnabled(other, true)
+  assert.equal(f.routes.policyRevision(), before)
+  await f.commands.updateSettings({ fixedHost: host })
+  const fixed = f.routes.policyRevision()
+  assert.equal(fixed, before + 1)
+  await f.commands.setCatalogEnabled(other, false)
+  await f.commands.updateSettings({ considerNativeSources: false })
+  assert.equal(f.routes.policyRevision(), fixed)
+  assert.equal(f.settings.get().catalogOverrides[other], false)
+  await f.commands.setCatalogEnabled(host, false)
+  assert.equal(f.routes.policyRevision(), fixed + 1)
+  await f.commands.updateSettings({ fixedHost: null })
+  assert.equal(f.routes.policyRevision(), fixed + 2)
+  assert.equal(f.routes.isCatalogOnly(), true)
+  assert.equal(f.settings.get().catalogOverrides[other], false)
+  storage.remote(SETTINGS_KEY, {
+    ...f.settings.get(),
+    catalogOverrides: { [host]: false, [other]: false },
+  })
+  assert.equal(f.routes.policyRevision(), fixed + 2)
+  await f.commands.setCatalogEnabled(other, true)
+  assert.equal(f.routes.policyRevision(), fixed + 3)
+})
 
 // Named scenarios create only their prerequisite state; resources belong to this test.
 
@@ -186,11 +244,6 @@ async function createClearLearningScenario(t: TestContext) {
       clear: async () => {
         calls.push('meta.clear')
         await meta.clear()
-      },
-    },
-    {
-      invalidateForUserSetting: () => {
-        calls.push('routes.invalidate')
       },
     },
   )

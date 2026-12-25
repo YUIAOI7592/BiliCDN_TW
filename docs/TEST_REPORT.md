@@ -1,85 +1,63 @@
-# BiliCDN_TW v2.4.5 完整驗證報告
+# BiliCDN_TW v2.4.6 完整驗證報告
 
 ## 驗收結論
 
-**[v2.4.5 已正式發布](https://github.com/YUIAOI7592/BiliCDN_TW/releases/tag/v2.4.5)，公開更新網址已核驗。**
+**播放流程簡化已通過來源測試與成品案例。** 起播測速可以讓路給尋位，冷起播備援只保留一個重載期限，短暫前進不再誤用重載名額。單一站點被拒、設定異動及換片時，限制只套用到符合條件的請求。停用、禁止規則、嚴格固定、重試次數和來源授權仍然生效。
 
-**本版整合原作者的 [SeekKick](https://github.com/YUIAOI7592/BiliCDN_TW/blob/main/docs/UPSTREAM_MANIFEST.md#v151-與-v240)。** 從最新一次原生 `seeking` 開始計時。100 毫秒後若同一影片仍在尋位，且期間沒有送出影音分段，腳本只補發一次 `seeking`。連續操作只保留最後一次計時。補發與拖曳選路各自判斷。
-
-[安裝後實站驗證](https://github.com/YUIAOI7592/BiliCDN_TW/blob/main/docs/TEST_REPORT.md#v245-iab-r1)確認六次原生尋位都啟動計時。1× 緩衝外拖曳補發一次，其餘五次已送出影音分段，均未重複提醒。保留[既有的 2× 非手動跳位調查](https://github.com/YUIAOI7592/BiliCDN_TW/blob/main/archive/retired/docs/TEST_REPORT_HISTORY.md#v241-investigation)及[緩衝外超時紀錄](https://github.com/YUIAOI7592/BiliCDN_TW/blob/main/archive/retired/docs/TEST_REPORT_HISTORY.md#v242-iab-r1)。
+本版沒有執行安裝或實站驗收。以下秒數及派送順序來自模擬時鐘。保留[既有的 2× 非手動跳位調查](https://github.com/YUIAOI7592/BiliCDN_TW/blob/main/archive/retired/docs/TEST_REPORT_HISTORY.md#v241-investigation)及[緩衝外超時紀錄](https://github.com/YUIAOI7592/BiliCDN_TW/blob/main/archive/retired/docs/TEST_REPORT_HISTORY.md#v242-iab-r1)。本次未改動站方校正位置的行為。
 
 ## 自動驗證
 
-開發起點為 main 的 `3317b63`。工作區使用 Node 24.24.0（`C:\Program Files\WindowsApps\OpenAI.CodexPrimaryRuntime.v26-1221-1159-0_26.1221.1159.0_x64__3k8sg7r9htsxt\dependencies\node\bin\node.exe`）和 npm CLI 11.21.3（`C:\Program Files\nodejs\node_modules\npm\bin\npm-cli.js`），只調整當次程序 PATH。
+開發起點為 main 的 `028f5ed`。工作區使用 Node 24.24.0（`C:\Program Files\WindowsApps\OpenAI.CodexPrimaryRuntime.v26-1221-1159-0_26.1221.1159.0_x64__3k8sg7r9htsxt\dependencies\node\bin\node.exe`）和 npm CLI 11.21.3（`C:\Program Files\nodejs\node_modules\npm\bin\npm-cli.js`），只調整當次程序 PATH。
 
-修改前在無指標操作的案例重現應補發一次、實際零次。修正後，18 套共 **2,892 個正式案例**通過，涵蓋 **171 條[業務契約](https://github.com/YUIAOI7592/BiliCDN_TW/blob/main/tests-v2/business-contracts.json)**。打包腳本的 **152 個成品案例**涵蓋 20 個尋位補發案例、38 個拖曳選路案例及其餘 94 個案例。發行前使用 `npm run verify` 檢查型別、架構、正式測試、格式、文件、公開封存、建置及暫存封裝。
+型別與 125 個執行期模組的架構檢查通過，沒有循環匯入。18 套共 **2,985 個正式案例**通過，涵蓋 **171 條[業務契約](https://github.com/YUIAOI7592/BiliCDN_TW/blob/main/tests-v2/business-contracts.json)**，沒有略過、取消或待辦。Windows 沙箱內五個工具案例受檔案連結及 Shell 啟動限制，改在沙箱外以同一套工具完整執行。發行前以 `npm run verify` 檢查型別、架構、正式測試、格式、文件、公開封存、建置及暫存封裝。
+
+本次新增 13 個[成品案例](https://github.com/YUIAOI7592/BiliCDN_TW/blob/main/scripts/testing/artifact/v240-cases.mts)，並更新[背景測速 F5](https://github.com/YUIAOI7592/BiliCDN_TW/blob/main/scripts/testing/artifact/measurement-cases.mts)的送出前取消斷言。用相同測試執行 v2.4.5 正式腳本，13 個新增案例及 1 個 F5 案例未達新預期，其餘 2 個 F5 控制案例通過。v2.4.6 的 **165 個成品案例**全數通過。建置後腳本共 717,103 bytes，SHA-256 `544cf5e0bcf393553a1bb2f3e1cd12f4e20565dcaf870d6962672ed60513a547`。
 
 ### 受控案例
 
-| 情境 | 驗證結果 |
-| --- | --- |
-| 1×、2×，仍在拖曳或放開時才開始尋位 | 以原生事件起算，99 毫秒尚未補發，100 毫秒補發一次，放開後不重複 |
-| 1.5×，沒有指標事件 | 仍可補發，位置與倍速不變 |
-| 目標已在緩衝內 | 已落地不補發，仍在尋位且沒有新分段時補發 |
-| 舊 XHR 在途，或 Fetch 等待派送 | 不會擋住本次提醒 |
-| 開始尋位後送出影音 Fetch 或 XHR | 不再補發，已完成的短請求也算 |
-| 再次尋位、換片、停用或攔截失效 | 舊計時不會送出事件，合成事件不會再排程 |
-| 首筆影片選路 | 保留原有拖曳資格、精確來源限制及交付確認，補發不授予換站權 |
+| 情境 | 觀察結果 | 同時確認的限制 |
+| --- | --- | --- |
+| 起播測速未回應，第 100 毫秒尋位並要求下一段 | 兩筆影片請求原在第 3,000 毫秒送出。修正後第 100 毫秒先送新段，再送舊段 | 未再探測或補發事件。一般請求仍共用三秒上限，個別取消互不牽連 |
+| 1×、2× 冷起播，首段在第 100 毫秒派送，影格未前進 | 首次重載由第 46 秒回到第 20 秒，備援後等四秒 | 觀察至第 60 秒都只有一次重載。自然恢復或暫停即停止 |
+| 1×、2× 先在第 1、2 秒前進，備援後第 10 秒又只前進一次 | 原本至第 60 秒都沒有重載，修正後第 15 秒執行一次 | 保留同段期限與上限，穩定播放不會誤重載 |
+| 1×、2× 按下與放開之間剛好有一次播放檢查 | 同一目標仍能匹配，按下後第 34 毫秒送出指定範圍至較快站 | 無新探測、合成事件或倍速與位置改寫。新操作、目標改變及逾期即失效 |
+| 等待時同頁切換影片 | 僅內建站時舊影片請求送出零筆 | 允許原生時重查原線。舊 XHR 不能領用新影片或新頁面的重試許可 |
+| 僅用內建站，三站依序回傳 403 及兩次網路失敗 | 在第 3、6、11、21、41、61 秒試連其他合法站 | 未使用遭拒配對。嚴格固定只用指定站，原生備站需網站提供完整有效網址 |
+| 可信 DASH 主址無法改寫，或兩音軌曾共用同一網址 | 僅內建及固定模式可採用同組合法備址。Dolby、FLAC 分離後經唯一重新輸出可恢復備址角色 | 明文、帳密、非標準埠、未知站和 PCDN 備址不能取得此資格。歸屬有歧義時不推定 |
+| 取得測速鎖後、實際派送前頁面隱藏 | 未送出的普通候選可再次參與，仍屬自己的預約才歸還 | 已送出、其他分頁異動或隔離優先認領都不回退。本輪儲存錯誤冷卻十分鐘 |
 
-[播放器測試](https://github.com/YUIAOI7592/BiliCDN_TW/blob/main/tests-v2/cases/playback/v240-seek.ts)與[完整腳本測試](https://github.com/YUIAOI7592/BiliCDN_TW/blob/main/scripts/testing/artifact/v240-cases.mts)使用受控時鐘。舊 XHR 案例從尋位開始記錄副作用，排除先前由該筆 XHR 觸發的啟動測速。測試期間沒有由提醒直接發起的下載、重載或播放位置寫入。
+[恢復與還原測試](https://github.com/YUIAOI7592/BiliCDN_TW/blob/main/tests-v2/cases/playback/restore-closed-loop.ts)確認等待播放方法完成不等同實際前進，錯速、錯位與已換播放器均不得冒充恢復。[提前重試測試](https://github.com/YUIAOI7592/BiliCDN_TW/blob/main/tests-v2/cases/transport/up141-retry-transport.ts)確認位元組單位允許大小寫差異，區間仍須完全相同。缺少本文計時的交付不計入速度證明，也不會否決另外兩筆合格交付。原生尋位後 100 毫秒仍在尋位且沒有新分段，才補發一次提醒。
+
+[設定及執行期測試](https://github.com/YUIAOI7592/BiliCDN_TW/blob/main/tests-v2/cases/playback/orchestration-runtime-contracts.ts)確認還原預設時，先限制原生來源，儲存完成後發布最終狀態。自動模式兩次有效異動、固定模式一次，命令結束不再清掉剛建立的計畫。固定模式下其他站的偏好、等效預設及順序改變不打斷播放。候選排序每站只讀一次證據，普通 XHR 略過媒體標頭，維護頁略過播放更新快照。未量測 CPU 或掉幀改善。
+
+保留 240 MB 動態緩衝預算、兩站各兩筆合格實傳及選路優勢門檻。跨頁預先開啟的播放資料請求仍需驗證原歸屬。緊急回切仍需離站後的新量測，普通探索不因此增加。這些限制涉及來源身分、額外流量或錯誤切站風險。
 
 ## 安全差異
 
-人工核對[播放器事件](https://github.com/YUIAOI7592/BiliCDN_TW/blob/main/src-v2/adapters/player/player-controls.ts)、[計時與取消](https://github.com/YUIAOI7592/BiliCDN_TW/blob/main/src-v2/application/playback/recovery-controller.ts)和[傳輸紀錄](https://github.com/YUIAOI7592/BiliCDN_TW/blob/main/src-v2/adapters/transport/transport-context.ts)。只由可信原生事件啟動。Fetch／XHR 共用記憶體內的派送序號，不保存網址或內容。保留單讀取器、原生取消原因、XHR 重用、整體停用和[網路權限](https://github.com/YUIAOI7592/BiliCDN_TW/blob/main/SECURITY.md#網路權限)。沒有新增端點、權限、儲存鍵或執行期依賴。Daybreak 及 Codex Security 掃描依指示維持停止。
+依[網路權限](https://github.com/YUIAOI7592/BiliCDN_TW/blob/main/SECURITY.md#網路權限)檢查選路、傳輸和量測，對基準 `028f5ed` 的產品來源、工具、測試與版本檔進行 Codex Security 固定差異風險評估。初版發現舊 XHR 可認領當前重試、取消後歸還名額的儲存失敗未進入冷卻。重現後修正，補上同頁換片、跨頁導覽、取鎖前失敗、寫入後失敗及重設後隔離五案。複核的 62 個檔案差異共 214,996 bytes，SHA-256 `38d3bff73f55bda8e561efce36276fbdb3ad5a6355d0cf55ff226f107862ff4a`，已確認兩項問題消除。
+
+複核的十項邊界均有正反案例支持。評估建議可整合，因涉及共用傳輸和跨頁持久狀態，標示需人工審查（`human_review_required`），不適用自動合併。影響範圍大，回歸可能性中等。未驗證安裝和實站，測試保障仍有範圍限制。
+
+保持 Fetch 單讀取器與取消原因、XHR 重用、禁用主機與嚴格固定規則。沒有新增端點、執行期依賴、儲存鍵或權限。固定差異評估只涵蓋本次修改，先前取消的 Daybreak 和 Codex Security 全專案掃描維持停止。
 
 <a name="公開交付與安裝結案"></a>
 
 ## 封存與公開交付
 
-v2.4.4 五個原件共 848,662 bytes，已完成[公開封存](https://github.com/YUIAOI7592/BiliCDN_TW/blob/main/archive/retired/bundles/public-release-v2.4.4-2026-12-25.tar.gz)與獨立還原。壓縮包共 198,623 bytes，SHA-256 `c2477d873987a725b06d2b2911d83bae91f894ad9da9c1e5c735dbaa6a8092e6`。27 個公開包共 657 個內容檔和 27 份索引。[前版完整驗收正文](https://github.com/YUIAOI7592/BiliCDN_TW/blob/main/archive/retired/docs/TEST_REPORT_HISTORY.md#v244-完整正文保存2026-12-25)共 34,897 bytes，已追加保存。
-
-### v2.4.5 公開交付核對（2026-12-25）
-
-封裝前及登記五個正式檔案後的 `npm run verify` 均通過。正式腳本另以 `npm run test:artifact` 驗證 152 案全數通過。核對五件原件、建置清單、兩份文件快照、四列校驗及更新網址。推送時遠端 main 與 v2.4.5 同指向 [`1b668f1`](https://github.com/YUIAOI7592/BiliCDN_TW/commit/1b668f1f0c7637674a3990eb10ff3b8e5d8876bb)。本節為發布後追加，標籤和發行快照保持原樣。
-
-[正式版](https://github.com/YUIAOI7592/BiliCDN_TW/releases/tag/v2.4.5)於 `2026-12-25T12:15:17Z` 發布，唯一附件為 `BiliCDN_TW.user.js`。[公開 latest 下載](https://github.com/YUIAOI7592/BiliCDN_TW/releases/latest/download/BiliCDN_TW.user.js)回應 HTTP 200，版本 2.4.5，共 715,736 bytes，SHA-256 `c2731b52fc94fe67bad0e54cad1455cd4f6c8d611734cd517193226857686601`。公開下載內容、標籤及本機正式檔案一致。
+v2.4.5 五個原件共 843,042 bytes，已完成[公開封存](https://github.com/YUIAOI7592/BiliCDN_TW/blob/main/archive/retired/bundles/public-release-v2.4.5-2026-12-25.tar.gz)與獨立還原。壓縮包共 196,453 bytes，SHA-256 `1624bbd7f130cdbfbb295001742d490774acd67b6e3ea4021f0ae6523ed9b8d5`。28 個公開包共 662 個內容檔和 28 份索引。[前版完整驗收正文](https://github.com/YUIAOI7592/BiliCDN_TW/blob/main/archive/retired/docs/TEST_REPORT_HISTORY.md#v245-完整正文保存2026-12-25)共 26,261 bytes，已追加保存。
 
 ## 來源隔離與實際安裝
 
-發行前驗證限於本專案 v2 來源及受控測試環境。下列安裝驗收於發布後執行。
+只驗證本專案 v2 來源與建置後的完整腳本。成品案例使用受控的頁面、計時與網路回應，未操作已安裝腳本、使用者分頁或真實 CDN。實站改善幅度、2× 跳位與掉幀均未據此判定。
+
+<a name="v245-公開交付核對2026-12-25"></a>
+
+[v2.4.5 公開交付核對原文](https://github.com/YUIAOI7592/BiliCDN_TW/blob/main/archive/retired/docs/TEST_REPORT_HISTORY.md#v245-公開交付核對2026-12-25)
 
 <a name="v245-iab-r1"></a>
 
-### v2.4.5 安裝後 SeekKick 實站驗證（2026-12-25）
-
-**六次尋位的判斷均符合預期。** 1× 緩衝外拖曳時，計時器回呼仍在尋位、尚未送出影音分段。腳本於 121.7 毫秒補發一次 `seeking`，影片收到一個非原生事件，沒有重複排程。首筆影音 Fetch 於 125.5 毫秒派送，Network 約在 126 毫秒觀察到請求。事件的先後順序無法單獨證明補發縮短了等待。
-
-#### 測試環境與方法
-
-使用乾淨 main `f5c2bf3`，直接在 Codex 內建瀏覽器的單一自有分頁查證 Tampermonkey 已安裝版本。I-ID 通過。從本文件載入來源分離包裝後，完整腳本 715,736 bytes，版本 2.4.5，SHA-256 與[正式發行檔](https://github.com/YUIAOI7592/BiliCDN_TW/blob/main/docs/TEST_REPORT.md#v245-公開交付核對2026-12-25)相同。實際影片的 `seeking`、`seeked` 監聽器與 Fetch、XHR send 均指向這份腳本。未另作管理器或全域唯一實例認證。
-
-沿用 [BV1tFZZBQE57 P1](https://www.bilibili.com/video/BV1tFZZBQE57/)，自動畫質選到 3840 × 2160。導覽後立即對真實影片靜音並讀回，確認前不計入。四次進度條操作均記錄到可信指標按下、拖曳開始與放開。另兩次直接設定影片 `currentTime` 產生原生尋位，未模擬鍵盤或直接呼叫補發函式。
-
-#### 觸發時序
-
-全程以原生 `seeking` 為零點，表內時間單位為毫秒。定時器排定延遲為 100 毫秒，瀏覽器實際執行回呼的時間會受排程影響。六次回呼時影片都還在尋位。分段派送以本版腳本進入原生傳輸前的紀錄為準。
-
-| 案例 | 操作 | 開始計時 | 回呼 | 首筆影音派送 | 實際補發 | seeked | playing | 判定 |
-| --- | --- | ---: | ---: | ---: | --- | ---: | ---: | --- |
-| I-K1i | 1× 緩衝內拖曳 | 0.3 | 100.7 | 4.5 | 0 次 | 118.0 | 119.2 | PASS |
-| I-K1o | 1× 緩衝外拖曳 | 0.4 | 121.5 | 125.5 | 1 次，121.7 | 650.2 | 651.4 | PASS |
-| I-K1n | 1× 直接跳轉 | 0.4 | 110.9 | 34.0 | 0 次 | 769.6 | 770.2 | PASS |
-| I-K2i | 2× 緩衝內拖曳 | 0.4 | 100.7 | 3.4 | 0 次 | 431.9 | 432.9 | PASS |
-| I-K2o | 2× 緩衝外拖曳 | 0.2 | 107.3 | 34.0 | 0 次 | 1,335.8 | 1,337.0 | PASS |
-| I-K2n | 2× 直接跳轉 | 0.3 | 109.6 | 34.0 | 0 次 | 1,749.5 | 1,750.3 | PASS |
-
-2× 三次尋位都已在回呼前派送，因此正確略過補發。2× 符合補發條件時的實站表現仍為**證據不足**。六次都收到 `seeked` 和 `playing`，其後至少觀察 500 毫秒，均有進度且未出現重複補發。未測長時間順播、站方非手動跳位或提速幅度。
-
-#### 證據與清理
-
-台北時間 20:18:33 開始準備，20:20:36 至 20:21:11 執行六次操作及觀察。以 CDP 不暫停的紀錄點和原生事件監聽器共記錄 324 筆，未溢出，均為同一影片。Network 在首案及部分操作間的續讀曾回報截斷，首案不判定外部網路紀錄完整性。後五案各自於操作前排空事件，窗口內未回報截斷。首案可由腳本實際派送、回呼與影片事件獨立判定。
-
-清理通過。已靜音暫停、還原 1×、撤除 11 個紀錄點、計時器、事件監聽及靜音觀察者，解除 Network 和 Debugger 後關閉自有分頁。未注入網路故障、停用其他腳本或修改產品。
+[v2.4.5 安裝後 SeekKick 實站驗證原文](https://github.com/YUIAOI7592/BiliCDN_TW/blob/main/archive/retired/docs/TEST_REPORT_HISTORY.md#v245-iab-r1)
 
 <a name="v244-iab-r1"></a>
 

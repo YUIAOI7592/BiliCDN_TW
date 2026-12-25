@@ -1,7 +1,7 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { SettingsStore, SETTINGS_KEY } from '../../../src-v2/state/settings-store.ts'
-import { sameMeasurementSettings } from '../../../src-v2/state/settings-policy.ts'
+import { settingsChange } from '../../../src-v2/state/settings-policy.ts'
 import { FakeStorage } from '../../support/storage.ts'
 import { testScope } from '../../support/scope.ts'
 
@@ -31,7 +31,7 @@ test('V2218 retired policies ignore legacy values without read-time writes', asy
     assert.deepEqual([...storage.values], before)
     const previous = settings.get()
     storage.remote(SETTINGS_KEY, { ...previous, ...legacy, updatedAt: 1001 })
-    assert.equal(sameMeasurementSettings(previous, settings.get()), true)
+    assert.equal(settingsChange(previous, settings.get()), 'none')
     for (const key of retired) assert.equal(Object.hasOwn(settings.get(), key), false)
     await settings.update({ disabled: true, ...legacy })
     const saved = storage.get<Record<string, unknown>>(SETTINGS_KEY, {})

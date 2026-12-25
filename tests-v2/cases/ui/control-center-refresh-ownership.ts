@@ -52,6 +52,25 @@ function notificationUi(t: TestContext) {
   }
 }
 
+test('V246 UI: maintenance skips playback snapshots and overview resumes live values', (t) => {
+  const f = notificationUi(t)
+  f.button('維護工具').emit('click')
+  const reads = f.reads
+  f.setBuffer(31)
+  f.notify()
+  f.clock.advance(0)
+  assert.equal(f.reads, reads)
+  f.storage.remote('bilicdn.v2.settings', { ...f.settings.get(), disabled: true })
+  assert.ok(f.button('啟用腳本'))
+  f.storage.remote('bilicdn.v2.settings', { ...f.settings.get(), disabled: false })
+  f.button('總覽').emit('click')
+  assert.ok(f.doc.flatten().some((e) => e.textContent === '31.0'))
+  f.setBuffer(47)
+  f.notify()
+  f.clock.advance(0)
+  assert.ok(f.doc.flatten().some((e) => e.textContent === '47.0'))
+})
+
 test('V2212 UI: 8 synchronous notifications share one latest snapshot', (t) => {
   const count = 8
   const f = notificationUi(t)

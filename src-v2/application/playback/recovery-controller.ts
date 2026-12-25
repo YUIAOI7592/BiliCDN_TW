@@ -1,4 +1,4 @@
-import { restoreProgressMatches } from '../../domain/restore-policy.ts'
+import { restorePositionReachable, restoreProgressMatches } from '../../domain/restore-policy.ts'
 import { type VideoSnapshot, type PlayerControlSnapshot } from './player-contracts.ts'
 import {
   comparePlaybackControls,
@@ -36,7 +36,6 @@ interface ResumeToken {
   readonly startedAt: number
   readonly savedPositionSec: number
   readonly savedRate: number
-  readonly wasPlaying: boolean
   readonly baselinePositionSec: number
   readonly baselineFrames: number | null
   reload: ReloadState
@@ -307,7 +306,7 @@ export class RecoveryController implements RecoveryPort {
       !this.#hadHealthy
     )
       return
-    this.#begin(source, true, valid)
+    this.#begin(source, valid)
   }
 
   armStall(snapshot: VideoSnapshot, intent: StallRecoveryIntent): void {
@@ -342,7 +341,7 @@ export class RecoveryController implements RecoveryPort {
     if (this.#token !== token) return
     if (this.#token) this.#finish('failed', 'superseded-by-stall')
     if (!intent.valid() || snapshot.paused || snapshot.ended || snapshot.mediaError) return
-    this.#begin('stall', true, intent.valid, intent)
+    this.#begin('stall', intent.valid, intent)
   }
 
   cancelStall(id: number): void {
@@ -368,7 +367,7 @@ export class RecoveryController implements RecoveryPort {
       snapshot.playableBufferSec >= 1
     )
       return
-    this.#begin('startup-failure', true, valid)
+    this.#begin('startup-failure', valid)
   }
 
   tick(snapshot: VideoSnapshot): void {
@@ -554,7 +553,7 @@ export class RecoveryController implements RecoveryPort {
       const wasLong = now - this.#pauseAt >= 30_000
       this.#pauseAt = 0
       this.#unhook()
-      if (wasLong) this.#begin('paused-transition', true)
+      if (wasLong) this.#begin('paused-transition')
       else if (healthy && this.#state.state === 'pause-armed')
         this.#state = Object.freeze({
           state: 'healthy',
@@ -640,7 +639,7 @@ export class RecoveryController implements RecoveryPort {
     this.#unhook()
     this.#stopIntent = this.player.observePlayIntent(() => {
       if (!this.#suppress && this.#pauseAt && this.now() - this.#pauseAt >= 30_000)
-        this.#begin('trusted-player-play', true)
+        this.#begin('trusted-player-play')
     })
   }
 
@@ -651,7 +650,6 @@ export class RecoveryController implements RecoveryPort {
 
   #begin(
     source: ResumeToken['source'],
-    wasPlaying: boolean,
     valid: () => boolean = this.captureEligibility(),
     stall: StallRecoveryIntent | null = null,
   ): void {
@@ -685,6 +683,7 @@ export class RecoveryController implements RecoveryPort {
       controls.dragging ||
       now < this.#breakerUntil ||
       this.#reloadCount >= 2 ||
+      (snapshot.paused && source !== 'trusted-player-play') ||
       snapshot.ended ||
       snapshot.mediaError ||
       controls.mediaId !== before.mediaId ||
@@ -701,7 +700,6 @@ export class RecoveryController implements RecoveryPort {
       startedAt: now,
       savedPositionSec: Math.max(0, Number.isFinite(position) ? position : this.#lastHealthyTime),
       savedRate: rate > 0 ? rate : this.#lastHealthyRate || 1,
-      wasPlaying,
       baselinePositionSec: snapshot.currentTime,
       baselineFrames: snapshot.frames,
       reload: { phase: 'waiting', revision: null },
@@ -893,16 +891,14 @@ export class RecoveryController implements RecoveryPort {
     const playAt = this.now()
     const lifecycle = this.#lifecycleSerial
     let playResult: unknown
-    if (token.wasPlaying) {
-      this.#suppress = true
-      try {
-        playResult = this.player.play(() => this.#restoreReady(token))
-      } catch {
-        if (this.#token === token) this.#finish('recovered-paused', 'play-threw')
-        return
-      } finally {
-        this.#suppress = false
-      }
+    this.#suppress = true
+    try {
+      playResult = this.player.play(() => this.#restoreReady(token))
+    } catch {
+      if (this.#token === token) this.#finish('recovered-paused', 'play-threw')
+      return
+    } finally {
+      this.#suppress = false
     }
     const ownsPlayPhase = (): boolean =>
       this.#lifecycleSerial === lifecycle &&
@@ -918,11 +914,11 @@ export class RecoveryController implements RecoveryPort {
         !reading.owned ||
         (reading.rate !== null && reading.rate !== token.savedRate) ||
         (reading.positionSec !== null &&
-          Math.abs(
-            reading.positionSec -
-              beforePosition -
-              (reading.paused ? 0 : (token.savedRate * Math.max(0, this.now() - playAt)) / 1000),
-          ) > 1)
+          !restorePositionReachable(
+            { positionSec: beforePosition, at: playAt, rate: token.savedRate },
+            reading.positionSec,
+            reading.paused ? playAt : this.now(),
+          ))
       ) {
         if (this.#token === token) this.#finish('failed', 'restore-mismatch')
         return

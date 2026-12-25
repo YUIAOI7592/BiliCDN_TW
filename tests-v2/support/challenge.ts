@@ -40,6 +40,7 @@ export function stubChallengeRoutes(
         context: proposal.context,
         url: proposal.url,
         isCurrent: () => true,
+        releaseUnsent: () => {},
       })
       return proposal
     },

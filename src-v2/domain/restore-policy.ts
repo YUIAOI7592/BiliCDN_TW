@@ -1,5 +1,3 @@
-import { type FlowTransition } from './model.ts'
-
 export interface RestorePositionFacts {
   readonly positionSec: number | null
   readonly rate: number | null
@@ -73,41 +71,24 @@ export function restorePositionMismatch(
   )
 }
 
+/** A pending play can spend any part of the elapsed time waiting for data. */
+export function restorePositionReachable(
+  baseline: { readonly positionSec: number; readonly at: number; readonly rate: number },
+  positionSec: number,
+  now: number,
+): boolean {
+  const elapsed = Math.max(0, now - baseline.at) / 1000
+  return (
+    Number.isFinite(positionSec) &&
+    positionSec >= baseline.positionSec - 1 &&
+    positionSec <= baseline.positionSec + baseline.rate * elapsed + 1
+  )
+}
 export function restoreProgressMatches(
   baseline: { readonly positionSec: number; readonly at: number; readonly rate: number },
   snapshot: { readonly currentTime: number; readonly playbackRate: number },
   now: () => number,
 ): boolean {
-  const elapsed = Math.max(0, now() - baseline.at) / 1000
-  return (
-    snapshot.playbackRate === baseline.rate &&
-    Number.isFinite(snapshot.currentTime) &&
-    snapshot.currentTime >= baseline.positionSec - 1 &&
-    snapshot.currentTime <= baseline.positionSec + baseline.rate * elapsed + 1
-  )
-}
-export type RestoreStage =
-  'position' | 'rate' | 'play' | 'progress' | 'complete' | 'failed' | 'cancelled'
-export type RestoreEvent = 'verified' | 'progress-confirmed' | 'fail' | 'cancel'
-export function restoreTransition(
-  stage: RestoreStage,
-  event: RestoreEvent,
-): FlowTransition<RestoreStage, 'restore-rate' | 'play' | 'confirm-progress' | 'finish'> {
-  if (stage === 'complete' || stage === 'failed' || stage === 'cancelled')
-    return { next: stage, effects: [], reason: 'terminal' }
-  if (event === 'cancel' || event === 'fail')
-    return {
-      next: event === 'cancel' ? 'cancelled' : 'failed',
-      effects: ['finish'],
-      reason: 'accepted',
-    }
-  if (event === 'verified') {
-    if (stage === 'position') return { next: 'rate', effects: ['restore-rate'], reason: 'accepted' }
-    if (stage === 'rate') return { next: 'play', effects: ['play'], reason: 'accepted' }
-    if (stage === 'play')
-      return { next: 'progress', effects: ['confirm-progress'], reason: 'accepted' }
-  }
-  if (stage === 'progress' && event === 'progress-confirmed')
-    return { next: 'complete', effects: ['finish'], reason: 'accepted' }
-  return { next: stage, effects: [], reason: 'illegal-event' }
+  const positionMatches = restorePositionReachable(baseline, snapshot.currentTime, now())
+  return snapshot.playbackRate === baseline.rate && positionMatches
 }

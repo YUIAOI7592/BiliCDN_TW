@@ -58,9 +58,7 @@ function measuredBackupOrder<T extends { readonly host: string; readonly meetsHe
 export function backupOutputPlan(
   primaryHost: string | null,
   candidates: readonly OutputCandidate[],
-  locked: boolean,
 ): readonly number[] {
-  if (locked) return []
   const used = new Set(primaryHost ? [primaryHost] : []),
     distinct: OutputCandidate[] = [],
     same: number[] = []

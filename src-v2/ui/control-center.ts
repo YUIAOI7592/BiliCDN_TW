@@ -39,7 +39,7 @@ export class ControlCenter implements ShowControlCenterPort {
     this.#subscriptions.push(
       this.deps.model.subscribe((source) => {
         if (source === 'settings') this.#refresh()
-        else this.#queueRefresh()
+        else if (this.#binding) this.#queueRefresh()
       }),
     )
   }

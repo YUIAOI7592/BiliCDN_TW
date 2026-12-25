@@ -7,7 +7,6 @@ import {
   STARTUP_CACHED_REACHABILITY_BYTES,
   type ProbeResult,
 } from './startup-evaluation.ts'
-import { startupTransition } from '../../domain/startup-policy.ts'
 import { ROUTE_HEADROOM } from '../../domain/route-capacity.ts'
 import {
   type CommittedChallenge,
@@ -60,15 +59,23 @@ async function untilCancelled<T>(signal: AbortSignal, work: Promise<T>): Promise
   }
 }
 
+interface StartupWindow {
+  readonly phase: 'probing'
+  readonly controller: AbortController
+  readonly pending: Promise<void>
+  readonly startedTick: number
+  readonly deadlineTick: number
+}
+
 interface MeasurementWork {
   readonly controller: AbortController
-  readonly marker: number
   readonly slow: boolean
 }
 
 interface HealthRound {
   readonly id: string
   readonly slow: boolean
+  lastSent: CommittedChallenge | null
   generation: string | null
   priorityUnavailable: boolean
 }
@@ -90,16 +97,7 @@ export class MeasurementController implements MeasurementPort {
   #marker = 0
   #lastStatus: MeasurementStatus | null = null
   #readingStartupSeeking = false
-  #startupLease:
-    | { phase: 'available' }
-    | { phase: 'closed' }
-    | {
-        phase: 'reserved' | 'probing'
-        controller: AbortController
-        pending: Promise<void>
-        startedTick: number
-        deadlineTick: number
-      } = { phase: 'available' }
+  #startupLease: { phase: 'available' | 'closed' } | StartupWindow = { phase: 'available' }
   #startupQualifiedHosts: readonly string[] = []
   #startupState: NonNullable<MeasurementSnapshot['startup']> = Object.freeze({
     state: 'idle',
@@ -142,8 +140,7 @@ export class MeasurementController implements MeasurementPort {
       running.controller.abort('network-changed')
     }
     // A reachability check contributes no speed. Preserve its existing schedule and quota.
-    if (lease.phase === 'reserved' || lease.phase === 'probing')
-      lease.controller.abort('network-changed')
+    if (lease.phase === 'probing') lease.controller.abort('network-changed')
   }
 
   snapshot(): MeasurementSnapshot {
@@ -175,13 +172,13 @@ export class MeasurementController implements MeasurementPort {
     if (lease.phase === 'closed' && this.#startupState.state === 'cancelled') return
     this.#startupLease = { phase: 'closed' }
     this.#startupState = Object.freeze({
-      state: lease.phase === 'reserved' || lease.phase === 'probing' ? 'cancelled' : 'skipped',
+      state: lease.phase === 'probing' ? 'cancelled' : 'skipped',
       result: 'none',
-      reason: lease.phase === 'reserved' || lease.phase === 'probing' ? reason : 'budget-consumed',
+      reason: lease.phase === 'probing' ? reason : 'budget-consumed',
       candidates: 0,
       selectedHost: null,
     })
-    if (lease.phase === 'reserved' || lease.phase === 'probing') lease.controller.abort(reason)
+    if (lease.phase === 'probing') lease.controller.abort(reason)
   }
 
   startupFallbackHosts(): readonly string[] {
@@ -270,7 +267,6 @@ export class MeasurementController implements MeasurementPort {
       this.noteUnpreflighted('monotonic-unavailable')
       return
     }
-    if (startupTransition('available', 'reserve').reason !== 'accepted') return
     this.#startupState = Object.freeze({
       state: 'running',
       reason: 'player-media-request',
@@ -282,17 +278,17 @@ export class MeasurementController implements MeasurementPort {
     const pending = new Promise<void>((resolve) => {
       release = resolve
     })
-    const lease = {
-      phase: 'reserved' as 'reserved' | 'probing',
+    const lease: StartupWindow = {
+      phase: 'probing',
       controller,
       pending,
       startedTick,
       deadlineTick: startedTick + TIMEOUT_MS,
     }
     this.#startupLease = lease
-    void this.#runStartup(url, options, controller, marker)
+    void this.#runStartup(url, options, lease, marker)
       .catch(() => {
-        if (marker === this.#marker)
+        if (this.#startupLease === lease)
           this.#startupState = Object.freeze({
             state: 'skipped',
             reason: 'preflight-error',
@@ -323,6 +319,16 @@ export class MeasurementController implements MeasurementPort {
     if (signal?.aborted) throw cancellationReason(signal)
     const marker = this.#marker
     if (this.#startupLease.phase === 'available') this.#reserveStartup(url, requestBytes, marker)
+    else if (
+      'pending' in this.#startupLease &&
+      !this.#readingStartupSeeking &&
+      this.#startupSeeking() &&
+      !signal?.aborted &&
+      this.#startupCurrent(marker)
+    ) {
+      // A new seek supersedes only our probes. Release all website requests to route normally.
+      this.#closeStartup('seeking')
+    }
     // An abort during setup ends this waiter while leaving shared startup work intact.
     if (signal?.aborted) throw cancellationReason(signal)
     if (!this.#startupCurrent(marker)) return
@@ -359,22 +365,13 @@ export class MeasurementController implements MeasurementPort {
   async #runStartup(
     url: string,
     options: StartupOptions,
-    controller: AbortController,
+    lease: StartupWindow,
     marker: number,
   ): Promise<void> {
-    const lease = this.#startupLease
-    if (
-      lease.phase === 'available' ||
-      lease.phase === 'closed' ||
-      lease.controller !== controller ||
-      startupTransition(lease.phase, 'probe').reason !== 'accepted'
-    )
-      return
-    lease.phase = 'probing'
     const networkRevision = this.#networkRevision
     const current = () => this.#startupCurrent(marker) && this.#startupLease === lease
     const results: ProbeResult[] = []
-    const { startedTick, deadlineTick } = lease
+    const { controller, startedTick, deadlineTick } = lease
     let timer: (() => void) | null = null
     let sealed = false,
       releaseReason = 'complete',
@@ -420,9 +417,6 @@ export class MeasurementController implements MeasurementPort {
         (result) => {
           if (!accepting()) return
           results.push(result)
-          this.#startupState = Object.freeze({
-            ...this.#startupState!,
-          })
           if (
             result.valid &&
             startupDemandRatio(result.safeMbps ?? 0, this.routes.startupDemand(candidate)) >=
@@ -528,8 +522,7 @@ export class MeasurementController implements MeasurementPort {
         : winner
           ? ('unverified' as const)
           : ('none' as const)
-    const transition = startupTransition(lease.phase, result === 'none' ? 'exhausted' : result)
-    if (!current() || transition.reason !== 'accepted') return
+    if (!current()) return
     const decision = winner
       ? this.routes.commitStartupChoice(
           url,
@@ -728,8 +721,7 @@ export class MeasurementController implements MeasurementPort {
     this.#lastStatus = status
     if (this.#networkProtected()) {
       if (this.#running || this.#planning) this.cancel('network-protected')
-      if (this.#startupLease.phase === 'reserved' || this.#startupLease.phase === 'probing')
-        this.#closeStartup('network-protected')
+      if (this.#startupLease.phase === 'probing') this.#closeStartup('network-protected')
       if (!this.#connectionAllowed(status)) {
         this.cancel('playback-inactive')
         this.#snapshot = Object.freeze({
@@ -767,87 +759,91 @@ export class MeasurementController implements MeasurementPort {
     if (!status.representation || !status.demand || this.#running || this.#planning) return
     const planning = {}
     this.#planning = planning
-    this.#snapshot = Object.freeze({ ...this.#snapshot, state: 'waiting', reason: 'storage-lock' })
     const planningMarker = this.#marker
+    const owns = () => planningMarker === this.#marker && this.#planning === planning
     const round: HealthRound = {
       id: this.ids?.next('challenge') ?? '',
       slow,
+      lastSent: null,
       generation: null,
       priorityUnavailable: false,
     }
-    let running: MeasurementWork | null = null
     try {
-      let at = this.now()
-      let first: CommittedChallenge | null = null,
-        cursor = 0
-      await this.meta.withLock((lock) => {
-        if (planningMarker !== this.#marker || this.#planning !== planning) return
+      // A live read can only skip work. A positive decision still requires the shared lock.
+      if (this.now() - this.meta.get().lastChallengeAt < COOLDOWN_MS) {
+        if (owns())
+          this.#snapshot = Object.freeze({
+            ...this.#snapshot,
+            state: 'waiting',
+            reason: 'cross-tab-cooldown',
+          })
+        return
+      }
+      if (!owns()) return
+      this.#snapshot = Object.freeze({
+        ...this.#snapshot,
+        state: 'waiting',
+        reason: 'storage-lock',
+      })
+      const plan = await this.meta.withLock((lock) => {
         const current = this.#lastStatus
-        if (
-          !current ||
-          this.#unsafeReason(current, slow) ||
-          current.representation !== status.representation ||
-          !current.demand
-        )
-          return
-        at = this.now()
-        const meta = this.meta.get()
-        if (at - (Number(meta.lastChallengeAt) || 0) < COOLDOWN_MS) return
-        cursor = Math.max(0, Number(meta.catalogCursor) || 0)
-        first = this.#reserveChallenge(
+        if (!owns() || !current || current.representation !== status.representation) return
+        const at = this.now()
+        const previous = this.meta.get()
+        if (at - previous.lastChallengeAt < COOLDOWN_MS) return 'cross-tab-cooldown' as const
+        const cursor = previous.catalogCursor
+        const first = this.#reserveChallenge(
           current,
           this.#preferNative,
           new Set(),
           cursor,
           lock,
           round,
-          () => planningMarker === this.#marker && this.#planning === planning,
+          owns,
         )
-        if (!first?.url) return
+        if (!first?.url) return 'no-stale-candidate' as const
         if (
-          planningMarker !== this.#marker ||
-          this.#planning !== planning ||
+          !owns() ||
           (this.routes.isCatalogOnly() && first.decision.routeType !== 'catalog-generated')
         )
           return
         this.meta.update({ lastChallengeAt: at, catalogCursor: nextCursor(cursor) })
+        return { first, previous, at, cursor }
       })
-      if (planningMarker !== this.#marker || this.#planning !== planning) return
-      const current = this.#lastStatus
-      if (
-        !current ||
-        this.#unsafeReason(current, slow) ||
-        current.representation !== status.representation
-      )
-        return
-      const planned = first as CommittedChallenge | null
-      if (
-        planned &&
-        this.routes.isCatalogOnly() &&
-        planned.decision.routeType !== 'catalog-generated'
-      )
-        return
-      if (!planned?.url) {
-        const cooldown = at - (Number(this.meta.get().lastChallengeAt) || 0) < COOLDOWN_MS
-        this.#snapshot = Object.freeze({
-          ...this.#snapshot,
-          state: 'waiting',
-          reason: cooldown ? 'cross-tab-cooldown' : 'no-stale-candidate',
-        })
+      if (!owns() || !plan) return
+      if (typeof plan === 'string') {
+        this.#snapshot = Object.freeze({ ...this.#snapshot, state: 'waiting', reason: plan })
         return
       }
-      this.#preferNative = !this.#preferNative
-      const controller = new AbortController(),
-        marker = this.#marker
-      running = { controller, marker, slow }
-      this.#running = running
-      await this.#runRound(planned, status, controller, marker, cursor, round)
+      const { first, previous, at, cursor } = plan
+      if (this.routes.isCatalogOnly() && first.decision.routeType !== 'catalog-generated') return
+      const controller = new AbortController()
+      this.#running = { controller, slow }
+      await this.#runRound(first, status, controller, planningMarker, cursor, round)
+      const generation = round.generation
+      if (round.lastSent || !generation || !owns()) return
+      // Only undo this exact unsent reservation. Never roll back a peer or a priority claim.
+      await this.meta.withLock((lock) => {
+        if (
+          !lock?.exclusive ||
+          !owns() ||
+          !first.isCurrent() ||
+          !this.meta.coordinationCurrent?.(generation)
+        )
+          return
+        const current = this.meta.get()
+        if (
+          current.lastChallengeAt !== at ||
+          current.catalogCursor !== nextCursor(cursor) ||
+          !owns()
+        )
+          return
+        this.meta.update(previous)
+        first.releaseUnsent()
+      })
     } catch {
-      if (
-        planningMarker === this.#marker &&
-        this.#planning === planning &&
-        (!running || (this.#running === running && !running.controller.signal.aborted))
-      ) {
+      // Stopping the probe does not detach the storage work. A reset does.
+      if (owns()) {
         this.#failedAt = this.now()
         this.#snapshot = Object.freeze({
           ...this.#snapshot,
@@ -856,8 +852,10 @@ export class MeasurementController implements MeasurementPort {
         })
       }
     } finally {
-      if (running && this.#running === running) this.#running = null
-      if (this.#planning === planning) this.#planning = null
+      if (owns()) {
+        this.#running = null
+        this.#planning = null
+      }
     }
   }
 
@@ -992,7 +990,7 @@ export class MeasurementController implements MeasurementPort {
           sizeKnown: range?.sizeKnown ?? false,
         },
       })
-      await this.#runCandidate(applied, status.demand!, controller, marker, range, round.slow)
+      await this.#runCandidate(applied, status.demand!, controller, marker, range, round)
       if (
         index + 1 === limit ||
         controller.signal.aborted ||
@@ -1024,12 +1022,16 @@ export class MeasurementController implements MeasurementPort {
       controller.signal.aborted &&
       marker === this.#marker &&
       this.#running?.controller === controller
-    )
+    ) {
+      // A previous dispatch has already spent the shared quota. Release only
+      // the unused local attempt for the next station.
+      if (round.lastSent && next && next !== round.lastSent) next.releaseUnsent()
       this.#snapshot = Object.freeze({
         ...this.#snapshot,
         state: 'cancelled',
         reason: String(controller.signal.reason ?? 'cancelled').slice(0, 48),
       })
+    }
   }
 
   async #runCandidate(
@@ -1038,8 +1040,9 @@ export class MeasurementController implements MeasurementPort {
     round: AbortController,
     marker: number,
     range: RoundRange | null,
-    slow: boolean,
+    health: HealthRound,
   ): Promise<void> {
+    const { slow } = health
     // Retain the injected clock evaluation before demand and probe setup.
     this.now()
     const limit = healthProbeLimit(demand)
@@ -1059,42 +1062,31 @@ export class MeasurementController implements MeasurementPort {
       applied.decision.routeType === 'catalog-generated' &&
       mediaIdentity(source) === mediaIdentity(applied.url!)
     const startByte = usesRange ? range!.startByte : 0
-    const workCurrent = (): boolean =>
-      !this.#networkProtected() &&
-      (!slow || (!!this.#lastStatus && !this.#unsafeReason(this.#lastStatus, true, true))) &&
+    const owned = (): boolean =>
       !this.#disposed &&
       marker === this.#marker &&
       this.#running?.controller === round &&
       !round.signal.aborted
+    const workCurrent = (): boolean =>
+      (slow
+        ? !!this.#lastStatus && !this.#unsafeReason(this.#lastStatus, true, true)
+        : !this.#networkProtected()) && owned()
     try {
-      if (!applied.isCurrent()) {
+      // Recheck the launch threshold once. The lower threshold applies only in flight.
+      const reason = this.#lastStatus
+        ? this.#unsafeReason(this.#lastStatus, slow)
+        : 'no-representation'
+      if (reason || (slow && started === null)) {
+        round.abort(reason ?? 'monotonic-unavailable')
+        return
+      }
+      // The live buffer read can revoke the selected route or the entire round.
+      if (!applied.isCurrent() || !owned() || controller.signal.aborted) {
         round.abort('source-changed')
         return
       }
-      if (!this.isActuallyVisible()) {
-        round.abort('hidden')
-        return
-      }
-      if (
-        !workCurrent() ||
-        controller.signal.aborted ||
-        (slow &&
-          (started === null || !this.#lastStatus || this.#unsafeReason(this.#lastStatus, true)))
-      )
-        return
-      // The final live buffer read may reenter and revoke the selected route.
-      if (
-        slow &&
-        (!applied.isCurrent() ||
-          marker !== this.#marker ||
-          controller.signal.aborted ||
-          round.signal.aborted ||
-          this.#running?.controller !== round ||
-          this.#disposed)
-      ) {
-        round.abort('source-changed')
-        return
-      }
+      if (!health.lastSent) this.#preferNative = !this.#preferNative
+      health.lastSent = applied
       const pending = this.probe.read({
         url: applied.url,
         host: applied.decision.host,

@@ -164,8 +164,8 @@ async function healthVisibility(artifact: Artifact, hide: 'before-lock' | 'after
     const cooldown = page.memory.get(metaKey) as { lastChallengeAt?: number } | undefined
     if (hide === 'never') assert.ok(probeSends.length > 0)
     else assert.equal(probeSends.length, 0, 'native visibility must be current before dispatch')
-    if (hide === 'before-lock') assert.equal(cooldown?.lastChallengeAt ?? 0, 0)
-    else assert.ok(cooldown?.lastChallengeAt, 'the foreground reservation consumed its cooldown')
+    if (hide === 'never') assert.ok(cooldown?.lastChallengeAt)
+    else assert.equal(cooldown?.lastChallengeAt ?? 0, 0, 'no request left the page')
   })
 }
 

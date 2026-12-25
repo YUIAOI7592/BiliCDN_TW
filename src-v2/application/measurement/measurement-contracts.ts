@@ -27,7 +27,7 @@ export interface MeasurementSnapshot {
   readonly host: string | null
   readonly range?: { readonly mode: 'head' | 'middle'; readonly sizeKnown: boolean }
   readonly startup?: {
-    readonly state: 'idle' | 'reserved' | 'running' | 'complete' | 'skipped' | 'cancelled'
+    readonly state: 'idle' | 'running' | 'complete' | 'skipped' | 'cancelled'
     readonly result?: 'adequate' | 'insufficient' | 'unverified' | 'none'
     readonly deadlineAt?: number
     readonly reason: string

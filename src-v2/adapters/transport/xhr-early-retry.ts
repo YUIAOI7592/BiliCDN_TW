@@ -14,9 +14,7 @@ import { type TransportContext, sameUrl } from './transport-context.ts'
 interface Flight {
   readonly xhr: XMLHttpRequest
   readonly meta: XhrMeta
-  readonly range: string
-  readonly start: number
-  readonly end: number
+  readonly range: ClosedByteRange
   loaded: number
   total: number | null
   samples: { at: number; bytes: number }[]
@@ -162,17 +160,17 @@ export class XhrEarlyRetry implements InFlightVideoPort {
       const value = Reflect.apply(this.#header!, xhr, ['Content-Range'])
       const parsed =
         typeof value === 'string'
-          ? parseProbeRange(value, flight.start, flight.end - flight.start + 1)
+          ? parseProbeRange(value, flight.range.start, flight.range.length)
           : null
-      if (!parsed || parsed.endByte !== flight.end) return false
-      flight.total = parsed.endByte - parsed.startByte + 1
+      if (!parsed || parsed.endByte !== flight.range.end) return false
+      flight.total = flight.range.length
       return true
     } catch {
       return false
     }
   }
 
-  register(xhr: XMLHttpRequest, meta: XhrMeta): void {
+  register(xhr: XMLHttpRequest, meta: XhrMeta, range: ClosedByteRange): void {
     if (
       !this.#enabled() ||
       this.metadata(xhr) !== meta ||
@@ -189,19 +187,10 @@ export class XhrEarlyRetry implements InFlightVideoPort {
       return
     try {
       if (this.#timeout(xhr) !== 0 || !/\.m4s$/i.test(new URL(meta.targetUrl).pathname)) return
-      const headers = meta.headers.filter(([name]) => name.toLowerCase() === 'range')
-      if (headers.length !== 1) return
-      const range = /^bytes=(\d+)-(\d+)$/.exec(headers[0]![1].trim())
-      if (!range) return
-      const start = Number(range[1]),
-        end = Number(range[2])
-      if (![start, end].every(Number.isSafeInteger) || start < 0 || end < start) return
       this.#active.set(meta.request.requestId, {
         xhr,
         meta,
-        range: `bytes=${start}-${end}`,
-        start,
-        end,
+        range,
         loaded: 0,
         total: null,
         samples: [],
@@ -342,19 +331,16 @@ export class XhrEarlyRetry implements InFlightVideoPort {
   select(
     xhr: XMLHttpRequest,
     meta: XhrMeta,
-    mediaRange: ClosedByteRange | null,
+    range: ClosedByteRange,
+    mediaRangeEligible: boolean,
   ): AppliedRouteDecision | null {
     if (!this.#enabled() || !meta.async || meta.method !== 'GET') return null
-    const headers = meta.headers.filter(([name]) => name.toLowerCase() === 'range')
-    if (headers.length !== 1) return null
-    const range = /^bytes=(\d+)-(\d+)$/.exec(headers[0]![1].trim())
-    if (!range) return null
-    const normalized = `bytes=${Number(range[1])}-${Number(range[2])}`
     for (const action of this.#actions.values()) {
       if (
         action.state !== 'timedout' ||
         this.context.now() >= action.permit.expiresAt ||
-        action.flight.range !== normalized ||
+        action.flight.range.start !== range.start ||
+        action.flight.range.end !== range.end ||
         (action.flight.xhr === xhr && action.flight.meta === meta)
       )
         continue
@@ -363,7 +349,7 @@ export class XhrEarlyRetry implements InFlightVideoPort {
       const applied = this.routes!.applyEarlyRetry(
         meta.originalUrl,
         action.permit,
-        mediaRange !== null,
+        mediaRangeEligible,
       )
       if (applied) {
         if (!action.replacement)
@@ -433,7 +419,7 @@ export class XhrEarlyRetry implements InFlightVideoPort {
           !meta.rangeInvalid &&
           direct &&
           flight?.total !== null &&
-          flight?.loaded === action.flight.end - action.flight.start + 1
+          flight?.loaded === action.flight.range.length
             ? 'succeeded'
             : 'failed'
       }

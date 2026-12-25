@@ -6,6 +6,7 @@ import { test, type TestContext } from 'node:test'
 import assert from 'node:assert/strict'
 import { RecoveryController } from '../../../src-v2/application/playback/recovery-controller.ts'
 import { PlayerMonitor } from '../../../src-v2/application/playback/player-monitor.ts'
+import { RuntimeController } from '../../../src-v2/application/runtime-controller.ts'
 import { RouteCoordinator } from '../../../src-v2/application/routing/route-coordinator.ts'
 import { TransportContext } from '../../../src-v2/adapters/transport/transport-context.ts'
 import { MeasurementController } from '../../../src-v2/application/measurement/measurement-controller.ts'
@@ -26,6 +27,7 @@ import { deferred } from '../../support/deferred.ts'
 import { testScope } from '../../support/scope.ts'
 import { playurlResult } from '../../support/playurl.ts'
 import { monitorRoutes, monitorMeasurement } from '../../support/controllers.ts'
+import { rescuePlayerFixture } from '../../support/rescue-player.ts'
 
 const rootUrl = 'https://upos-sz-mirrorali.bilivideo.com/upgcxcode/c/d/2.m4s?k=synthetic'
 
@@ -502,6 +504,207 @@ test('C-01 media error on first healthy snapshot prevents all restore side effec
   assert.deepEqual(f.effects.rates, [])
   assert.equal(f.effects.plays, 0)
   assert.equal(f.recovery.snapshot().reason, 'media-error')
+})
+
+async function playbackRuntime(t: TestContext, rate: number) {
+  const p = rescuePlayerFixture(t, rate),
+    { clock, scope, player } = p
+  const { session, routes, settings, vault, transport } = routeFixture(
+    scope,
+    clock,
+    new FakeStorage(),
+  )
+  await settings.update({ considerNativeSources: true })
+  const applied = routes.apply(rootUrl),
+    start = clock.now()
+  assert.ok(applied.url)
+  const request = transport.request(
+    applied,
+    rootUrl,
+    applied.url,
+    start,
+    'GET',
+    300000,
+    'xhr-terminal',
+  )
+  routes.requestStarted(request)
+  transport.noteDispatch(request, true)
+  assert.ok(routes.recoveryEligible(request))
+  const recovery = scope.own(
+    new RecoveryController(
+      player,
+      clock.now,
+      p.environment.isActuallyVisible,
+      () => {
+        const owner = routes.latestRequested('video')
+        return () =>
+          !!owner &&
+          routes.recoveryEligible(owner) &&
+          routes.latestRequested('video')?.representation === owner.representation
+      },
+      () => routes.networkProtected('video'),
+    ),
+  )
+  const measurement = { ...monitorMeasurement(), reset() {} }
+  const monitor = scope.own(
+    new PlayerMonitor(
+      player,
+      session,
+      settings,
+      vault,
+      routes,
+      measurement,
+      recovery,
+      p.environment.isActuallyVisible,
+      clock.now,
+      clock,
+      undefined,
+      () => clock.monotonicNow(),
+    ),
+  )
+  const runtime = scope.own(
+    new RuntimeController(
+      settings,
+      routes,
+      player,
+      monitor,
+      measurement,
+      recovery,
+      { setEnabled() {} },
+      { subscribeEpoch: () => () => {} },
+    ),
+  )
+  runtime.install()
+  const fallbacks: number[] = []
+  scope.defer(
+    routes.subscribe((event) => {
+      if (event.type === 'recovery' && event.action.action === 'route-fallback')
+        fallbacks.push(clock.now() - start)
+    }),
+  )
+  const video = p.video()
+  Object.assign(video, { readyState: 2, currentTime: 0, frames: 1 })
+  runtime.start()
+  const progress = () => {
+    video.currentTime += rate
+    video.frames += 30
+    clock.advance(1000)
+  }
+  return { scope, clock, monitor, recovery, video, start, fallbacks, progress, routes, request }
+}
+
+for (const rate of [1, 2]) {
+  test(`V246 cold fallback preserves the four-second reload deadline at ${rate}x`, async (t) => {
+    const f = await playbackRuntime(t, rate)
+    f.clock.advance(14_999)
+    assert.deepEqual(f.fallbacks, [])
+    f.clock.advance(1)
+    assert.deepEqual(f.fallbacks, [15_000])
+    assert.equal(f.recovery.snapshot().source, 'startup-failure')
+    assert.equal(f.recovery.snapshot().deadlineAt, f.start + 19_000)
+    f.clock.advance(3999)
+    assert.equal(f.recovery.snapshot().reloadCount, 0)
+    f.clock.advance(1)
+    assert.equal(f.recovery.snapshot().reloadCount, 1)
+    f.clock.advance(45_000)
+    assert.equal(f.recovery.snapshot().reloadCount, 1)
+    assert.deepEqual(f.fallbacks, [15_000])
+  })
+
+  for (const advances of [1, 2])
+    test(`V246 stall after ${advances} progress sample${advances === 1 ? '' : 's'} keeps its reload at ${rate}x`, async (t) => {
+      const f = await playbackRuntime(t, rate)
+      f.progress()
+      f.clock.advance(7000)
+      const stall = f.monitor.snapshot().stall
+      assert.ok(stall)
+      assert.equal(stall.reloadAt, f.start + 14_000)
+      assert.deepEqual(f.fallbacks, [8000])
+      for (let i = 0; i < advances; i++) f.progress()
+      const latest = f.video.currentTime
+      f.clock.advance(stall.reloadAt - f.clock.now() - 1)
+      assert.equal(f.monitor.snapshot().stall?.id, stall.id)
+      assert.equal(f.recovery.snapshot().reloadCount, 0)
+      f.clock.advance(1)
+      assert.equal(f.recovery.snapshot().reloadCount, 1)
+      assert.equal(f.recovery.snapshot().savedPositionSec, latest)
+      f.clock.advance(45_000)
+      assert.deepEqual(f.fallbacks, [8000])
+      assert.equal(f.recovery.snapshot().reloadCount, 1)
+    })
+}
+
+test('V246 transport-initiated startup fallback keeps the regular route intent', async (t) => {
+  const f = await playbackRuntime(t, 1)
+  assert.ok(f.request.representation)
+  const decision = f.routes.recoverStartup(
+    f.request.representation,
+    { kind: 'video', requiredMbps: 4, highDemand: false },
+    f.request.targetHost,
+    [],
+  )
+  assert.equal(decision?.reason, 'startup-stall-fallback')
+  assert.deepEqual(f.fallbacks, [0])
+  assert.equal(f.recovery.snapshot().source, 'route-failure')
+})
+
+test('V246 sustained progress after fallback does not trigger an unused reload', async (t) => {
+  const f = await playbackRuntime(t, 2)
+  f.progress()
+  f.clock.advance(7000)
+  f.video.buffered = { length: 1, start: () => 0, end: () => 100 }
+  for (let i = 0; i < 20; i++) f.progress()
+  assert.deepEqual(f.fallbacks, [8000])
+  assert.equal(f.recovery.snapshot().reloadCount, 0)
+  assert.equal(f.monitor.snapshot().stall, null)
+})
+
+test('V246 stall after progress across a sampling gap retains its original deadline', async (t) => {
+  const f = await playbackRuntime(t, 2)
+  f.progress()
+  f.clock.advance(7000)
+  f.clock.monotonicNow = () => f.clock.now() + 2000
+  f.progress()
+  assert.equal(f.monitor.snapshot().progressObservation, 'gap-progress')
+  f.clock.advance(5000)
+  assert.equal(f.recovery.snapshot().reloadCount, 1)
+  assert.equal(f.recovery.snapshot().savedPositionSec, f.video.currentTime)
+  assert.deepEqual(f.fallbacks, [8000])
+})
+
+test('V246 stall after brief progress cannot reload a paused player', async (t) => {
+  const f = await playbackRuntime(t, 2)
+  f.progress()
+  f.clock.advance(7000)
+  f.progress()
+  f.video.paused = true
+  f.clock.advance(45_000)
+  assert.equal(f.recovery.snapshot().reloadCount, 0)
+  assert.equal(f.monitor.snapshot().stall, null)
+  assert.deepEqual(f.fallbacks, [8000])
+})
+
+test('V246 cold fallback yields to natural playback before its deadline', async (t) => {
+  const f = await playbackRuntime(t, 2)
+  f.clock.advance(15_000)
+  for (let i = 0; i < 6; i++) f.progress()
+  assert.deepEqual(f.fallbacks, [15_000])
+  assert.equal(f.recovery.snapshot().reloadCount, 0)
+  assert.equal(f.recovery.snapshot().state, 'recovered')
+})
+
+test('V246 cold fallback cannot adopt a pause during route notification', async (t) => {
+  const f = await playbackRuntime(t, 1)
+  f.scope.defer(
+    f.routes.subscribe((event) => {
+      if (event.type === 'recovery' && event.action.action === 'route-fallback')
+        f.video.paused = true
+    }),
+  )
+  f.clock.advance(19_000)
+  assert.deepEqual(f.fallbacks, [15_000])
+  assert.equal(f.recovery.snapshot().reloadCount, 0)
+  assert.equal(f.recovery.isRecovering(), false)
 })
 
 function stalledStartup(t: TestContext, initialPosition: number, progressing = false) {

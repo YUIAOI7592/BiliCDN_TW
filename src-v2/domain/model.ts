@@ -34,9 +34,3 @@ export const requestId = (value: string): RequestId => value as RequestId
 export const recoveryActionId = (value: string): RecoveryActionId => value as RecoveryActionId
 
 export const signedRouteHandle = (value: string): SignedRouteHandle => value as SignedRouteHandle
-
-export interface FlowTransition<S, E> {
-  readonly next: S
-  readonly effects: readonly E[]
-  readonly reason: 'accepted' | 'illegal-event' | 'terminal'
-}

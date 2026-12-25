@@ -9,12 +9,48 @@ import {
 import { assessDemandRatio, chooseRoute, rankRoutes } from '../../../src-v2/domain/routing.ts'
 import { decisionId } from '../../../src-v2/domain/model.ts'
 import { TRUSTED_CATALOG } from '../../../src-v2/domain/catalog.ts'
+import { catalogCandidates } from '../../../src-v2/domain/route-policy.ts'
 import {
   parseMediaUrl,
   replaceUrlHost,
   isOversizedBilibiliMedia,
   MEDIA_URL_MAX_LENGTH,
 } from '../../../src-v2/domain/url-policy.ts'
+
+test('V246 ranking: circuit and capacity share one evidence read per candidate', () => {
+  const candidates = catalogCandidates('video')
+  const reads: string[] = []
+  const ranking = rankRoutes(
+    {
+      candidates,
+      evidenceFor: (host, kind) => {
+        reads.push(host)
+        return { ...emptyEvidence(host, kind), circuitUntil: host === TRUSTED_CATALOG[0] ? 2 : 0 }
+      },
+      restrictions: {
+        blackHosts: new Set(),
+        deadHosts: new Set(),
+        disabledCatalogHosts: new Set(),
+        defaultUnavailableHosts: new Set(),
+        hostLocked: new Set(),
+      },
+      demand: { kind: 'video', requiredMbps: 4, highDemand: false },
+      fixedHost: null,
+      current: null,
+      boundary: 'request',
+      failedHost: null,
+    },
+    1,
+  )
+  assert.deepEqual(
+    reads,
+    candidates.map((candidate) => candidate.host),
+  )
+  assert.deepEqual(
+    ranking.filter((row) => !row.eligible).map((row) => row.candidate.host),
+    [TRUSTED_CATALOG[0]],
+  )
+})
 
 test('V2219 media path recognition preserves the rewrite limit and oversized host boundary', () => {
   for (const [path, kind] of [

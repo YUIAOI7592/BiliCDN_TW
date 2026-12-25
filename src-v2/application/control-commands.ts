@@ -5,7 +5,6 @@ import {
   type ControlRestrictionsPort,
   type ControlEvidencePort,
   type ControlMetaPort,
-  type ControlRoutesPort,
 } from './control-ports.ts'
 export class ControlCommands implements ControlCommandPort {
   constructor(
@@ -13,7 +12,6 @@ export class ControlCommands implements ControlCommandPort {
     private readonly restrictions: ControlRestrictionsPort,
     private readonly evidence: ControlEvidencePort,
     private readonly meta: ControlMetaPort,
-    private readonly routes: ControlRoutesPort,
   ) {}
   updateSettings(change: SettingsChange): Promise<SettingsState> {
     return this.settings.update(change)
@@ -28,6 +26,5 @@ export class ControlCommands implements ControlCommandPort {
   }
   async resetSettings(): Promise<void> {
     await this.settings.reset()
-    this.routes.invalidateForUserSetting()
   }
 }

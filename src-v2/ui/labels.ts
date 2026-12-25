@@ -137,6 +137,7 @@ export const startupLabel = (state: unknown, reason: unknown, result?: unknown):
       reason,
       {
         disabled: '腳本停用，已取消起播測速',
+        seeking: '正在跳轉，已結束起播測速',
         'route-policy-changed': '路線設定已變更，已取消起播測速',
         generation: '播放內容已變更，已取消起播測速',
       },

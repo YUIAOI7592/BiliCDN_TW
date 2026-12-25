@@ -3,7 +3,7 @@ export function parseProbeRange(
   startByte: number,
   limit: number,
 ): ProbeRange | null {
-  const match = /^bytes (\d+)-(\d+)\/(\d+)$/.exec(value)
+  const match = /^bytes (\d+)-(\d+)\/(\d+)$/i.exec(value)
   if (!match) return null
   const start = Number(match[1]),
     end = Number(match[2]),

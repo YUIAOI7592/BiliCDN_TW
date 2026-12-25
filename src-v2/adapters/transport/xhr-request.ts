@@ -190,6 +190,14 @@ export function createXhrCompletion(
     meta.bytes = native ? nativeBytes : Math.max(meta.bytes, loaded || 0)
     if (event.isTrusted && event.target === xhr && current()) retry.progress(xhr, meta, loaded)
   }
+  const finish = (status: number): void => {
+    meta.settled = true
+    meta.cleanup()
+    if (meta.responseAt > 0 || status > 0) {
+      self.count('responseObserved')
+      self.noteResponse(meta.request, Number(status) || 0)
+    }
+  }
   const settle = (
     outcome: 'success' | 'abort' | 'failure',
     failure?: FailureKind,
@@ -197,6 +205,11 @@ export function createXhrCompletion(
     event?: Event,
   ): void => {
     if (meta.settled || !current()) return
+    if (!meta.applied || !meta.request) {
+      const status = readStatus()
+      if (current() && !meta.settled) finish(status)
+      return
+    }
     if (segment && readers && event) {
       if (!event.isTrusted) return
       if (event.type === 'load' && readers.readyState.call(xhr) !== 4) return
@@ -240,13 +253,7 @@ export function createXhrCompletion(
       }
     })()
     if (!current() || meta.settled) return
-    meta.settled = true
-    meta.cleanup()
-    if (meta.responseAt > 0 || status > 0) {
-      self.count('responseObserved')
-      self.noteResponse(meta.request, Number(status) || 0)
-    }
-    if (!meta.applied || !meta.request) return
+    finish(status)
     const mediaRangeIssue = segment?.issue(status)
     const observation = self.observation(
       meta.request,

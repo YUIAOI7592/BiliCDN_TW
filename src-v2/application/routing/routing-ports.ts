@@ -22,6 +22,7 @@ export interface RoutingRestrictionsReader extends RouteRestrictionsPort {}
 export interface RoutingPolicyReader {
   readonly vault: RoutingVaultReader
   isCatalogOnly(): boolean
+  hostLocked(streamKey: string | null): boolean
   hardRestriction(host: string, kind: MediaKind | null): HardRestriction | null
   catalogSource(context: RouteIdentity, requested?: string): string | null
   incompatible(url: string, host: string): boolean

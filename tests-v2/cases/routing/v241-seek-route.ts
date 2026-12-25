@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict'
 import { test, type TestContext } from 'node:test'
 import { TRUSTED_CATALOG } from '../../../src-v2/domain/catalog.ts'
+import { measuredTiming } from '../../../src-v2/domain/measurement-time.ts'
 import { type TransportObservation } from '../../../src-v2/domain/transport-model.ts'
 import { SharedEvidenceStorage } from '../../support/shared-evidence-storage.ts'
 import { testScope } from '../../support/scope.ts'
@@ -430,6 +431,77 @@ test('V241 seek route: a new gesture during storage cannot inherit an earlier de
 
 const mpd = { source: 'player-mpd' } as const
 
+for (const valid of [1, 2]) {
+  const label = valid === 1 ? '1 timed delivery' : '2 timed deliveries'
+  test(`V246 retry: untimed body cannot count or veto ${label}`, async (t) => {
+    const f = await scene(t, basisXhr, 1, false, { secondary: 0, primaryMbps: 20 })
+    for (let i = 0; i <= valid; i++) {
+      if (i) f.clock.advance(1000)
+      const work = f.dispatch()
+      assert.equal(work.request.targetHost, f.old.host)
+      await f.response(work, {
+        retryVerifiedBytes: bytes,
+        ...measuredTiming(0, i ? 10 : 100, 100),
+      })
+    }
+    const next = f.routes
+      .startupOptions(f.url)
+      ?.candidates.find((candidate) => candidate.host !== f.old.host)
+    assert.ok(next)
+    assert.ok(f.routes.commitStartupChoice(f.url, next, 'retry-fixture-owned-route'))
+    const { request } = f.dispatch()
+    assert.equal(request.targetHost, next.host)
+    assert.ok(f.routes.earlyRetryRequestCurrent(request))
+    const demand = { kind: 'video', requiredMbps: 4, highDemand: false } as const
+    const alternatives = f.routes.earlyRetryAlternatives(request, demand)
+    if (valid === 1) {
+      assert.deepEqual(alternatives, [])
+      assert.equal(f.routes.prepareEarlyRetry(request, f.old.host, demand), null)
+    } else {
+      assert.equal(alternatives.length, 1)
+      assert.equal(alternatives[0]?.host, f.old.host)
+      assert.equal(alternatives[0]?.successCount, 2)
+      assert.equal(alternatives[0]?.ttfbMs, 10)
+      const permit = f.routes.prepareEarlyRetry(request, f.old.host, demand)
+      assert.ok(permit)
+      f.routes.revokeEarlyRetry(permit)
+    }
+  })
+}
+
+const disconnected = {
+  status: 0,
+  outcome: 'failure',
+  bytes: 0,
+  finalHost: null,
+  failureKind: 'network',
+  responseUrlMatchesRequest: false,
+} as const
+
+test('V246 403: Catalog-only challenges and reconnects exclude just the denied pairing', async (t) => {
+  const f = await scene(t, basisFetch, 2, false, { secondary: 0 })
+  const denied = f.dispatch()
+  await f.response(denied, { status: 403, outcome: 'failure', bytes: 0 })
+  const first = f.dispatch()
+  assert.notEqual(first.request.targetHost, denied.request.targetHost)
+  await f.response(first, disconnected)
+  const second = f.dispatch()
+  assert.notEqual(second.request.targetHost, first.request.targetHost)
+  assert.notEqual(second.request.targetHost, denied.request.targetHost)
+  await f.response(second, disconnected)
+  assert.ok(f.routes.networkProtected('video'))
+  f.clock.advance(2000)
+  const probe = f.routes.networkProbe()
+  assert.ok(probe)
+  assert.notEqual(probe.host, denied.request.targetHost)
+  assert.ok(await probe.accept(() => true))
+  assert.equal(f.routes.networkProtected('video'), false)
+  const proposal = f.routes.proposeChallenge(denied.applied.context!.representation, false)
+  assert.ok(proposal)
+  assert.notEqual(proposal.candidate.host, denied.request.targetHost)
+  assert.ok(f.routes.commitChallenge(proposal))
+})
+
 async function lockedOrigin(t: TestContext, separateSignature = true, trusted = false) {
   const f = await scene(t, basisFetch, 1, true, { ...(trusted ? {} : mpd), separateSignature })
   const catalog = f.routes
@@ -449,6 +521,134 @@ async function lockedOrigin(t: TestContext, separateSignature = true, trusted = 
   const pass = () => start(f, rejected.applied.url!, ++serial, 'video', basisFetch, bytes, true)
   return { f, plan, rejected, pass }
 }
+
+test('V246 403: the locked manifest advertises only the permitted original', async (t) => {
+  const { f } = await lockedOrigin(t, false, true)
+  const rep = f.vault.match(f.url).context!.representation
+  const decision = f.routes.plan(
+    rep,
+    { kind: 'video', requiredMbps: 5, highDemand: false },
+    'output-preview',
+  )
+  assert.deepEqual(f.routes.playerOutput(rep, f.url, decision, [f.url, f.backup]), {
+    primary: f.url,
+    backups: [],
+  })
+  assert.equal(f.routes.apply(f.backup).url, f.backup)
+})
+
+test('V246 403: only a new exact primary delivery clears a locked outage', async (t) => {
+  const { f, plan, pass } = await lockedOrigin(t, false, true)
+  const failed = f.dispatch()
+  await f.response(failed, disconnected)
+  assert.ok(f.routes.networkProtected('video'))
+  assert.deepEqual(f.routes.snapshot().activePlan, plan)
+  f.clock.advance(2000)
+  assert.equal(f.routes.networkProbe(), null)
+  await f.response(pass())
+  assert.ok(f.routes.networkProtected('video'))
+  await f.response(start(f, f.backup, 810, 'video', basisFetch, bytes, true))
+  assert.ok(f.routes.networkProtected('video'))
+  const fresh = f.dispatch()
+  assert.equal(fresh.request.decisionId, plan.id)
+  assert.equal(fresh.applied.lockedEntry?.role, 'primary')
+  await f.response(fresh)
+  assert.equal(f.routes.networkProtected('video'), false)
+})
+
+test('V246 403: fixed and automatic policy changes preserve the denied pairing', async (t) => {
+  const { f, rejected } = await lockedOrigin(t, false, true)
+  const rep = rejected.applied.context!.representation
+  await f.settings.update({ fixedHost: rejected.request.targetHost })
+  f.routes.invalidateForUserSetting()
+  assert.equal(f.routes.apply(f.url).url, null)
+  const fixedHost = TRUSTED_CATALOG.find((host) => host !== rejected.request.targetHost)!
+  await f.settings.update({ fixedHost })
+  f.routes.invalidateForUserSetting()
+  const fixed = f.dispatch()
+  assert.equal(fixed.request.targetHost, fixedHost)
+  await f.response(fixed, disconnected)
+  f.clock.advance(2000)
+  const attempt = f.routes.networkProbe()
+  assert.ok(attempt)
+  assert.equal(attempt.host, fixedHost)
+  await f.settings.update({ fixedHost: null, considerNativeSources: false })
+  f.routes.invalidateForUserSetting()
+  assert.equal(await attempt.accept(() => true), false)
+  const proposal = f.routes.proposeChallenge(rep, false)
+  assert.ok(proposal)
+  assert.notEqual(proposal.candidate.host, rejected.request.targetHost)
+  await f.settings.update({ considerNativeSources: true })
+  f.routes.invalidateForUserSetting()
+  assert.equal(f.routes.commitChallenge(proposal), null)
+  assert.equal(f.routes.proposeChallenge(rep, false), null)
+  const primary = f.dispatch()
+  assert.equal(primary.applied.lockedEntry?.role, 'primary')
+  assert.equal(primary.applied.url, f.url)
+  await f.response(primary)
+  assert.equal(f.session.get().affinity, null)
+  const confirmed = f.dispatch()
+  assert.equal(confirmed.request.decisionId, primary.request.decisionId)
+  await f.response(confirmed)
+  assert.equal(f.session.get().affinity?.decisionId, primary.request.decisionId)
+})
+
+for (const reason of ['black', 'invalid'])
+  test(`V246 403: ${reason} original cannot promote a locked backup or stale preflight`, async (t) => {
+    const f = await scene(t, basisFetch, 1, true, { secondary: 0 })
+    const rep = f.old.representation!
+    const before = f.routes.startupOptions(f.url)?.candidates
+    const catalog = before?.find((c) => c.type === 'catalog-generated' && c.host !== f.next)
+    assert.ok(catalog)
+    const stale = f.routes.startupFallback(f.url, new Set([catalog.host, f.old.host]))
+    assert.ok(stale)
+    assert.ok(f.routes.commitStartupChoice(f.url, catalog, 'test-preflight'))
+    const denied = f.dispatch()
+    assert.equal(denied.request.targetHost, catalog.host)
+    if (reason === 'black')
+      await f.restrictions.add({
+        host: f.old.host,
+        type: 'black',
+        kind: 'all',
+        reason: 'locked',
+        expireAt: f.clock.now() + 60_000,
+      })
+    else f.vault.invalidate(rep, f.old.host)
+    await f.response(denied, { status: 403, outcome: 'failure', bytes: 0 })
+    assert.equal(f.routes.snapshot().fallback.video?.plannedHost, undefined)
+    assert.notEqual(f.routes.snapshot().activePlan?.id, denied.request.decisionId)
+    assert.equal(f.routes.recoveryEligible(denied.request), false)
+    assert.equal(f.routes.apply(f.url).url, null)
+    assert.equal(f.routes.apply(f.backup).url, f.backup)
+    assert.equal(f.routes.startupFallback(f.url, new Set()), null)
+    assert.equal(f.routes.startupDemand(stale), null)
+    assert.equal(f.routes.commitStartupChoice(f.url, stale, 'stale'), null)
+    const demand = { kind: 'video', requiredMbps: 5, highDemand: false } as const
+    const preview = f.routes.plan(rep, demand, 'output-preview')
+    assert.equal(preview.action, 'block')
+    assert.deepEqual(f.routes.playerOutput(rep, f.url, preview, [f.url, f.backup]), {
+      primary: '',
+      backups: [],
+    })
+    assert.equal(
+      f.routes.recover(rep, demand, 'watchdog', denied.request.targetHost).action,
+      'block',
+    )
+    if (reason === 'black') {
+      f.clock.advance(60_000)
+      const fresh = f.dispatch()
+      assert.equal(fresh.applied.lockedEntry?.role, 'primary')
+      assert.equal(fresh.applied.url, f.url)
+    }
+  })
+
+test('V246 403: late preflight exhaustion cannot replace the locked plan', async (t) => {
+  const { f, plan, rejected } = await lockedOrigin(t, false, true)
+  assert.equal(f.routes.commitStartupChoice(f.url, null, 'startup-exhausted'), null)
+  assert.equal(f.routes.snapshot().activePlan?.id, plan.id)
+  assert.equal(f.routes.apply(rejected.applied.url!).url, f.url)
+  assert.equal(f.dispatch().applied.lockedEntry?.role, 'primary')
+})
 
 for (const trusted of [false, true])
   test(`V244 403: exact ${trusted ? 'API' : 'MPD'} origin and backup retain distinct ownership`, async (t) => {
@@ -666,6 +866,18 @@ test('V243 I3: cancelled 200 and 403 leave the same website Range available for 
     [retry.request.requestId],
   )
   f.retained()
+})
+
+test('V246 MPD: retiring the manifest also retires its Catalog source handle', async (t) => {
+  const f = await scene(t, basisFetch, 2, true, mpd)
+  const before = f.vault.match(f.url).context!
+  const rep = before.representation
+  const handle = f.vault.catalogSourceHandle(rep)
+  assert.ok(handle && f.vault.resolve(handle, before))
+  f.vault.retainPlayerManifest()
+  assert.equal(f.vault.resolve(handle, before), null)
+  assert.equal(f.vault.rootUrl(rep), null)
+  assert.equal(f.vault.catalogSourceHandle(rep), null)
 })
 
 test('V242 MPD: a backup without its primary cannot acquire a trial or renew an old grant', async (t) => {

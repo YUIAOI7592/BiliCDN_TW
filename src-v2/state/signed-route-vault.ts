@@ -25,9 +25,18 @@ const MAX_VIDEO_GROUPS = 128
 const MAX_AUDIO_GROUPS = 64
 const MAX_URLS_PER_GROUP = MAX_EXACT_SOURCES
 const MAX_URL_CHARS = 1024 * 1024
-const catalogSource = (raw: string): boolean => {
+const catalogSource = (raw: string, standardOnly: boolean): boolean => {
   const parsed = parseMediaUrl(raw)
   if (!parsed?.replaceable || (parsed.kind !== 'normal' && parsed.kind !== 'pcdn')) return false
+  if (
+    standardOnly &&
+    (parsed.kind !== 'normal' ||
+      parsed.url.protocol !== 'https:' ||
+      parsed.url.username ||
+      parsed.url.password ||
+      parsed.url.port)
+  )
+    return false
   const generated = replaceUrlHost(parsed.url.href, TRUSTED_CATALOG[0])
   const target = generated ? parseMediaUrl(generated) : null
   return target?.kind === 'normal' && target.host === TRUSTED_CATALOG[0]
@@ -45,6 +54,7 @@ interface Group {
   readonly mpdRevision?: number
   readonly frameRate?: number
   readonly identity: RouteIdentity
+  readonly catalogHandle: SignedRouteHandle | null
   readonly height: number
   readonly codec: string
   readonly bandwidth: number
@@ -64,7 +74,8 @@ export class SignedRouteVault implements SignedRouteVaultPort {
     { readonly representation: RepresentationId; readonly url: string; totalBytes?: number }
   >()
   #invalid = new Map<RepresentationId, Set<string>>()
-  #outputs = new Map<string, OutputRole | null>()
+  // A collision discards roles. Keep only owners until a unique fresh output is recorded.
+  #outputs = new Map<string, OutputRole | Set<RepresentationId>>()
   #urlChars = 0
   #serial = 0
   #handleSerial = 0
@@ -219,10 +230,18 @@ export class SignedRouteVault implements SignedRouteVaultPort {
       Number.isSafeInteger(input.height) &&
       input.height > 0 &&
       ['avc', 'av1', 'hevc'].includes(input.codec)
+    // The declared DASH primary can itself have been rejected. Select only
+    // from admitted routes and retire the handle with this source snapshot.
+    const opaqueDash =
+      input.source === 'trusted-api' &&
+      input.codec !== 'mp4' &&
+      input.codec !== 'flv' &&
+      parseMediaUrl(input.urls[0] ?? '')?.kind === 'unknown'
     this.#groups.set(
       rep,
       Object.freeze({
         identity,
+        catalogHandle: routes.find((route) => catalogSource(route.url, opaqueDash))?.handle ?? null,
         ...(mpd ? { mpdRevision: identity.authorityRevision } : {}),
         height: input.height,
         codec: input.codec.slice(0, 48),
@@ -262,6 +281,7 @@ export class SignedRouteVault implements SignedRouteVaultPort {
             authorityRevision: ++this.#authoritySerial,
           }),
           routes: Object.freeze([]),
+          catalogHandle: null,
         }),
       )
     }
@@ -312,7 +332,9 @@ export class SignedRouteVault implements SignedRouteVaultPort {
     remove(this.#byPath, false)
     remove(this.#aliases, true)
     for (const [url, row] of this.#outputs) {
-      if (row?.representation !== representation) continue
+      if (row instanceof Set) {
+        if (!row.delete(representation) || row.size) continue
+      } else if (row.representation !== representation) continue
       this.#outputs.delete(url)
       this.#urlChars -= url.length
     }
@@ -385,15 +407,20 @@ export class SignedRouteVault implements SignedRouteVaultPort {
     const originalHost = parseMediaUrl(original)?.host ?? ''
     for (const [index, url] of [primary, ...backups].entries()) {
       const parsed = parseMediaUrl(url)
-      if (!parsed || this.#outputs.size >= 1152 || this.#urlChars + url.length > MAX_URL_CHARS)
-        continue
-      const prior = this.#outputs.get(parsed.url.href)
-      if (prior === null || (prior && prior.representation !== rep)) {
-        this.#outputs.set(parsed.url.href, null)
+      if (!parsed) continue
+      const key = parsed.url.href
+      const prior = this.#outputs.get(key)
+      if (!prior) {
+        if (this.#outputs.size >= 1152 || this.#urlChars + key.length > MAX_URL_CHARS) continue
+        this.#urlChars += key.length
+      } else if (prior instanceof Set) {
+        prior.add(rep)
+        if (prior.size > 1) continue
+      } else if (prior.representation !== rep) {
+        this.#outputs.set(key, new Set([prior.representation, rep]))
         continue
       }
-      if (!this.#outputs.has(parsed.url.href)) this.#urlChars += url.length
-      this.#outputs.set(parsed.url.href, {
+      this.#outputs.set(key, {
         representation: rep,
         role: index === 0 ? 'primary' : 'backup',
         hostChanged: !!originalHost && originalHost !== parsed.host,
@@ -409,7 +436,7 @@ export class SignedRouteVault implements SignedRouteVaultPort {
   outputRole(rep: RepresentationId, url: string): Omit<OutputRole, 'representation'> | null {
     const parsed = parseMediaUrl(url),
       row = parsed ? this.#outputs.get(parsed.url.href) : null
-    return row?.representation === rep
+    return row && !(row instanceof Set) && row.representation === rep
       ? {
           role: row.role,
           hostChanged: row.hostChanged,
@@ -497,8 +524,7 @@ export class SignedRouteVault implements SignedRouteVaultPort {
   }
 
   catalogSourceHandle(representation: RepresentationId): SignedRouteHandle | null {
-    const routes = this.#groups.get(representation)?.routes ?? []
-    return routes.find((route) => catalogSource(route.url))?.handle ?? null
+    return this.#groups.get(representation)?.catalogHandle ?? null
   }
 
   sourceURLs(representation: RepresentationId): readonly string[] {

@@ -99,7 +99,8 @@
         ["application", "V242 MPD: reconnect invalidates a trial while saving evidence"],
         ["application", "V242 MPD: goal invalidates a trial while saving evidence"],
         ["application", "V242 MPD: trial ownership expires before dispatch even if the replacement list has the same URL"],
-        ["application", "V242 MPD: rechecking the same video list retains the active identity and switch cooldown"]
+        ["application", "V242 MPD: rechecking the same video list retains the active identity and switch cooldown"],
+        ["application", "V246 MPD: retiring the manifest also retires its Catalog source handle"]
       ]
     },
     {
@@ -114,14 +115,27 @@
     },
     {
       "id": "v241-seek-eligibility",
-      "rule": "可信尋位可在舊請求尚忙時選路，僅比較相同計時方式的近期實傳。小於 64 KiB 的片段保留機會。",
+      "rule": "可信拖曳在釋放前讀過同一目標仍可重選。新操作、失效來源及過期目標撤銷資格。僅比較同計時方式的近期實傳，小於 64 KiB 的片段保留機會。",
       "tests": [
         ["application", "V241 SeekRoute busy release admits one early request without a wake at 1x"],
         ["application", "V241 SeekRoute busy release admits one early request without a wake at 2x"],
         ["application", "V241 seek route: a short range keeps the original route and reserves the first measurable video transfer"],
         ["domain", "V241 seek route requires two recent real transfers per video host"],
         ["domain", "V244 seek route compares shared video transfers with the same timing basis"],
-        ["domain", "V243 seek route requires adequate candidate supply and both improvement thresholds"]
+        ["domain", "V243 seek route requires adequate candidate supply and both improvement thresholds"],
+        ["application", "V246 SeekRoute pairs the same pre-release controls target at 1x"],
+        ["application", "V246 SeekRoute pairs the same pre-release SDK target at 1x"],
+        ["application", "V246 SeekRoute pairs the same pre-release controls target at 2x"],
+        ["application", "V246 SeekRoute pairs the same pre-release SDK target at 2x"],
+        ["application", "V246 SeekRoute rejects another SDK seek during the initial frame read"],
+        ["application", "V246 SeekRoute rejects another SDK seek after the initial frame read"],
+        ["application", "V246 SeekRoute rejects a pre-release target after target"],
+        ["application", "V246 SeekRoute rejects a pre-release target after SDK"],
+        ["application", "V246 SeekRoute rejects a pre-release target after cancel"],
+        ["application", "V246 SeekRoute rejects a pre-release target after network"],
+        ["application", "V246 SeekRoute rejects a pre-release target after expiry"],
+        ["application", "V246 SeekRoute rejects a pre-release target after synthetic"],
+        ["application", "V246 SeekRoute rejects a pre-release target after reentry"]
       ]
     },
     {
@@ -190,7 +204,7 @@
     },
     {
       "id": "v244-locked-delivery",
-      "rule": "內建站拒絕後，只有精確符合目前原線方案的派送可確認主站。獨立授權的合法備站可依網站請求直送，完整交付只記速。",
+      "rule": "內建站拒絕後排除該資源與站點配對。允許原生時只由現行精確原線確認主站，網站明列備站的合法直送只記速。僅內建模式保留其他合法站，固定模式仍只用指定站。",
       "tests": [
         ["application", "V244 403: a due backup still needs independent revalidation after delivery"],
         ["application", "V244 403: forbidden preserves the locked resource boundary"],
@@ -208,7 +222,14 @@
         ["application", "V244 403: stale backup cannot update evidence or replace the plan"],
         ["application", "V244 403: blocked backup cannot update evidence or replace the plan"],
         ["application", "V244 403: rejected backup cannot update evidence or replace the plan"],
-        ["application", "V244 403: unmeasured backup cannot update evidence or replace the plan"]
+        ["application", "V244 403: unmeasured backup cannot update evidence or replace the plan"],
+        ["application", "V246 403: Catalog-only challenges and reconnects exclude just the denied pairing"],
+        ["application", "V246 403: the locked manifest advertises only the permitted original"],
+        ["application", "V246 403: only a new exact primary delivery clears a locked outage"],
+        ["application", "V246 403: fixed and automatic policy changes preserve the denied pairing"],
+        ["application", "V246 403: black original cannot promote a locked backup or stale preflight"],
+        ["application", "V246 403: invalid original cannot promote a locked backup or stale preflight"],
+        ["application", "V246 403: late preflight exhaustion cannot replace the locked plan"]
       ]
     },
     {
@@ -317,7 +338,7 @@
     },
     {
       "id": "settings-invalidation",
-      "rule": "原生來源、固定偏好、節點與整體停用依欄位分別失效，舊版開關與時間戳不刷新路線。",
+      "rule": "依有效選路規則失效，整體停用另切世代。固定時保留其他站偏好。設定順序、預設同值、退役開關及時間戳不刷新路線。重設結束保留新方案。",
       "tests": [
         ["state", "V220 field comparisons preserve Native permission invalidation scope"],
         ["state", "V220 field comparisons preserve fixed host invalidation scope"],
@@ -329,7 +350,10 @@
         ["state", "V220 field comparisons preserve early retry invalidation scope"],
         ["state", "V220 field comparisons preserve WebRTC invalidation scope"],
         ["state", "V220 field comparisons preserve HTTPDNS invalidation scope"],
-        ["state", "V220 field comparisons ignore timestamps and preserve override order semantics"]
+        ["orchestration", "V246 settings: reset preserves a new plan created by the final automatic notification"],
+        ["orchestration", "V246 settings: reset preserves a new plan created by the final fixed notification"],
+        ["orchestration", "V246 settings: ineffective edits keep the plan while actual exclusions revoke it"],
+        ["state", "V246 field comparisons ignore timestamps, redundant defaults and override order"]
       ]
     },
     {
@@ -541,13 +565,15 @@
     },
     {
       "id": "playurl-vault-exact",
-      "rule": "Vault 控制 Native 精確來源與當前週期的 handle，page-hint 不可擴充既有可信群組，舊世代無法解析。",
+      "rule": "Vault 只為當前週期提供精確來源。清單衝突解除後須由唯一擁有人重新輸出才恢復備站角色。頁面提示不能擴充可信群組。",
       "tests": [
         ["state", "late page hints cannot replace the trusted root [2]"],
         ["state", "exact signed route maps to current epoch [8]"],
         ["state", "opaque handle resolves inside vault [9]"],
         ["state", "signed route never crosses generation [10]"],
-        ["adapters", "weak query match is not a backup capability [13]"]
+        ["adapters", "weak query match is not a backup capability [13]"],
+        ["native-transport", "V246 Vault: refreshed audio backup recovers after dolby stops sharing it"],
+        ["native-transport", "V246 Vault: refreshed audio backup recovers after flac stops sharing it"]
       ]
     },
     {
@@ -630,12 +656,27 @@
     },
     {
       "id": "playurl-atomic-output",
-      "rule": "必要分段沒有合法輸出時拒絕整體內容，有合法同分段備援時才生成並保留原分段對應。",
+      "rule": "必要分段沒有合法輸出時拒絕整體內容，保留原分段對應。可信 DASH 主線無法改寫時，僅內建或固定模式可從同組已接納的標準 HTTPS 備站生成合法輸出。",
       "tests": [
         ["progressive-playurl", "a bad middle segment rejects the complete mixed payload [10]"],
         ["progressive-playurl", "unreplaceable middle segment rejects the complete payload [11]"],
         ["progressive-playurl", "a legal same-segment backup supplies Catalog materialization [14]"],
-        ["progressive-routing", "Catalog source resolves the first legal same-segment backup when the declared root is opaque [2]"]
+        ["progressive-routing", "Catalog source resolves the first legal same-segment backup when the declared root is opaque [2]"],
+        ["progressive-playurl", "V246 DASH: trusted video uses a standard backup on first catalog output"],
+        ["progressive-playurl", "V246 DASH: trusted video uses a standard backup on first fixed output"],
+        ["progressive-playurl", "V246 DASH: trusted audio uses a standard backup on first catalog output"],
+        ["progressive-playurl", "V246 DASH: trusted audio uses a standard backup on first fixed output"],
+        ["progressive-playurl", "V246 DASH: an ineligible backup cannot mask a later admitted standard source"],
+        ["progressive-playurl", "V246 DASH: a discarded opaque primary cannot promote a credentialed backup"],
+        ["progressive-playurl", "V246 DASH: opaque backup cannot promote an opaque primary"],
+        ["progressive-playurl", "V246 DASH: external backup cannot promote an opaque primary"],
+        ["progressive-playurl", "V246 DASH: pcdn backup cannot promote an opaque primary"],
+        ["progressive-playurl", "V246 DASH: credentials backup cannot promote an opaque primary"],
+        ["progressive-playurl", "V246 DASH: port backup cannot promote an opaque primary"],
+        ["progressive-playurl", "V246 DASH: insecure backup cannot promote an opaque primary"],
+        ["progressive-playurl", "V246 DASH: opaque primary with a backup retains native policy"],
+        ["progressive-playurl", "V246 DASH: opaque primary with a backup retains page-hint policy"],
+        ["progressive-playurl", "V246 DASH: opaque primary with a backup retains restricted policy"]
       ]
     },
     {
@@ -731,7 +772,8 @@
         ["domain", "V227 routing: aging evidence alone does not displace the current host"],
         ["domain", "V227 routing: fresh inadequacy yields to a fresh adequate alternative"],
         ["domain", "V227 routing: provisional inadequacy reselects only when a recent adequate alternative exists"],
-        ["domain", "V227 routing: legal fixed selection precedes fresh evidence and black restriction still wins"]
+        ["domain", "V227 routing: legal fixed selection precedes fresh evidence and black restriction still wins"],
+        ["domain", "V246 ranking: circuit and capacity share one evidence read per candidate"]
       ]
     },
     {
@@ -955,7 +997,9 @@
         ["application", "V233 Range: blocked challenge is rechecked after selection and before dispatch"],
         ["control-center", "V233 UI: both pages share live audio and video avoidance without exposing request data"],
         ["control-center", "V233 UI: retained, emergency and fixed routes distinguish actual handling on both pages"],
-        ["control-center", "V233 UI: abnormal completed video is not labeled successful or healthy supply"]
+        ["control-center", "V233 UI: abnormal completed video is not labeled successful or healthy supply"],
+        ["application", "V246 XHR: mixed-case byte units retain the exact retry interval"],
+        ["application", "V246 XHR: mixed-case retry cannot claim a shifted interval of equal length"]
       ]
     },
     {
@@ -1233,13 +1277,17 @@
     },
     {
       "id": "fetch-xhr-catalog-dispatch",
-      "rule": "有權限的 playurl 和媒體才轉換派送，PCDN 在 Catalog-only 由 Fetch 和 XHR 擋下。",
+      "rule": "只有符合條件的播放資料與媒體才改寫。等待後重查世代及內容週期，僅內建模式攔下舊媒體和未授權 PCDN。",
       "tests": [
         ["native-transport", "Catalog-only Fetch and XHR block known PCDN suffix szbdyd.com [14]"],
         ["native-transport", "Catalog-only Fetch and XHR block known PCDN suffix mountaintoys.cn [14]"],
         ["native-transport", "Catalog-only Fetch and XHR block known PCDN suffix nexusedgeio.com [14]"],
         ["native-transport", "Catalog-only Fetch and XHR block known PCDN suffix ahdohpiechei.com [14]"],
-        ["playurl-summary", "UP141-API XHR text OGV transforms once and preserves native getter semantics"]
+        ["playurl-summary", "UP141-API XHR text OGV transforms once and preserves native getter semantics"],
+        ["native-transport", "V246 Fetch: content change during startup respects catalog"],
+        ["native-transport", "V246 Fetch: content change during startup respects native"],
+        ["native-transport", "V246 Fetch: content change during startup respects restricted"],
+        ["native-transport", "V246 Fetch: content change during startup respects disabled"]
       ]
     },
     {
@@ -1259,7 +1307,7 @@
     },
     {
       "id": "xhr-prepare-and-terminate",
-      "rule": "兩次以內的原生準備足夠才派送；延後原生 send 錯誤以單一終止序列交給當前請求，立即 send 則保留例外。",
+      "rule": "延後原生 send 錯誤只終止當前請求一次，立即 send 保留例外。普通和播放資料請求保留統計，跳過媒體專用標頭與進度監聽。",
       "tests": [
         ["native-transport", "BR-04 preparation callback syntax has bounded dispatch and termination"],
         ["native-transport", "BR-04 preparation callback sync-once has bounded dispatch and termination"],
@@ -1267,7 +1315,9 @@
         ["native-transport", "BR-04 preparation callback rechecks disable before native dispatch"],
         ["native-transport", "BR-04 preparation callback rechecks blacklist before native dispatch"],
         ["native-transport", "BR-04 preparation callback rechecks change-host before native dispatch"],
-        ["native-transport", "BR-04 deferred native send exception terminates once while immediate send throws unchanged"]
+        ["native-transport", "BR-04 deferred native send exception terminates once while immediate send throws unchanged"],
+        ["native-transport", "V246 XHR: ordinary completion skips media headers and retains accounting"],
+        ["native-transport", "V246 XHR: playurl completion skips media headers and retains accounting"]
       ]
     },
     {
@@ -1420,7 +1470,12 @@
         ["measurement-state", "UP141-PROBE shifted response rejects wrong start"],
         ["measurement-state", "UP141-PROBE shifted response rejects wrong end"],
         ["measurement-state", "UP141-PROBE shifted response rejects unsafe total"],
-        ["measurement-state", "UP141-PROBE shifted response rejects not range"]
+        ["measurement-state", "UP141-PROBE shifted response rejects not range"],
+        ["adapter-boundaries", "V246 probe: validates Content-Range Bytes 32-63/128"],
+        ["adapter-boundaries", "V246 probe: validates Content-Range BYTES 32-63/128"],
+        ["adapter-boundaries", "V246 probe: validates Content-Range Bytes 31-62/128"],
+        ["adapter-boundaries", "V246 probe: validates Content-Range BYTES 32-63/*"],
+        ["adapter-boundaries", "V246 probe: validates Content-Range blocks 32-63/128"]
       ]
     },
     {
@@ -1487,12 +1542,14 @@
     },
     {
       "id": "startup-no-reopen",
-      "rule": "內容重設、探測拒絕及已完成窗口都不返還分頁起播預算，等待者可分別取消。",
+      "rule": "新尋位可結束進行中的起播探測。網站個別取消只釋放自己的等待，晚到錯誤不得改寫取消原因，內容重設或探測結束也不重開預算。",
       "tests": [
         ["orchestration", "CR-03 content reset during startup must not reopen the per-tab probe budget"],
         ["orchestration", "CR-03 control: completed startup keeps its consumed budget after content reset"],
         ["orchestration", "CR-03 rejected startup probes clean timers and cannot reopen the tab budget"],
-        ["orchestration", "CR-03 pending gate remains joinable after reservation and one abort preserves other waiters"]
+        ["orchestration", "CR-03 pending gate remains joinable after reservation and one abort preserves other waiters"],
+        ["orchestration", "V246 a seek during startup releases waiting media without reusing the probe budget"],
+        ["orchestration", "V246 startup: a late error cannot replace the cancellation of a closed window"]
       ]
     },
     {
@@ -1511,11 +1568,19 @@
     },
     {
       "id": "measurement-cooldown",
-      "rule": "健康探測共用冷卻與輪次上限，失敗維持已使用額度，已有新鮮證據的候選跳過。",
+      "rule": "健康探測共用冷卻。已送出、無法確認歸屬和已認領故障版本均不返還。未送出的普通預約只在持鎖確認同一筆時歸還，跨分頁清除仍可見。",
       "tests": [
         ["application", "UP141-TEST automatic exploration shares cooldown, caps rounds and skips fresh evidence"],
         ["application", "UP141-TEST failed automatic probe respects its consumed cooldown"],
-        ["measurement-state", "V2213 health controller: two controllers share the existing round cooldown"]
+        ["measurement-state", "V2213 health controller: two controllers share the existing round cooldown"],
+        ["measurement-state", "V246 health: an unsent ordinary attempt is immediately eligible again"],
+        ["measurement-state", "V246 health: an unsent refund failure before lock respects its owner and cooldown"],
+        ["measurement-state", "V246 health: an unsent refund failure after write respects its owner and cooldown"],
+        ["measurement-state", "V246 health: an unsent refund failure after reset respects its owner and cooldown"],
+        ["measurement-state", "V246 health: cancelling before dispatch preserves another tab's generation"],
+        ["measurement-state", "V246 health: cancelling before dispatch preserves another tab's cursor"],
+        ["measurement-state", "V246 health: cancelling before dispatch preserves another tab's time"],
+        ["measurement-state", "V246 health: shared cooldown skips the lock and observes a remote clear"]
       ]
     },
     {
@@ -1538,7 +1603,9 @@
         ["measurement-state", "V231 measurement: a buffer read withdrawing the selected route prevents the slow probe"],
         ["measurement-state", "V231 measurement: slow playback uses at most two shared candidates and consumes health cooldown"],
         ["measurement-state", "V231 measurement: stop slow exploration when capacity is sufficient or buffer falls below ten"],
-        ["measurement-state", "V231 measurement: slow challenges fail closed without an exclusive shared lock"]
+        ["measurement-state", "V231 measurement: slow challenges fail closed without an exclusive shared lock"],
+        ["measurement-state", "V246 health: losing the launch buffer after 0 sends stops this round without charging the next host"],
+        ["measurement-state", "V246 health: losing the launch buffer after 1 sends stops this round without charging the next host"]
       ]
     },
     {
@@ -1607,14 +1674,16 @@
     },
     {
       "id": "retry-policy",
-      "rule": "提前重試以即時緩衝、完整重下成本、有效證據及門檻比較所有合法 Catalog 備援，無資料、已晚、實際 Native 或不安全播放排除。",
+      "rule": "提前重試僅採用時間有效的完整實傳，仍需兩筆。依即時緩衝和完整重下成本比較合法備站，無資料、已晚、實際 Native 或不安全播放排除。",
       "tests": [
         ["application", "UP141-RETRY policy uses current buffer seconds once and full redownload cost"],
         ["application", "UP141-RETRY policy rejects threshold boundaries and unknown or stale evidence"],
         ["application", "V2213 retry compares all eligible alternatives by full completion time"],
         ["application", "V2213 retry selects an on-time alternative after the higher-throughput host is late"],
         ["application", "UP141-RETRY controller respects all playback and mode exclusions"],
-        ["application", "V226 H04: an actual Native request never receives a Catalog retry permit"]
+        ["application", "V226 H04: an actual Native request never receives a Catalog retry permit"],
+        ["application", "V246 retry: untimed body cannot count or veto 1 timed delivery"],
+        ["application", "V246 retry: untimed body cannot count or veto 2 timed deliveries"]
       ]
     },
     {
@@ -1642,8 +1711,10 @@
     },
     {
       "id": "retry-transport-lease",
-      "rule": "只有真實可驗證的進度與原生 timeout 能交接同一請求，網站覆寫 timeout、重新 open 或政策撤銷時保留其所有權，正數 timeout 仍不納入。",
+      "rule": "只有真實可驗證的進度與原生 timeout 能交接同一請求，接手者須屬相同世代、內容週期與區間。保留網站設定逾時、重新開啟請求及撤銷政策的權利，正數 timeout 仍不納入。",
       "tests": [
+        ["application", "V246 XHR: an older epoch cannot claim the live retry for the same bytes"],
+        ["application", "V246 XHR: an older generation cannot claim the live retry for the same bytes"],
         ["application", "UP141-RETRY native timeout hands matching website retry to alternative only after native send"],
         ["application", "UP141-RETRY same-value website timeout write revokes lease and survives cancellation"],
         ["application", "UP141-RETRY timeout reuse restores zero before next open and keeps one native send per request"],
@@ -1698,7 +1769,7 @@
     },
     {
       "id": "recovery-ordinary-stall",
-      "rule": "一般停滯與長 seek 有不同精確寬限；只用一次合法備援和重載並在期限後終止，單一前進樣本或已有畫面尺寸不能假造穩定。",
+      "rule": "一般停滯與長尋位各有期限。短暫前進後沿用同段期限和未用重載，禁止重複備援、暫停後重載或把一筆前進當成恢復。",
       "tests": [
         ["application", "U-T02 ordinary stall fallback at 5999/6000 rate=1"],
         ["application", "U-T02 ordinary stall fallback at 5999/6000 rate=2"],
@@ -1710,7 +1781,14 @@
         ["application", "I-T01 ordinary 6/12/15 ends once at 27000 rate=2"],
         ["application", "U-T05 one progress blip retains the original stall deadline rate=1"],
         ["application", "U-T05 one progress blip retains the original stall deadline rate=2"],
-        ["application", "V226 R03: readyState two and existing dimensions do not hide a cold-start stall"]
+        ["application", "V226 R03: readyState two and existing dimensions do not hide a cold-start stall"],
+        ["application", "V246 stall after 1 progress sample keeps its reload at 1x"],
+        ["application", "V246 stall after 2 progress samples keeps its reload at 1x"],
+        ["application", "V246 stall after 1 progress sample keeps its reload at 2x"],
+        ["application", "V246 stall after 2 progress samples keeps its reload at 2x"],
+        ["application", "V246 sustained progress after fallback does not trigger an unused reload"],
+        ["application", "V246 stall after progress across a sampling gap retains its original deadline"],
+        ["application", "V246 stall after brief progress cannot reload a paused player"]
       ]
     },
     {
@@ -1725,14 +1803,19 @@
     },
     {
       "id": "recovery-quota",
-      "rule": "預先傳輸回退與同一次恢復共用額度；死核心期限保持，提升流程不再次備援。",
+      "rule": "冷起播備援保留四秒重載期限，普通傳輸故障維持原救援規則。兩者共用額度，死核心期限不變，提升流程不重複備援。",
       "tests": [
         ["application", "I-T05 later dead-core route intent retains its four-second deadline rate=1"],
         ["application", "I-T05 later dead-core route intent retains its four-second deadline rate=2"],
         ["application", "I-T02 early transport fallback shares episode and reload quota rate=1"],
         ["application", "I-T02 early transport fallback shares episode and reload quota rate=2"],
         ["application", "I-T03 already armed ordinary stall promotes without another fallback rate=1"],
-        ["application", "I-T03 already armed ordinary stall promotes without another fallback rate=2"]
+        ["application", "I-T03 already armed ordinary stall promotes without another fallback rate=2"],
+        ["application", "V246 cold fallback preserves the four-second reload deadline at 1x"],
+        ["application", "V246 cold fallback preserves the four-second reload deadline at 2x"],
+        ["application", "V246 transport-initiated startup fallback keeps the regular route intent"],
+        ["application", "V246 cold fallback yields to natural playback before its deadline"],
+        ["application", "V246 cold fallback cannot adopt a pause during route notification"]
       ]
     },
     {
@@ -1778,7 +1861,7 @@
     },
     {
       "id": "recovery-closed-loop",
-      "rule": "還原需原生讀回，控制錯誤可有界補正，並確認 15 秒穩定；跳躍、暫停、速率或所有者變更打斷成功。",
+      "rule": "以原生讀回驗證位置、速率、播放及持續進度。SDK 等待期間允許尚未前進，跳躍、暫停、速率或所有者變更不得判為成功。",
       "tests": [
         ["adapters", "SR2-U01 native readback confirms the actual SDK landing and detached proof rate=2"],
         ["application", "SR2-I01 native verified restoration corrects seek within six ticks and sustains fifteen seconds rate=1"],
@@ -1802,7 +1885,18 @@
         ["application", "TOOL-SP relapse NaN rejects sustained acceptance rate=2"],
         ["application", "TOOL-SP relapse tail rejects sustained acceptance rate=2"],
         ["application", "U-P02 restored seek jump is not a playback progress sample rate=1"],
-        ["application", "U-P02 restored seek jump is not a playback progress sample rate=2"]
+        ["application", "U-P02 restored seek jump is not a playback progress sample rate=2"],
+        ["application", "V246 restore: only consecutive verified steps advance the actual plan"],
+        ["application", "V246 delayed SDK play waits for real progress at 1x"],
+        ["application", "V246 delayed SDK play rejects backwards at 1x"],
+        ["application", "V246 delayed SDK play rejects ahead at 1x"],
+        ["application", "V246 delayed SDK play rejects rate at 1x"],
+        ["application", "V246 delayed SDK play rejects owner at 1x"],
+        ["application", "V246 delayed SDK play waits for real progress at 2x"],
+        ["application", "V246 delayed SDK play rejects backwards at 2x"],
+        ["application", "V246 delayed SDK play rejects ahead at 2x"],
+        ["application", "V246 delayed SDK play rejects rate at 2x"],
+        ["application", "V246 delayed SDK play rejects owner at 2x"]
       ]
     },
     {
@@ -1836,12 +1930,13 @@
   "控制中心與資料呈現": [
     {
       "id": "ui-supported-views",
-      "rule": "控制中心只提供總覽、CDN 與維護工具，沒有已撤除的診斷命令；已開視圖訂閱改動，關閉釋放。",
+      "rule": "控制中心只提供總覽、CDN 與維護工具。維護頁略過播放快照，保留設定及命令結果，關閉時釋放訂閱。",
       "tests": [
         ["control-center", "V221 control center exposes only overview, CDN and maintenance without diagnostic actions"],
         ["control-center", "CC39-UI three tabs separate CDN controls from maintenance actions"],
         ["control-center", "V234 UI: maintenance discards stale confirmations and late failures"],
-        ["control-center", "CC39-UI opened view consumes existing notifications and releases all subscriptions"]
+        ["control-center", "CC39-UI opened view consumes existing notifications and releases all subscriptions"],
+        ["control-center", "V246 UI: maintenance skips playback snapshots and overview resumes live values"]
       ]
     },
     {

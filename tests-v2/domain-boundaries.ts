@@ -106,7 +106,7 @@ async function checkRestrictionPrecedence(t: TestContext): Promise<void> {
     { index: 3, host: next, allowed: true },
   ]
   assert.strictEqual(
-    backupOutputPlan(primary, candidates, false).join(','),
+    backupOutputPlan(primary, candidates).join(','),
     '1,2,3',
     'backup policy prioritizes distinct hosts before same-host entries',
   )

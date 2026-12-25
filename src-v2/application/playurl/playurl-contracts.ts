@@ -39,6 +39,8 @@ export interface PlayurlVaultPort extends Pick<
   | 'retainPlayerManifest'
   | 'reset'
   | 'rootUrl'
+  | 'catalogSourceHandle'
+  | 'resolve'
   | 'source'
   | 'sourceURLs'
 > {}

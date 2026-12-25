@@ -1,18 +1,20 @@
 # 目前工作
 
-現行版本 **v2.4.5**。本頁只維護工作狀態、未完成項目及停止邊界。驗收結果見 [TEST_REPORT](TEST_REPORT.md)，歷史證據由 [HISTORY](HISTORY.md) 追溯。
+現行版本 **v2.4.6**。本頁只維護工作狀態、未完成項目及停止邊界。驗收結果見 [TEST_REPORT](TEST_REPORT.md)，歷史證據由 [HISTORY](HISTORY.md) 追溯。
 
 <a name="另案處理的產品契約"></a>
 
 ## 目前狀態
 
-**v2.4.5 已整合 SeekKick 並[正式發布](TEST_REPORT.md#v245-公開交付核對2026-12-25)。** 已核對公開更新網址。[安裝後觸發驗證](TEST_REPORT.md#v245-iab-r1)已結束。六次判斷符合預期，1× 實際補發一次。2× 三次均已先派送，未出現應補發情境。不追加窗口。
+**v2.4.6 播放流程簡化已進入發行驗證。** [受控案例](TEST_REPORT.md#受控案例)涵蓋起播、尋位、恢復、換片與背景測速。尚未進行本版安裝及實站驗收。
+
+[v2.4.5 安裝後觸發驗證](../archive/retired/docs/TEST_REPORT_HISTORY.md#v245-iab-r1)已結束。六次判斷符合預期，1× 實際補發一次。2× 三次均已先派送，未出現應補發情境。不追加窗口。
 
 [v2.4.4 實站驗收](../archive/retired/docs/TEST_REPORT_HISTORY.md#v244-iab-r1)已結束。兩次緩衝外拖曳只匹配路徑，未驗證比速與沿用。保留精確來源限制，不追加窗口。
 
-[v2.4.3 安裝實測](../archive/retired/docs/TEST_REPORT_HISTORY.md#v243-iab-r1)的兩次緩衝外首段都受串流鎖限制。新成品可驗證 403 導致的確認問題，不能追認上次首次鎖定的原因。前版窗口維持結束。
+[v2.4.3 安裝實測](../archive/retired/docs/TEST_REPORT_HISTORY.md#v243-iab-r1)的兩次緩衝外首段都受串流鎖限制。後續受控測試可驗證 403 導致的確認問題，不能追認上次首次鎖定的原因。前版窗口維持結束。
 
-[v2.4.2 實站驗收](../archive/retired/docs/TEST_REPORT_HISTORY.md#v242-iab-r1)中，2× 緩衝外拖曳超過 10 秒的 FAIL 保留。本版已保護既有主方案，單憑路徑提示仍無權改派。重複區間的來源和成本未定。首次突降及缺少備站實傳仍可能延遲恢復。下載中途缺乏獨立改派資格，保留網站重試，不重開舊窗口。
+[v2.4.2 實站驗收](../archive/retired/docs/TEST_REPORT_HISTORY.md#v242-iab-r1)中，2× 緩衝外拖曳超過 10 秒的 FAIL 保留。現行選路保留既有主方案，單憑路徑提示仍無權改派。重複區間的來源和成本未定。首次突降及缺少備站實傳仍可能延遲恢復。下載中途缺乏獨立改派資格，保留網站重試，不重開舊窗口。
 
 **2× 非手動跳位暫緩修復。** [前版 R1](../archive/retired/docs/TEST_REPORT_HISTORY.md#v240-iab-r1) 的失敗保留，[後續調查](../archive/retired/docs/TEST_REPORT_HISTORY.md#v241-investigation)已定位站方沿用舊音訊起點。尚無法在寫入前單獨辨識並撤銷這項校正。未來須先找出能保留正常續播、手動與章節跳轉、重載和半秒救援的專屬入口。
 

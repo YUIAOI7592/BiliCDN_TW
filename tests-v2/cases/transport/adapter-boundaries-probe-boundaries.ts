@@ -42,6 +42,27 @@ function responseFixture(status: number, responseUrl: string, redirected = false
   }
 }
 
+for (const [interval, accepted] of [
+  ['Bytes 32-63/128', true],
+  ['BYTES 32-63/128', true],
+  ['Bytes 31-62/128', false],
+  ['BYTES 32-63/*', false],
+  ['blocks 32-63/128', false],
+] as const) {
+  test(`V246 probe: validates Content-Range ${interval}`, async () => {
+    const f = responseFixture(206, url)
+    f.response.headers.set('Content-Range', interval)
+    const result = await new RangeProbeAdapter(
+      async () => f.response,
+      () => 10,
+    ).read({ ...input(), startByte: 32, limit: 32 })
+    assert.equal(result.directRange, accepted)
+    assert.equal(result.reason, accepted ? 'measured' : 'range-mismatch')
+    assert.equal(f.reads, accepted ? 1 : 0)
+    assert.equal(f.body.locked, false)
+  })
+}
+
 test('V231 probe rejects non-HTTPS, credentials, custom ports and host mismatch before dispatch', async () => {
   let calls = 0
   const adapter = new RangeProbeAdapter(

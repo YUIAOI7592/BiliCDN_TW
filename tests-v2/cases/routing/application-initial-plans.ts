@@ -101,7 +101,12 @@ test('cold startup preserves the legal original until preflight completes [2]', 
     expireAt: f.clock.now() + 60_000,
   })
   const options = f.routes.startupOptions(root)
-  assert.ok(options && options.candidates.length > 0)
+  assert.ok(options)
+  assert.equal(
+    options.candidates.length,
+    0,
+    'blocked locked original cannot generate a preflight target',
+  )
   assert.equal(
     options.candidates.some((candidate) => candidate.host === new URL(root).host),
     false,

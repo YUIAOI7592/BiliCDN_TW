@@ -345,8 +345,15 @@ export class RouteCoordinator implements RouteCoordinatorPort {
     return !!settings.fixedHost || !settings.considerNativeSources
   }
 
+  // A denied pairing survives policy changes. Only automatic Native selection
+  // also stops generating new targets for the same resource.
+  #hostLocked(streamKey: string | null): boolean {
+    return !!streamKey && this.#hostLockedStreams.has(streamKey) && !this.isCatalogOnly()
+  }
+
   fixedDispatchCurrent(request: RequestContext, applied: AppliedRouteDecision): boolean {
     const { context, decision } = applied
+    if (decision.action === 'rewrite' && this.#hostLocked(applied.streamKey)) return false
     if (!this.#decisionAllowed(decision, context, request.kind)) return false
     if (applied.lockedEntry) {
       const owner = this.#ownership.owner(request)
@@ -875,7 +882,7 @@ export class RouteCoordinator implements RouteCoordinatorPort {
     const identity = this.vault.identity(request.representation!)
     if (!identity) return null
     const source = this.#catalogSource(identity)
-    if (!source) return null
+    if (!source || this.#hostLocked(mediaIdentity(source))) return null
     return { identity, source }
   }
 
@@ -898,14 +905,11 @@ export class RouteCoordinator implements RouteCoordinatorPort {
     if (unique.length < 2) return null
     const safeMbps = Math.min(...unique.map((row) => row.mbps))
     if (safeMbps < demand.requiredMbps * EARLY_RETRY_HEADROOM) return null
-    const safePayloadMbps = unique.every((row) => row.payloadMbps !== null)
-      ? Math.min(...unique.map((row) => row.payloadMbps!))
-      : null
-    if (safePayloadMbps === null || !this.earlyRetryRequestCurrent(request)) return null
+    if (!this.earlyRetryRequestCurrent(request)) return null
     return Object.freeze({
       host,
       safeMbps,
-      safePayloadMbps,
+      safePayloadMbps: Math.min(...unique.map((row) => row.payloadMbps)),
       ttfbMs: Math.max(...unique.map((row) => row.ttfbMs)),
       successCount: unique.length,
       oldestAt: Math.min(...unique.map((row) => row.at)),
@@ -955,6 +959,7 @@ export class RouteCoordinator implements RouteCoordinatorPort {
     const matched = this.vault.match(url)
     if (
       !matched.context ||
+      this.#hostLocked(mediaIdentity(url)) ||
       !['exact', 'catalog-alias'].includes(matched.source) ||
       matched.context.representation !== pending.request.representation ||
       matched.context.authorityRevision !== pending.request.authorityRevision
@@ -1388,11 +1393,20 @@ export class RouteCoordinator implements RouteCoordinatorPort {
       candidate.context.epoch === this.session.get().epoch &&
       this.vault.isCurrentIdentity(candidate.context) &&
       (!this.isCatalogOnly() || candidate.type === 'catalog-generated') &&
+      this.#startupTargetAllowed(candidate) &&
       !this.#hardRestriction(candidate.host, candidate.context.kind) &&
       !this.vault.isInvalid(candidate.context.representation, candidate.host) &&
       this.#sameNetwork(candidate) &&
       this.#policyRevision === revision
     )
+  }
+
+  #startupTargetAllowed(candidate: StartupCandidate, source?: string): boolean {
+    if (this.#incompatible(candidate.url, candidate.host)) return false
+    const root = this.vault.rootUrl(candidate.context.representation)
+    const resource = source ?? (candidate.type === 'native-signed' ? root : candidate.url)
+    if (!resource || !this.#hostLocked(mediaIdentity(resource))) return true
+    return candidate.original && candidate.url === root
   }
 
   startupCapacity(
@@ -1438,7 +1452,12 @@ export class RouteCoordinator implements RouteCoordinatorPort {
     if (this.session.get().disabled || this.settings.get().disabled) return null
     if (!selected) {
       const context = this.vault.match(url).context
-      if (reason === 'startup-exhausted' && context && this.vault.isCurrentIdentity(context)) {
+      if (
+        reason === 'startup-exhausted' &&
+        context &&
+        this.vault.isCurrentIdentity(context) &&
+        !this.#hostLocked(mediaIdentity(url))
+      ) {
         this.#startupExhausted.add(context.representation)
         this.#plans.delete(context.representation)
         this.#planIdentities.delete(context.representation)
@@ -1456,7 +1475,7 @@ export class RouteCoordinator implements RouteCoordinatorPort {
       context !== selected.context ||
       this.#hardRestriction(selected.host, context.kind) ||
       this.vault.isInvalid(context.representation, selected.host) ||
-      this.#startupIncompatible.get(mediaIdentity(selected.url) ?? '')?.has(selected.host)
+      !this.#startupTargetAllowed(selected, url)
     )
       return null
     this.#startupExhausted.delete(context.representation)
@@ -1666,6 +1685,7 @@ export class RouteCoordinator implements RouteCoordinatorPort {
     demand: PlaybackDemand,
     failedHost: string,
     preferredHosts: readonly string[],
+    reason: 'cold-start-fallback' | 'startup-stall-fallback' = 'startup-stall-fallback',
   ): RouteDecision | null {
     const context = this.vault.identity(representation)
     const root =
@@ -1676,15 +1696,12 @@ export class RouteCoordinator implements RouteCoordinatorPort {
     const options = this.#startupPool(root)
     if (!options) return null
     const alternatives = options.candidates.filter((candidate) => candidate.host !== failedHost)
-    const locked = mediaIdentity(root) && this.#hostLockedStreams.has(mediaIdentity(root)!)
     const preferred = preferredHosts
       .map((host) => alternatives.find((candidate) => candidate.host === host))
       .find((candidate) => candidate !== undefined)
-    const selected = locked
-      ? (alternatives.find((candidate) => candidate.original) ?? preferred ?? alternatives[0])
-      : (preferred ?? alternatives[0])
+    const selected = preferred ?? alternatives[0]
     if (!selected) return null
-    const decision = this.commitStartupChoice(root, selected, 'startup-stall-fallback')
+    const decision = this.commitStartupChoice(root, selected, reason)
     if (decision && decision.host !== failedHost)
       this.#trackFallback(representation, 'video', decision)
     return decision && decision.host !== failedHost ? decision : null
@@ -1928,7 +1945,7 @@ export class RouteCoordinator implements RouteCoordinatorPort {
     const match = this.vault.match(url)
     const context = match.status === 'matched' ? match.context : null
     const kind = context?.kind ?? kindHint ?? null
-    if (streamKey && this.#hostLockedStreams.has(streamKey))
+    if (streamKey && this.#hostLocked(streamKey))
       return this.#applyHostLocked(url, parsed, context, streamKey, kind, ranges)
     const playbackDemand =
       demand ?? this.#demandFor(context?.representation ?? null, kind ?? 'video')
@@ -2065,7 +2082,6 @@ export class RouteCoordinator implements RouteCoordinatorPort {
       !this.#sameNetwork(request) ||
       request.authorityRevision !== identity.authorityRevision ||
       request.routePolicyRevision !== this.#policyRevision ||
-      this.isCatalogOnly() ||
       this.settings.get().disabled ||
       this.session.get().disabled ||
       this.#hardRestriction(targetHost, kind) ||
@@ -2081,7 +2097,7 @@ export class RouteCoordinator implements RouteCoordinatorPort {
       entry.handle !== lockedEntry.handle ||
       parseMediaUrl(url)?.host !== targetHost ||
       this.#incompatible(url, targetHost) ||
-      !this.#hostLockedStreams.has(mediaIdentity(url) ?? '')
+      !this.#hostLocked(mediaIdentity(url))
     )
       return false
     return (
@@ -2117,7 +2133,15 @@ export class RouteCoordinator implements RouteCoordinatorPort {
       !this.#hardRestriction(parsed.host, kind)
     ) {
       const entry = this.vault.exactEntry(context, parsed.url.href)
-      const plan = this.#currentPlan(context.representation)
+      const current = this.#currentPlan(context.representation)
+      const plan =
+        entry?.role === 'primary' && !hard && (!current || current.action === 'block')
+          ? this.plan(
+              context.representation,
+              this.#demandFor(context.representation, context.kind),
+              'representation',
+            )
+          : current
       const primary =
         entry?.role === 'primary' &&
         plan?.action === 'pass' &&
@@ -2338,7 +2362,6 @@ export class RouteCoordinator implements RouteCoordinatorPort {
     if (!context) return { primary: '', backups: [] }
     const policy = this.#policyReader()
     const allowed = (url: string): boolean => outputAllowed(policy, representation, context, url)
-    const stream = mediaIdentity(original)
     if (this.isCatalogOnly()) {
       const sourceUrl = this.#catalogSource(context, original)
       const output = catalogPlayerOutput(sourceUrl, decision, allowed, (url, host) =>
@@ -2365,10 +2388,8 @@ export class RouteCoordinator implements RouteCoordinatorPort {
       original,
       decision,
       originals,
-      stream,
       policy,
       allowed,
-      (key) => this.#hostLockedStreams.has(key),
       () => this.#materialize(original, decision, context),
     )
     if (!output) return { primary: '', backups: [] }
@@ -2404,7 +2425,7 @@ export class RouteCoordinator implements RouteCoordinatorPort {
       this.session.get().disabled ||
       this.settings.get().disabled ||
       this.settings.get().fixedHost ||
-      (rootKey !== null && this.#hostLockedStreams.has(rootKey))
+      this.#hostLocked(rootKey)
     )
       return null
     const native =
@@ -2521,7 +2542,7 @@ export class RouteCoordinator implements RouteCoordinatorPort {
       !root ||
       root !== proof.root ||
       mediaIdentity(root) !== proposal.streamKey ||
-      (proposal.streamKey !== null && this.#hostLockedStreams.has(proposal.streamKey)) ||
+      this.#hostLocked(proposal.streamKey) ||
       candidate.kind !== context.kind ||
       candidate.host === state.affinity?.host ||
       this.#mediaRanges[context.kind].avoided(context, this.#circuitTick())?.has(candidate.host) ||
@@ -2603,7 +2624,8 @@ export class RouteCoordinator implements RouteCoordinatorPort {
       candidate,
       ranking: Object.freeze([]),
     }
-    this.#challengeAttempts.set(`${context.representation}:${candidate.host}`, now)
+    const attemptKey = `${context.representation}:${candidate.host}`
+    this.#challengeAttempts.set(attemptKey, now)
     this.#remember(decision.id)
     this.#emit({ type: 'route-planned', at: now, decision })
     const applied: CommittedChallenge = Object.freeze({
@@ -2613,6 +2635,15 @@ export class RouteCoordinator implements RouteCoordinatorPort {
       streamKey: proposal.streamKey,
       sourceHost: parseMediaUrl(proof.root)?.host ?? null,
       isCurrent: () => this.#challengeCurrent(proposal, proof) && this.#sameNetwork(applied),
+      releaseUnsent: () => {
+        // Priority revalidation remains spent for its circuit revision.
+        if (
+          !proposal.priorityStamp &&
+          this.#challengeAttempts.get(attemptKey) === now &&
+          applied.isCurrent()
+        )
+          this.#challengeAttempts.delete(attemptKey)
+      },
     })
     this.#measurementId(applied, 'challenge')
     return applied.isCurrent() ? applied : null
@@ -2790,7 +2821,7 @@ export class RouteCoordinator implements RouteCoordinatorPort {
       !parsed ||
       !parsed.replaceable ||
       this.vault.source(rep) !== 'trusted-api' ||
-      this.#hostLockedStreams.has(mediaIdentity(source) ?? '') ||
+      this.#hostLocked(mediaIdentity(source)) ||
       !this.vault.isCurrentIdentity(context)
     )
       return []
@@ -3095,6 +3126,8 @@ export class RouteCoordinator implements RouteCoordinatorPort {
         this.#markIncompatibleKey(observation.streamKey!, observation.targetHost)
         if (seek) return
         this.#hostLockedStreams.add(observation.streamKey!)
+        if (observation.representation && this.#hostLocked(observation.streamKey))
+          this.#plans.delete(observation.representation)
         if (observation.kind === 'video' && observation.representation)
           this.recoverStartup(
             observation.representation,
@@ -3948,14 +3981,7 @@ export class RouteCoordinator implements RouteCoordinatorPort {
       ? (this.#catalogSource(context, sourceUrl) ?? '')
       : (sourceUrl ?? this.vault.rootUrl(context.representation) ?? '')
     if (this.isCatalogOnly() && !root) return null
-    const candidates = selectionCandidates(
-      context,
-      root,
-      routes,
-      this.vault,
-      () => this.isCatalogOnly(),
-      (url, host) => this.#incompatible(url, host),
-    )
+    const candidates = selectionCandidates(context, root, routes, this.#policyReader())
     return {
       candidates,
       evidenceFor: (host, kind) => this.#capacityEvidence(host, kind),
@@ -4775,6 +4801,7 @@ export class RouteCoordinator implements RouteCoordinatorPort {
     return {
       vault: this.vault,
       isCatalogOnly: () => this.isCatalogOnly(),
+      hostLocked: (key) => this.#hostLocked(key),
       hardRestriction: (host, kind) => this.#hardRestriction(host, kind),
       catalogSource: (context, requested) => this.#catalogSource(context, requested),
       incompatible: (url, host) => this.#incompatible(url, host),

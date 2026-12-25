@@ -103,6 +103,43 @@ test('UP142 seek protection leaves the per-tab startup window for the next eligi
   assert.equal(probe.pending.length, used)
 })
 
+test('V246 a seek during startup releases waiting media without reusing the probe budget', async (t) => {
+  const probe = controlledProbe()
+  let seeking = false
+  const f = fixture(t, undefined, probe.probe, undefined, () => seeking)
+  const measurement = f.measurement
+  assert.ok(measurement instanceof MeasurementController)
+  const payload = media(100),
+    url = payload.data.dash.video[0]!.base_url
+  assert.ok(f.playurl.transform(payload, 'trusted-api').accepted)
+  const first = measurement.prepareStartup(url)
+  const count = probe.pending.length
+  assert.ok(count > 0)
+  f.clock.advance(100)
+  seeking = true
+  const cancelled = new AbortController()
+  cancelled.abort('own cancellation')
+  await assert.rejects(
+    measurement.prepareStartup(url, cancelled.signal),
+    (error) => error === 'own cancellation',
+  )
+  assert.ok(probe.pending.every((item) => !item.signal.aborted))
+  const second = measurement.prepareStartup(url)
+  assert.ok(probe.pending.every((item) => item.signal.aborted))
+  await Promise.all([first, second])
+  assert.equal(measurement.snapshot().startup?.reason, 'seeking')
+  seeking = false
+  assert.equal(measurement.willGateStartup(url), false)
+  await measurement.prepareStartup(url)
+  assert.equal(probe.pending.length, count)
+  f.request(url)
+  const current = f.routes.snapshot().activePlan?.id
+  assert.ok(current)
+  probe.succeed()
+  f.clock.advance(3000)
+  assert.equal(f.routes.snapshot().activePlan?.id, current)
+})
+
 test('startup unknown live seek observation preserves the monitor fallback', async (t) => {
   const probe = controlledProbe()
   let live: boolean | null = null
@@ -220,6 +257,37 @@ test('startup reentrant candidate selection joins one existing window without re
   probe.succeed()
   await Promise.all([outer, nested])
   assert.equal(outerReleased, true)
+})
+
+test('V246 startup: a late error cannot replace the cancellation of a closed window', async (t) => {
+  let seeking = false
+  const probe = controlledProbe()
+  const f = fixture(t, undefined, probe.probe, undefined, () => seeking)
+  const payload = media(101)
+  const url = payload.data.dash.video[0]!.base_url
+  f.playurl.transform(payload, 'trusted-api')
+  const measurement = f.measurement
+  assert.ok(measurement instanceof MeasurementController)
+  let reentry: Promise<void> | undefined
+  f.routes.commitStartupChoice = () => {
+    seeking = true
+    reentry = measurement.prepareStartup(url)
+    throw Error('late completion')
+  }
+  assert.equal(measurement.snapshot().startup?.state, 'idle')
+  const waiter = measurement.prepareStartup(url)
+  const count = probe.pending.length
+  assert.equal(measurement.snapshot().startup?.state, 'running')
+  probe.succeed()
+  await waiter
+  assert.ok(reentry)
+  await reentry
+  assert.equal(measurement.snapshot().startup?.state, 'cancelled')
+  assert.equal(measurement.snapshot().startup?.reason, 'seeking')
+  seeking = false
+  await measurement.prepareStartup(url)
+  assert.ok(count > 0)
+  assert.equal(probe.pending.length, count)
 })
 
 test('CR-03 control: completed startup keeps its consumed budget after content reset', async (t) => {

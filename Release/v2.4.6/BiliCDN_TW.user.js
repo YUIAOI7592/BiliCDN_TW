@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Bilibili CDN 台灣優化
 // @namespace    BiliCDN_TW
-// @version      2.4.5
+// @version      2.4.6
 // @description  台灣 CDN 與播放整合：自動選路、香港節點、起播與健康量測、慢請求重試及三頁控制中心
 // @author       jiyunshi <chocosensei214@gmail.com>
 // @license      MIT
@@ -162,7 +162,7 @@
 
   // src-v2/domain/probe-range.ts
   function parseProbeRange(value, startByte, limit) {
-    const match = /^bytes (\d+)-(\d+)\/(\d+)$/.exec(value);
+    const match = /^bytes (\d+)-(\d+)\/(\d+)$/i.exec(value);
     if (!match) return null;
     const start2 = Number(match[1]), end = Number(match[2]), total = Number(match[3]);
     if (![start2, end, total].every(Number.isSafeInteger) || start2 < 0 || total <= 0 || end < start2 || end >= total || start2 !== startByte || end !== Math.min(total - 1, startByte + limit - 1))
@@ -953,7 +953,8 @@
                       kind,
                       "trusted-api",
                       true,
-                      rewriteItem2
+                      rewriteItem2,
+                      valid
                     );
                   else rewriteItem2(item, "", []);
                 }
@@ -1021,7 +1022,7 @@
               item.height
             );
             if (existing) {
-              this.#sanitizeKnownItem(item, existing, kind, "trusted-api", false, rewriteItem2);
+              this.#sanitizeKnownItem(item, existing, kind, "trusted-api", false, rewriteItem2, valid);
               return;
             }
           }
@@ -1044,7 +1045,11 @@
             if (rep2 && kind === "video") manifest?.add(rep2);
             if (rep2 && source !== "trusted-api" && this.vault.source(rep2) === "trusted-api") {
               if (source === "page-hint" && catalogOnly)
-                this.#sanitizeKnownItem(item, rep2, kind, "page-hint", false, rewriteItem2);
+                this.#sanitizeKnownItem(item, rep2, kind, "page-hint", false, rewriteItem2, valid);
+              return;
+            }
+            if (rep2 && source === "trusted-api" && catalogOnly) {
+              this.#sanitizeKnownItem(item, rep2, kind, source, true, rewriteItem2, valid);
               return;
             }
             if (source !== "player-mpd") {
@@ -1058,7 +1063,7 @@
           if (rep && kind === "video") manifest?.add(rep);
           if (rep && source !== "trusted-api" && this.vault.source(rep) === "trusted-api") {
             if (source === "page-hint" && catalogOnly)
-              this.#sanitizeKnownItem(item, rep, kind, "page-hint", false, rewriteItem2);
+              this.#sanitizeKnownItem(item, rep, kind, "page-hint", false, rewriteItem2, valid);
             return;
           }
           if (!rep) {
@@ -1157,8 +1162,13 @@
       const dispatchedAt = claim?.context.dispatchedAt;
       return !!claim && !state.disabled && claim.generation === state.generation && claim.epoch === state.epoch && dispatchedAt !== void 0 && Number.isFinite(dispatchedAt) && now >= dispatchedAt && now - dispatchedAt <= 5e3 && matchesPlayurlNavigation(previous, next, claim.context, claim.changedContent);
     }
-    #sanitizeKnownItem(item, representation, kind, source, recordOutput, rewriteItem2) {
-      const original = this.vault.rootUrl(representation);
+    #sanitizeKnownItem(item, representation, kind, source, recordOutput, rewriteItem2, valid) {
+      let original;
+      if (this.routes.isCatalogOnly()) {
+        const identity = this.vault.identity(representation);
+        const handle = this.vault.catalogSourceHandle(representation);
+        original = handle && identity ? this.vault.resolve(handle, identity) : null;
+      } else original = this.vault.rootUrl(representation);
       if (!original) {
         rewriteItem2(item, "", []);
         return;
@@ -1170,6 +1180,7 @@
         demand,
         recordOutput ? this.session.get().affinity ? "representation" : "startup" : "output-preview"
       );
+      if (!valid()) return;
       const output = this.routes.playerOutput(
         representation,
         original,
@@ -1183,19 +1194,21 @@
   };
 
   // src-v2/state/settings-policy.ts
-  function sameOverrides(a, b) {
-    const left = Object.entries(a.catalogOverrides), right = Object.entries(b.catalogOverrides);
-    return left.length === right.length && left.every(([key, value], i) => right[i]?.[0] === key && right[i]?.[1] === value);
-  }
-  __name(sameOverrides, "sameOverrides");
   function sameRouteSettings(a, b) {
-    return a.fixedHost === b.fixedHost && a.considerNativeSources === b.considerNativeSources && sameOverrides(a, b);
+    if (a.fixedHost !== b.fixedHost) return false;
+    const sameHost = /* @__PURE__ */ __name((host) => {
+      const enabled = !DEFAULT_UNAVAILABLE_HOSTS.has(host);
+      return (a.catalogOverrides[host] ?? enabled) === (b.catalogOverrides[host] ?? enabled);
+    }, "sameHost");
+    if (a.fixedHost) return sameHost(a.fixedHost);
+    return a.considerNativeSources === b.considerNativeSources && TRUSTED_CATALOG.every(sameHost);
   }
   __name(sameRouteSettings, "sameRouteSettings");
-  function sameMeasurementSettings(a, b) {
-    return sameRouteSettings(a, b) && a.disabled === b.disabled;
+  function settingsChange(a, b) {
+    if (!sameRouteSettings(a, b)) return "route";
+    return a.disabled !== b.disabled ? "power" : "none";
   }
-  __name(sameMeasurementSettings, "sameMeasurementSettings");
+  __name(settingsChange, "settingsChange");
 
   // src-v2/application/runtime-controller.ts
   var RuntimeController = class {
@@ -1251,8 +1264,9 @@
         this.settings.subscribe((state) => {
           if (state.disabled) this.earlyRetry?.cancel("settings");
           this.visibility.setEnabled(!state.disabled);
-          if (sameMeasurementSettings(state, routeSettings)) return;
-          const routeChanged = !sameRouteSettings(state, routeSettings);
+          const change = settingsChange(state, routeSettings);
+          if (change === "none") return;
+          const routeChanged = change === "route";
           const disabling = state.disabled && !routeSettings.disabled;
           routeSettings = state;
           if (routeChanged) {
@@ -1268,7 +1282,8 @@
       );
     }
     handleRouteEvent(event) {
-      if (event.type === "recovery" && event.action.action === "route-fallback" && event.action.kind === "video") {
+      if (event.type === "recovery" && event.action.action === "route-fallback" && event.action.kind === "video" && // The monitor arms its own four-second intent when recoverStartup returns.
+      event.action.decision.reason !== "cold-start-fallback") {
         const snapshot = this.player.snapshot();
         const request = this.routes.latestRequested("video");
         this.recovery.armRouteFailure(
@@ -1702,18 +1717,16 @@
 
   // src-v2/application/control-commands.ts
   var ControlCommands = class {
-    constructor(settings, restrictions, evidence, meta, routes) {
+    constructor(settings, restrictions, evidence, meta) {
       this.settings = settings;
       this.restrictions = restrictions;
       this.evidence = evidence;
       this.meta = meta;
-      this.routes = routes;
     }
     settings;
     restrictions;
     evidence;
     meta;
-    routes;
     static {
       __name(this, "ControlCommands");
     }
@@ -1730,7 +1743,6 @@
     }
     async resetSettings() {
       await this.settings.reset();
-      this.routes.invalidateForUserSetting();
     }
   };
 
@@ -2127,13 +2139,13 @@
       }
       return revision2 === this.#revision ? this.#publish(current) : this.#state;
     }
-    #publishSaved(saved) {
-      return saved.revision === this.#revision ? this.#publish(saved.next) : this.#reconcile();
+    #publishSaved(saved, notify = true) {
+      return saved.revision === this.#revision ? this.#publish(saved.next, notify) : this.#reconcile();
     }
-    #publish(next) {
+    #publish(next, notify = true) {
       this.#revision++;
       this.#state = next;
-      this.#emit();
+      if (notify) this.#emit();
       return next;
     }
     subscribe(listener) {
@@ -2172,7 +2184,7 @@
           const now = this.now(), current = this.#readForWrite(now);
           return this.#save(defaultSettings(now), current, now);
         });
-        return this.#publishSaved(saved);
+        return this.#publishSaved(saved, false);
       } finally {
         release();
       }
@@ -2890,9 +2902,11 @@
   var MAX_AUDIO_GROUPS = 64;
   var MAX_URLS_PER_GROUP = MAX_EXACT_SOURCES;
   var MAX_URL_CHARS = 1024 * 1024;
-  var catalogSource = /* @__PURE__ */ __name((raw) => {
+  var catalogSource = /* @__PURE__ */ __name((raw, standardOnly) => {
     const parsed = parseMediaUrl(raw);
     if (!parsed?.replaceable || parsed.kind !== "normal" && parsed.kind !== "pcdn") return false;
+    if (standardOnly && (parsed.kind !== "normal" || parsed.url.protocol !== "https:" || parsed.url.username || parsed.url.password || parsed.url.port))
+      return false;
     const generated = replaceUrlHost(parsed.url.href, TRUSTED_CATALOG[0]);
     const target = generated ? parseMediaUrl(generated) : null;
     return target?.kind === "normal" && target.host === TRUSTED_CATALOG[0];
@@ -2910,6 +2924,7 @@
     #byPath = /* @__PURE__ */ new Map();
     #handles = /* @__PURE__ */ new Map();
     #invalid = /* @__PURE__ */ new Map();
+    // A collision discards roles. Keep only owners until a unique fresh output is recorded.
     #outputs = /* @__PURE__ */ new Map();
     #urlChars = 0;
     #serial = 0;
@@ -3019,10 +3034,12 @@
         authorityRevision: ++this.#authoritySerial
       });
       const mpd = playerVideo && admittedSources[0]?.rawIndex === 0 && admittedSources[0].url === routes[0]?.url && routes[0]?.selectable && Number.isSafeInteger(input.height) && input.height > 0 && ["avc", "av1", "hevc"].includes(input.codec);
+      const opaqueDash = input.source === "trusted-api" && input.codec !== "mp4" && input.codec !== "flv" && parseMediaUrl(input.urls[0] ?? "")?.kind === "unknown";
       this.#groups.set(
         rep,
         Object.freeze({
           identity,
+          catalogHandle: routes.find((route) => catalogSource(route.url, opaqueDash))?.handle ?? null,
           ...mpd ? { mpdRevision: identity.authorityRevision } : {},
           height: input.height,
           codec: input.codec.slice(0, 48),
@@ -3051,7 +3068,8 @@
               ...group.identity,
               authorityRevision: ++this.#authoritySerial
             }),
-            routes: Object.freeze([])
+            routes: Object.freeze([]),
+            catalogHandle: null
           })
         );
       }
@@ -3091,7 +3109,9 @@
       remove(this.#byPath, false);
       remove(this.#aliases, true);
       for (const [url, row] of this.#outputs) {
-        if (row?.representation !== representation) continue;
+        if (row instanceof Set) {
+          if (!row.delete(representation) || row.size) continue;
+        } else if (row.representation !== representation) continue;
         this.#outputs.delete(url);
         this.#urlChars -= url.length;
       }
@@ -3142,15 +3162,20 @@
       const originalHost = parseMediaUrl(original)?.host ?? "";
       for (const [index, url] of [primary, ...backups].entries()) {
         const parsed = parseMediaUrl(url);
-        if (!parsed || this.#outputs.size >= 1152 || this.#urlChars + url.length > MAX_URL_CHARS)
-          continue;
-        const prior = this.#outputs.get(parsed.url.href);
-        if (prior === null || prior && prior.representation !== rep) {
-          this.#outputs.set(parsed.url.href, null);
+        if (!parsed) continue;
+        const key = parsed.url.href;
+        const prior = this.#outputs.get(key);
+        if (!prior) {
+          if (this.#outputs.size >= 1152 || this.#urlChars + key.length > MAX_URL_CHARS) continue;
+          this.#urlChars += key.length;
+        } else if (prior instanceof Set) {
+          prior.add(rep);
+          if (prior.size > 1) continue;
+        } else if (prior.representation !== rep) {
+          this.#outputs.set(key, /* @__PURE__ */ new Set([prior.representation, rep]));
           continue;
         }
-        if (!this.#outputs.has(parsed.url.href)) this.#urlChars += url.length;
-        this.#outputs.set(parsed.url.href, {
+        this.#outputs.set(key, {
           representation: rep,
           role: index === 0 ? "primary" : "backup",
           hostChanged: !!originalHost && originalHost !== parsed.host,
@@ -3164,7 +3189,7 @@
     }
     outputRole(rep, url) {
       const parsed = parseMediaUrl(url), row = parsed ? this.#outputs.get(parsed.url.href) : null;
-      return row?.representation === rep ? {
+      return row && !(row instanceof Set) && row.representation === rep ? {
         role: row.role,
         hostChanged: row.hostChanged,
         originalHost: row.originalHost,
@@ -3229,8 +3254,7 @@
       return this.#groups.get(representation)?.routes[0]?.url ?? null;
     }
     catalogSourceHandle(representation) {
-      const routes = this.#groups.get(representation)?.routes ?? [];
-      return routes.find((route) => catalogSource(route.url))?.handle ?? null;
+      return this.#groups.get(representation)?.catalogHandle ?? null;
     }
     sourceURLs(representation) {
       return Object.freeze((this.#groups.get(representation)?.routes ?? []).map((route) => route.url));
@@ -3294,6 +3318,9 @@
       return [...new Map(successes.map((row) => [row.request.requestId, row])).values()];
     }
     record(request, observation, now) {
+      const { ttfbMs, elapsedMs, retryVerifiedBytes } = observation;
+      const timing = sampleTiming(retryVerifiedBytes, elapsedMs, ttfbMs);
+      if (!timing || ttfbMs === null || observation.speedEligible === false) return;
       this.#successes = this.#successes.filter(
         (row) => row.request.requestId !== request.requestId && now() - row.at <= 6e4
       );
@@ -3301,13 +3328,9 @@
         request,
         at: observation.completedAt,
         timingBasis: observation.timingBasis,
-        mbps: observation.retryVerifiedBytes * 8 / observation.elapsedMs / 1e3,
-        payloadMbps: sampleTiming(
-          observation.retryVerifiedBytes,
-          observation.elapsedMs,
-          observation.ttfbMs
-        ) ? observation.retryVerifiedBytes * 8 / (observation.elapsedMs - observation.ttfbMs) / 1e3 : null,
-        ttfbMs: observation.ttfbMs
+        mbps: timing.bytes * 8 / elapsedMs / 1e3,
+        payloadMbps: timing.bytes * 8 / (elapsedMs - ttfbMs) / 1e3,
+        ttfbMs
       });
       this.#successes = this.#successes.slice(-32);
     }
@@ -4248,9 +4271,8 @@
   __name(catalogSource2, "catalogSource");
 
   // src-v2/domain/routing.ts
-  var restrictionReasons = /* @__PURE__ */ __name((candidate, input, now) => {
+  var restrictionReasons = /* @__PURE__ */ __name((candidate, input, evidence, now) => {
     const host = candidate.host;
-    const evidence = input.evidenceFor(host, candidate.kind);
     return [
       ...orderedRestrictions({
         black: input.restrictions.blackHosts.has(host),
@@ -4265,12 +4287,9 @@
   var assessDemandRatio = /* @__PURE__ */ __name((ratio) => ratio === null || !Number.isFinite(ratio) ? "unknown" : ratio < ROUTE_HEADROOM ? "below-required" : "meets-headroom", "assessDemandRatio");
   var rankRoutes = /* @__PURE__ */ __name((input, now) => {
     const entries = input.candidates.map((candidate, candidateOrder) => {
-      const reasons2 = restrictionReasons(candidate, input, now);
-      const metrics = evidenceMetrics(
-        input.evidenceFor(candidate.host, candidate.kind),
-        now,
-        input.completionBudget?.timingBasis
-      );
+      const evidence = input.evidenceFor(candidate.host, candidate.kind);
+      const reasons2 = restrictionReasons(candidate, input, evidence, now);
+      const metrics = evidenceMetrics(evidence, now, input.completionBudget?.timingBasis);
       return Object.freeze({
         candidate,
         candidateOrder,
@@ -4351,24 +4370,6 @@
   }, "chooseRoute");
 
   // src-v2/domain/startup-policy.ts
-  function startupTransition(stage, event) {
-    if (!["available", "reserved", "probing"].includes(stage))
-      return { next: stage, effects: [], reason: "terminal" };
-    if (event === "cancel" && stage !== "available")
-      return { next: "cancelled", effects: ["seal-window"], reason: "accepted" };
-    if (stage === "available" && event === "reserve")
-      return { next: "reserved", effects: ["reserve-window"], reason: "accepted" };
-    if (stage === "reserved" && event === "probe")
-      return { next: "probing", effects: ["probe-window"], reason: "accepted" };
-    if (stage === "probing" && ["adequate", "insufficient", "unverified", "exhausted"].includes(event))
-      return {
-        next: event,
-        effects: event === "exhausted" ? ["seal-window"] : ["commit-selection", "seal-window"],
-        reason: "accepted"
-      };
-    return { next: stage, effects: [], reason: "illegal-event" };
-  }
-  __name(startupTransition, "startupTransition");
   function startupCapacityPool(rows) {
     const ranked = [...rows].sort(
       (a, b) => capacityPriority(a) - capacityPriority(b) || (b.safeThroughputMbps ?? -1) - (a.safeThroughputMbps ?? -1) || a.candidateOrder - b.candidateOrder
@@ -4396,19 +4397,21 @@
         return null;
       const checked = parseMediaUrl(candidateUrl);
       if (!checked || checked.kind !== "normal" || checked.host !== host) return null;
-      const key = mediaIdentity(candidateUrl);
-      if (key && policy.incompatible(candidateUrl, host)) return null;
+      if (policy.incompatible(candidateUrl, host)) return null;
       const prior = evidence.get(host, context.kind);
       const metrics = evidenceMetrics(prior, clock.now());
       const cachedSafeMbps = type === "catalog-generated" && recentCapacity(metrics) ? metrics.safeThroughputMbps : null;
       return { host, type, url: candidateUrl, original, cachedSafeMbps, context };
     }, "add");
     if (!policy.isCatalogOnly()) {
+      const originalOnly = policy.hostLocked(mediaIdentity(source));
+      if (originalOnly && parsed.url.href !== policy.vault.rootUrl(context.representation)) return;
       const original = add(parsed.host, "root-original", parsed.url.href, true);
       if (original) {
         yield original;
         candidates.push(original);
       }
+      if (originalOnly) return;
       const native = policy.vault.candidates(
         context.representation,
         policy.unlockedNative(context.representation)
@@ -4439,11 +4442,18 @@
     }
   }
   __name(startupCandidates, "startupCandidates");
-  function selectionCandidates(context, root, routes, vault, catalogOnly, incompatible) {
+  function selectionCandidates(context, root, routes, policy) {
+    const { vault } = policy;
+    if (policy.hostLocked(mediaIdentity(root))) {
+      const primary = routes.root;
+      if (!primary?.handle || vault.resolve(primary.handle, context) !== root || policy.incompatible(root, primary.host))
+        return [];
+      return [primary];
+    }
     const catalog = catalogCandidates(context.kind).filter(
-      (candidate) => !vault.isInvalid(context.representation, candidate.host) && !incompatible(root, candidate.host)
+      (candidate) => !vault.isInvalid(context.representation, candidate.host) && !policy.incompatible(root, candidate.host)
     );
-    return catalogOnly() ? catalog : [...routes.root ? [routes.root] : [], ...routes.native, ...catalog];
+    return policy.isCatalogOnly() ? catalog : [...routes.root ? [routes.root] : [], ...routes.native, ...catalog];
   }
   __name(selectionCandidates, "selectionCandidates");
   function challengerCandidates(kind, native, preferNative, catalogCursor) {
@@ -4541,8 +4551,7 @@
     return [...selected, ...candidates.filter((candidate) => candidate.meetsHeadroom !== true)];
   }
   __name(measuredBackupOrder, "measuredBackupOrder");
-  function backupOutputPlan(primaryHost, candidates, locked) {
-    if (locked) return [];
+  function backupOutputPlan(primaryHost, candidates) {
     const used = new Set(primaryHost ? [primaryHost] : []), distinct = [], same = [];
     for (const candidate of candidates) {
       if (!candidate.allowed || !candidate.host) continue;
@@ -4609,12 +4618,15 @@
     return { primary, backups };
   }
   __name(catalogPlayerOutput, "catalogPlayerOutput");
-  function normalPlayerOutput(representation, original, decision, originals, stream, policy, allowed, hostLocked, materialize) {
-    const lockedOriginal = stream && hostLocked(stream) ? policy.vault.rootUrl(representation) : null;
-    const primary = lockedOriginal && allowed(lockedOriginal) ? lockedOriginal : materialize();
+  function normalPlayerOutput(representation, original, decision, originals, policy, allowed, materialize) {
+    if (policy.hostLocked(mediaIdentity(original))) {
+      const primary2 = policy.vault.rootUrl(representation);
+      const host = primary2 && parseMediaUrl(primary2)?.host;
+      return primary2 && host && allowed(primary2) && !policy.incompatible(primary2, host) ? { primary: primary2, backups: [] } : null;
+    }
+    const primary = materialize();
     if (!primary || !allowed(primary)) return null;
-    const locked = mediaIdentity(original);
-    const generated = locked && hostLocked(locked) ? [] : decision.ranking.filter(
+    const generated = decision.ranking.filter(
       (row) => row.eligible && row.candidate.type === "catalog-generated" && !policy.incompatible(original, row.candidate.host)
     ).flatMap((row) => {
       const url = replaceUrlHost(original, row.candidate.host);
@@ -4627,9 +4639,7 @@
       const host = parseMediaUrl(url)?.host ?? "";
       return { index, host, allowed: allowed(url), meetsHeadroom: sufficient.has(host) };
     });
-    const backups = backupOutputPlan(primaryHost ?? null, candidates, !!lockedOriginal).map(
-      (index) => urls[index]
-    );
+    const backups = backupOutputPlan(primaryHost ?? null, candidates).map((index) => urls[index]);
     return { primary, backups };
   }
   __name(normalPlayerOutput, "normalPlayerOutput");
@@ -4881,8 +4891,14 @@
       const settings = this.settings.get();
       return !!settings.fixedHost || !settings.considerNativeSources;
     }
+    // A denied pairing survives policy changes. Only automatic Native selection
+    // also stops generating new targets for the same resource.
+    #hostLocked(streamKey) {
+      return !!streamKey && this.#hostLockedStreams.has(streamKey) && !this.isCatalogOnly();
+    }
     fixedDispatchCurrent(request, applied) {
       const { context, decision } = applied;
+      if (decision.action === "rewrite" && this.#hostLocked(applied.streamKey)) return false;
       if (!this.#decisionAllowed(decision, context, request.kind)) return false;
       if (applied.lockedEntry) {
         const owner = this.#ownership.owner(request);
@@ -5148,7 +5164,7 @@
       const identity = this.vault.identity(request.representation);
       if (!identity) return null;
       const source = this.#catalogSource(identity);
-      if (!source) return null;
+      if (!source || this.#hostLocked(mediaIdentity(source))) return null;
       return { identity, source };
     }
     #earlyRetryAlternativeForHost(request, demand, host, context = this.#earlyRetryContext(request, demand)) {
@@ -5158,12 +5174,11 @@
       if (unique.length < 2) return null;
       const safeMbps = Math.min(...unique.map((row) => row.mbps));
       if (safeMbps < demand.requiredMbps * EARLY_RETRY_HEADROOM) return null;
-      const safePayloadMbps = unique.every((row) => row.payloadMbps !== null) ? Math.min(...unique.map((row) => row.payloadMbps)) : null;
-      if (safePayloadMbps === null || !this.earlyRetryRequestCurrent(request)) return null;
+      if (!this.earlyRetryRequestCurrent(request)) return null;
       return Object.freeze({
         host,
         safeMbps,
-        safePayloadMbps,
+        safePayloadMbps: Math.min(...unique.map((row) => row.payloadMbps)),
         ttfbMs: Math.max(...unique.map((row) => row.ttfbMs)),
         successCount: unique.length,
         oldestAt: Math.min(...unique.map((row) => row.at))
@@ -5191,7 +5206,7 @@
       if (!pending || pending.permit !== permit || this.clock.now() >= permit.expiresAt || !this.earlyRetryRequestCurrent(pending.request))
         return null;
       const matched = this.vault.match(url);
-      if (!matched.context || !["exact", "catalog-alias"].includes(matched.source) || matched.context.representation !== pending.request.representation || matched.context.authorityRevision !== pending.request.authorityRevision)
+      if (!matched.context || this.#hostLocked(mediaIdentity(url)) || !["exact", "catalog-alias"].includes(matched.source) || matched.context.representation !== pending.request.representation || matched.context.authorityRevision !== pending.request.authorityRevision)
         return null;
       if (!this.#earlyRetryAlternativeForHost(pending.request, pending.demand, pending.host))
         return null;
@@ -5482,7 +5497,14 @@
       return this.#startupCandidateCurrent(candidate, revision2) ? demand : null;
     }
     #startupCandidateCurrent(candidate, revision2) {
-      return !this.session.get().disabled && !this.settings.get().disabled && candidate.context.generation === this.session.get().generation && candidate.context.epoch === this.session.get().epoch && this.vault.isCurrentIdentity(candidate.context) && (!this.isCatalogOnly() || candidate.type === "catalog-generated") && !this.#hardRestriction(candidate.host, candidate.context.kind) && !this.vault.isInvalid(candidate.context.representation, candidate.host) && this.#sameNetwork(candidate) && this.#policyRevision === revision2;
+      return !this.session.get().disabled && !this.settings.get().disabled && candidate.context.generation === this.session.get().generation && candidate.context.epoch === this.session.get().epoch && this.vault.isCurrentIdentity(candidate.context) && (!this.isCatalogOnly() || candidate.type === "catalog-generated") && this.#startupTargetAllowed(candidate) && !this.#hardRestriction(candidate.host, candidate.context.kind) && !this.vault.isInvalid(candidate.context.representation, candidate.host) && this.#sameNetwork(candidate) && this.#policyRevision === revision2;
+    }
+    #startupTargetAllowed(candidate, source) {
+      if (this.#incompatible(candidate.url, candidate.host)) return false;
+      const root = this.vault.rootUrl(candidate.context.representation);
+      const resource = source ?? (candidate.type === "native-signed" ? root : candidate.url);
+      if (!resource || !this.#hostLocked(mediaIdentity(resource))) return true;
+      return candidate.original && candidate.url === root;
     }
     startupCapacity(candidate, sample) {
       const revision2 = this.#policyRevision;
@@ -5511,7 +5533,7 @@
       if (this.session.get().disabled || this.settings.get().disabled) return null;
       if (!selected) {
         const context2 = this.vault.match(url).context;
-        if (reason === "startup-exhausted" && context2 && this.vault.isCurrentIdentity(context2)) {
+        if (reason === "startup-exhausted" && context2 && this.vault.isCurrentIdentity(context2) && !this.#hostLocked(mediaIdentity(url))) {
           this.#startupExhausted.add(context2.representation);
           this.#plans.delete(context2.representation);
           this.#planIdentities.delete(context2.representation);
@@ -5524,7 +5546,7 @@
         return null;
       const match = this.vault.match(url);
       const context = match.status === "matched" || match.source === "exact" ? match.context : null;
-      if (!context || context !== selected.context || this.#hardRestriction(selected.host, context.kind) || this.vault.isInvalid(context.representation, selected.host) || this.#startupIncompatible.get(mediaIdentity(selected.url) ?? "")?.has(selected.host))
+      if (!context || context !== selected.context || this.#hardRestriction(selected.host, context.kind) || this.vault.isInvalid(context.representation, selected.host) || !this.#startupTargetAllowed(selected, url))
         return null;
       this.#startupExhausted.delete(context.representation);
       const source = this.isCatalogOnly() ? this.#catalogSource(context, url) : url;
@@ -5675,18 +5697,17 @@
       }
       return decision;
     }
-    recoverStartup(representation, demand, failedHost, preferredHosts) {
+    recoverStartup(representation, demand, failedHost, preferredHosts, reason = "startup-stall-fallback") {
       const context = this.vault.identity(representation);
       const root = context && this.isCatalogOnly() ? this.#catalogSource(context) : this.vault.rootUrl(representation);
       if (!root || !failedHost || demand.kind !== "video") return null;
       const options = this.#startupPool(root);
       if (!options) return null;
       const alternatives = options.candidates.filter((candidate) => candidate.host !== failedHost);
-      const locked = mediaIdentity(root) && this.#hostLockedStreams.has(mediaIdentity(root));
       const preferred = preferredHosts.map((host) => alternatives.find((candidate) => candidate.host === host)).find((candidate) => candidate !== void 0);
-      const selected = locked ? alternatives.find((candidate) => candidate.original) ?? preferred ?? alternatives[0] : preferred ?? alternatives[0];
+      const selected = preferred ?? alternatives[0];
       if (!selected) return null;
-      const decision = this.commitStartupChoice(root, selected, "startup-stall-fallback");
+      const decision = this.commitStartupChoice(root, selected, reason);
       if (decision && decision.host !== failedHost)
         this.#trackFallback(representation, "video", decision);
       return decision && decision.host !== failedHost ? decision : null;
@@ -5825,7 +5846,7 @@
       const match = this.vault.match(url);
       const context = match.status === "matched" ? match.context : null;
       const kind = context?.kind ?? kindHint ?? null;
-      if (streamKey && this.#hostLockedStreams.has(streamKey))
+      if (streamKey && this.#hostLocked(streamKey))
         return this.#applyHostLocked(url, parsed, context, streamKey, kind, ranges);
       const playbackDemand = demand ?? this.#demandFor(context?.representation ?? null, kind ?? "video");
       let decision = context ? this.#currentPlan(context.representation) : streamKey ? this.#streamPlans.get(streamKey) : null;
@@ -5910,11 +5931,11 @@
       const { representation, lockedEntry, targetHost, kind } = request;
       const identity = representation && this.vault.identity(representation);
       const state = this.session.get();
-      if (!identity || !lockedEntry || !kind || identity.kind !== kind || request.generation !== state.generation || request.epoch !== state.epoch || request.attributionSource !== "exact" || request.attributionStatus !== "matched" || !this.#sameNetwork(request) || request.authorityRevision !== identity.authorityRevision || request.routePolicyRevision !== this.#policyRevision || this.isCatalogOnly() || this.settings.get().disabled || this.session.get().disabled || this.#hardRestriction(targetHost, kind) || this.vault.isInvalid(identity.representation, targetHost))
+      if (!identity || !lockedEntry || !kind || identity.kind !== kind || request.generation !== state.generation || request.epoch !== state.epoch || request.attributionSource !== "exact" || request.attributionStatus !== "matched" || !this.#sameNetwork(request) || request.authorityRevision !== identity.authorityRevision || request.routePolicyRevision !== this.#policyRevision || this.settings.get().disabled || this.session.get().disabled || this.#hardRestriction(targetHost, kind) || this.vault.isInvalid(identity.representation, targetHost))
         return false;
       const url = this.vault.resolve(lockedEntry.handle, identity);
       const entry = url && this.vault.exactEntry(identity, url);
-      if (!url || !entry || entry.role !== lockedEntry.role || entry.handle !== lockedEntry.handle || parseMediaUrl(url)?.host !== targetHost || this.#incompatible(url, targetHost) || !this.#hostLockedStreams.has(mediaIdentity(url) ?? ""))
+      if (!url || !entry || entry.role !== lockedEntry.role || entry.handle !== lockedEntry.handle || parseMediaUrl(url)?.host !== targetHost || this.#incompatible(url, targetHost) || !this.#hostLocked(mediaIdentity(url)))
         return false;
       return request.routeRevision === (this.#planRevisions.get(identity.representation) ?? 0) && (kind !== "video" || this.#ownership.selection?.revision === request.selectionRevision) && (entry.role === "backup" || this.#plans.get(identity.representation)?.id === request.decisionId);
     }
@@ -5924,7 +5945,12 @@
       const hard = this.#hardRestriction(originalHost, kind) ?? (this.#incompatible(original, originalHost) || context && this.vault.isInvalid(context.representation, originalHost) ? "host-lock" : null);
       if (context && !this.#incompatible(url, parsed.host) && !this.vault.isInvalid(context.representation, parsed.host) && !this.#hardRestriction(parsed.host, kind)) {
         const entry = this.vault.exactEntry(context, parsed.url.href);
-        const plan = this.#currentPlan(context.representation);
+        const current = this.#currentPlan(context.representation);
+        const plan = entry?.role === "primary" && !hard && (!current || current.action === "block") ? this.plan(
+          context.representation,
+          this.#demandFor(context.representation, context.kind),
+          "representation"
+        ) : current;
         const primary = entry?.role === "primary" && plan?.action === "pass" && plan.target.type === "selected-original" && plan.target.candidate.handle === entry.handle && plan.host === parsed.host && this.#decisionAllowed(plan, context, kind);
         if (entry && (primary || entry.role === "backup" && parsed.host !== originalHost)) {
           const decision2 = primary ? plan : this.#pass("locked-backup", parsed.host, context.kind);
@@ -6072,7 +6098,6 @@
       if (!context) return { primary: "", backups: [] };
       const policy = this.#policyReader();
       const allowed = /* @__PURE__ */ __name((url) => outputAllowed(policy, representation, context, url), "allowed");
-      const stream = mediaIdentity(original);
       if (this.isCatalogOnly()) {
         const sourceUrl = this.#catalogSource(context, original);
         const output2 = catalogPlayerOutput(
@@ -6102,10 +6127,8 @@
         original,
         decision,
         originals,
-        stream,
         policy,
         allowed,
-        (key) => this.#hostLockedStreams.has(key),
         () => this.#materialize(original, decision, context)
       );
       if (!output) return { primary: "", backups: [] };
@@ -6121,7 +6144,7 @@
       const context = this.vault.identity(representation);
       const root = context && this.isCatalogOnly() ? this.#catalogSource(context) : this.vault.rootUrl(representation);
       const rootKey = root ? mediaIdentity(root) : null;
-      if (!context || !root || this.session.get().disabled || this.settings.get().disabled || this.settings.get().fixedHost || rootKey !== null && this.#hostLockedStreams.has(rootKey))
+      if (!context || !root || this.session.get().disabled || this.settings.get().disabled || this.settings.get().fixedHost || this.#hostLocked(rootKey))
         return null;
       const native = this.isCatalogOnly() || priority?.allowNative === false ? [] : this.vault.candidates(representation, this.#unlockedNative.get(representation) ?? /* @__PURE__ */ new Set()).native.filter((candidate) => candidate.activelyExplorable);
       const candidates = challengerCandidates(context.kind, native, preferNative, catalogCursor);
@@ -6175,7 +6198,7 @@
     }
     #challengeCurrent(proposal, proof) {
       const { context, candidate } = proposal, state = this.session.get(), settings = this.settings.get(), root = this.isCatalogOnly() ? this.#catalogSource(context) : this.vault.rootUrl(context.representation);
-      if (state.disabled || settings.disabled || settings.fixedHost || context.generation !== state.generation || context.epoch !== state.epoch || !this.vault.isCurrentIdentity(context) || proof.revision !== this.#policyRevision || !root || root !== proof.root || mediaIdentity(root) !== proposal.streamKey || proposal.streamKey !== null && this.#hostLockedStreams.has(proposal.streamKey) || candidate.kind !== context.kind || candidate.host === state.affinity?.host || this.#mediaRanges[context.kind].avoided(context, this.#circuitTick())?.has(candidate.host) || this.#hardRestriction(candidate.host, candidate.kind) || this.vault.isInvalid(context.representation, candidate.host))
+      if (state.disabled || settings.disabled || settings.fixedHost || context.generation !== state.generation || context.epoch !== state.epoch || !this.vault.isCurrentIdentity(context) || proof.revision !== this.#policyRevision || !root || root !== proof.root || mediaIdentity(root) !== proposal.streamKey || this.#hostLocked(proposal.streamKey) || candidate.kind !== context.kind || candidate.host === state.affinity?.host || this.#mediaRanges[context.kind].avoided(context, this.#circuitTick())?.has(candidate.host) || this.#hardRestriction(candidate.host, candidate.kind) || this.vault.isInvalid(context.representation, candidate.host))
         return false;
       const legal = candidate.type === "catalog-generated" ? !this.#incompatible(root, candidate.host) && replaceUrlHost(root, candidate.host) === proposal.url && parseMediaUrl(proposal.url)?.kind === "normal" : proof.allowNative && !this.isCatalogOnly() && this.vault.candidates(
         context.representation,
@@ -6214,7 +6237,8 @@
         candidate,
         ranking: Object.freeze([])
       };
-      this.#challengeAttempts.set(`${context.representation}:${candidate.host}`, now);
+      const attemptKey = `${context.representation}:${candidate.host}`;
+      this.#challengeAttempts.set(attemptKey, now);
       this.#remember(decision.id);
       this.#emit({ type: "route-planned", at: now, decision });
       const applied = Object.freeze({
@@ -6223,7 +6247,11 @@
         context,
         streamKey: proposal.streamKey,
         sourceHost: parseMediaUrl(proof.root)?.host ?? null,
-        isCurrent: /* @__PURE__ */ __name(() => this.#challengeCurrent(proposal, proof) && this.#sameNetwork(applied), "isCurrent")
+        isCurrent: /* @__PURE__ */ __name(() => this.#challengeCurrent(proposal, proof) && this.#sameNetwork(applied), "isCurrent"),
+        releaseUnsent: /* @__PURE__ */ __name(() => {
+          if (!proposal.priorityStamp && this.#challengeAttempts.get(attemptKey) === now && applied.isCurrent())
+            this.#challengeAttempts.delete(attemptKey);
+        }, "releaseUnsent")
       });
       this.#measurementId(applied, "challenge");
       return applied.isCurrent() ? applied : null;
@@ -6332,7 +6360,7 @@
       const kind = context.kind, rep = context.representation;
       const source = this.isCatalogOnly() ? this.#catalogSource(context) : this.vault.rootUrl(rep);
       const parsed = source && parseMediaUrl(source);
-      if (!source || !parsed || !parsed.replaceable || this.vault.source(rep) !== "trusted-api" || this.#hostLockedStreams.has(mediaIdentity(source) ?? "") || !this.vault.isCurrentIdentity(context))
+      if (!source || !parsed || !parsed.replaceable || this.vault.source(rep) !== "trusted-api" || this.#hostLocked(mediaIdentity(source)) || !this.vault.isCurrentIdentity(context))
         return [];
       const policy = this.#policyReader();
       const pool = [
@@ -6524,6 +6552,8 @@
           this.#markIncompatibleKey(observation.streamKey, observation.targetHost);
           if (seek) return;
           this.#hostLockedStreams.add(observation.streamKey);
+          if (observation.representation && this.#hostLocked(observation.streamKey))
+            this.#plans.delete(observation.representation);
           if (observation.kind === "video" && observation.representation)
             this.recoverStartup(
               observation.representation,
@@ -7016,14 +7046,7 @@
       const routes = this.vault.candidates(context.representation, unlocked);
       const root = this.isCatalogOnly() ? this.#catalogSource(context, sourceUrl) ?? "" : sourceUrl ?? this.vault.rootUrl(context.representation) ?? "";
       if (this.isCatalogOnly() && !root) return null;
-      const candidates = selectionCandidates(
-        context,
-        root,
-        routes,
-        this.vault,
-        () => this.isCatalogOnly(),
-        (url, host) => this.#incompatible(url, host)
-      );
+      const candidates = selectionCandidates(context, root, routes, this.#policyReader());
       return {
         candidates,
         evidenceFor: /* @__PURE__ */ __name((host, kind) => this.#capacityEvidence(host, kind), "evidenceFor"),
@@ -7506,6 +7529,7 @@
       return {
         vault: this.vault,
         isCatalogOnly: /* @__PURE__ */ __name(() => this.isCatalogOnly(), "isCatalogOnly"),
+        hostLocked: /* @__PURE__ */ __name((key) => this.#hostLocked(key), "hostLocked"),
         hardRestriction: /* @__PURE__ */ __name((host, kind) => this.#hardRestriction(host, kind), "hardRestriction"),
         catalogSource: /* @__PURE__ */ __name((context, requested) => this.#catalogSource(context, requested), "catalogSource"),
         incompatible: /* @__PURE__ */ __name((url, host) => this.#incompatible(url, host), "incompatible"),
@@ -7727,8 +7751,7 @@
         this.#snapshot = Object.freeze({ state: "cancelled", reason: "network-changed", host: null });
         running.controller.abort("network-changed");
       }
-      if (lease.phase === "reserved" || lease.phase === "probing")
-        lease.controller.abort("network-changed");
+      if (lease.phase === "probing") lease.controller.abort("network-changed");
     }
     snapshot() {
       return Object.freeze({
@@ -7759,13 +7782,13 @@
       if (lease.phase === "closed" && this.#startupState.state === "cancelled") return;
       this.#startupLease = { phase: "closed" };
       this.#startupState = Object.freeze({
-        state: lease.phase === "reserved" || lease.phase === "probing" ? "cancelled" : "skipped",
+        state: lease.phase === "probing" ? "cancelled" : "skipped",
         result: "none",
-        reason: lease.phase === "reserved" || lease.phase === "probing" ? reason : "budget-consumed",
+        reason: lease.phase === "probing" ? reason : "budget-consumed",
         candidates: 0,
         selectedHost: null
       });
-      if (lease.phase === "reserved" || lease.phase === "probing") lease.controller.abort(reason);
+      if (lease.phase === "probing") lease.controller.abort(reason);
     }
     startupFallbackHosts() {
       return this.#startupQualifiedHosts;
@@ -7829,7 +7852,6 @@
         this.noteUnpreflighted("monotonic-unavailable");
         return;
       }
-      if (startupTransition("available", "reserve").reason !== "accepted") return;
       this.#startupState = Object.freeze({
         state: "running",
         reason: "player-media-request",
@@ -7842,15 +7864,15 @@
         release = resolve;
       });
       const lease = {
-        phase: "reserved",
+        phase: "probing",
         controller,
         pending,
         startedTick,
         deadlineTick: startedTick + TIMEOUT_MS
       };
       this.#startupLease = lease;
-      void this.#runStartup(url, options, controller, marker).catch(() => {
-        if (marker === this.#marker)
+      void this.#runStartup(url, options, lease, marker).catch(() => {
+        if (this.#startupLease === lease)
           this.#startupState = Object.freeze({
             state: "skipped",
             reason: "preflight-error",
@@ -7873,6 +7895,9 @@
       if (signal?.aborted) throw cancellationReason(signal);
       const marker = this.#marker;
       if (this.#startupLease.phase === "available") this.#reserveStartup(url, requestBytes, marker);
+      else if ("pending" in this.#startupLease && !this.#readingStartupSeeking && this.#startupSeeking() && !signal?.aborted && this.#startupCurrent(marker)) {
+        this.#closeStartup("seeking");
+      }
       if (signal?.aborted) throw cancellationReason(signal);
       if (!this.#startupCurrent(marker)) return;
       const pending = "pending" in this.#startupLease ? this.#startupLease.pending : null;
@@ -7903,15 +7928,11 @@
         selectedHost: null
       });
     }
-    async #runStartup(url, options, controller, marker) {
-      const lease = this.#startupLease;
-      if (lease.phase === "available" || lease.phase === "closed" || lease.controller !== controller || startupTransition(lease.phase, "probe").reason !== "accepted")
-        return;
-      lease.phase = "probing";
+    async #runStartup(url, options, lease, marker) {
       const networkRevision = this.#networkRevision;
       const current = /* @__PURE__ */ __name(() => this.#startupCurrent(marker) && this.#startupLease === lease, "current");
       const results = [];
-      const { startedTick, deadlineTick } = lease;
+      const { controller, startedTick, deadlineTick } = lease;
       let timer = null;
       let sealed = false, releaseReason = "complete", remaining = options.candidates.length;
       let resolveWindow, rejectWindow;
@@ -7955,9 +7976,6 @@
           (result2) => {
             if (!accepting()) return;
             results.push(result2);
-            this.#startupState = Object.freeze({
-              ...this.#startupState
-            });
             if (result2.valid && startupDemandRatio(result2.safeMbps ?? 0, this.routes.startupDemand(candidate)) >= ROUTE_HEADROOM && accepting())
               finish("qualified-early");
             else if (--remaining === 0) finish("complete");
@@ -8033,8 +8051,7 @@
         new Set(options.candidates.map((candidate) => candidate.host))
       );
       const result = ranked.length ? "adequate" : valid.length ? "insufficient" : winner ? "unverified" : "none";
-      const transition = startupTransition(lease.phase, result === "none" ? "exhausted" : result);
-      if (!current() || transition.reason !== "accepted") return;
+      if (!current()) return;
       const decision = winner ? this.routes.commitStartupChoice(
         url,
         winner,
@@ -8165,8 +8182,7 @@
       this.#lastStatus = status;
       if (this.#networkProtected()) {
         if (this.#running || this.#planning) this.cancel("network-protected");
-        if (this.#startupLease.phase === "reserved" || this.#startupLease.phase === "probing")
-          this.#closeStartup("network-protected");
+        if (this.#startupLease.phase === "probing") this.#closeStartup("network-protected");
         if (!this.#connectionAllowed(status)) {
           this.cancel("playback-inactive");
           this.#snapshot = Object.freeze({
@@ -8202,64 +8218,76 @@
       if (!status.representation || !status.demand || this.#running || this.#planning) return;
       const planning = {};
       this.#planning = planning;
-      this.#snapshot = Object.freeze({ ...this.#snapshot, state: "waiting", reason: "storage-lock" });
       const planningMarker = this.#marker;
+      const owns = /* @__PURE__ */ __name(() => planningMarker === this.#marker && this.#planning === planning, "owns");
       const round = {
         id: this.ids?.next("challenge") ?? "",
         slow,
+        lastSent: null,
         generation: null,
         priorityUnavailable: false
       };
-      let running = null;
       try {
-        let at = this.now();
-        let first = null, cursor = 0;
-        await this.meta.withLock((lock) => {
-          if (planningMarker !== this.#marker || this.#planning !== planning) return;
-          const current2 = this.#lastStatus;
-          if (!current2 || this.#unsafeReason(current2, slow) || current2.representation !== status.representation || !current2.demand)
-            return;
-          at = this.now();
-          const meta = this.meta.get();
-          if (at - (Number(meta.lastChallengeAt) || 0) < COOLDOWN_MS) return;
-          cursor = Math.max(0, Number(meta.catalogCursor) || 0);
-          first = this.#reserveChallenge(
-            current2,
-            this.#preferNative,
-            /* @__PURE__ */ new Set(),
-            cursor,
-            lock,
-            round,
-            () => planningMarker === this.#marker && this.#planning === planning
-          );
-          if (!first?.url) return;
-          if (planningMarker !== this.#marker || this.#planning !== planning || this.routes.isCatalogOnly() && first.decision.routeType !== "catalog-generated")
-            return;
-          this.meta.update({ lastChallengeAt: at, catalogCursor: nextCursor(cursor) });
-        });
-        if (planningMarker !== this.#marker || this.#planning !== planning) return;
-        const current = this.#lastStatus;
-        if (!current || this.#unsafeReason(current, slow) || current.representation !== status.representation)
-          return;
-        const planned = first;
-        if (planned && this.routes.isCatalogOnly() && planned.decision.routeType !== "catalog-generated")
-          return;
-        if (!planned?.url) {
-          const cooldown = at - (Number(this.meta.get().lastChallengeAt) || 0) < COOLDOWN_MS;
-          this.#snapshot = Object.freeze({
-            ...this.#snapshot,
-            state: "waiting",
-            reason: cooldown ? "cross-tab-cooldown" : "no-stale-candidate"
-          });
+        if (this.now() - this.meta.get().lastChallengeAt < COOLDOWN_MS) {
+          if (owns())
+            this.#snapshot = Object.freeze({
+              ...this.#snapshot,
+              state: "waiting",
+              reason: "cross-tab-cooldown"
+            });
           return;
         }
-        this.#preferNative = !this.#preferNative;
-        const controller = new AbortController(), marker = this.#marker;
-        running = { controller, marker, slow };
-        this.#running = running;
-        await this.#runRound(planned, status, controller, marker, cursor, round);
+        if (!owns()) return;
+        this.#snapshot = Object.freeze({
+          ...this.#snapshot,
+          state: "waiting",
+          reason: "storage-lock"
+        });
+        const plan = await this.meta.withLock((lock) => {
+          const current = this.#lastStatus;
+          if (!owns() || !current || current.representation !== status.representation) return;
+          const at2 = this.now();
+          const previous2 = this.meta.get();
+          if (at2 - previous2.lastChallengeAt < COOLDOWN_MS) return "cross-tab-cooldown";
+          const cursor2 = previous2.catalogCursor;
+          const first2 = this.#reserveChallenge(
+            current,
+            this.#preferNative,
+            /* @__PURE__ */ new Set(),
+            cursor2,
+            lock,
+            round,
+            owns
+          );
+          if (!first2?.url) return "no-stale-candidate";
+          if (!owns() || this.routes.isCatalogOnly() && first2.decision.routeType !== "catalog-generated")
+            return;
+          this.meta.update({ lastChallengeAt: at2, catalogCursor: nextCursor(cursor2) });
+          return { first: first2, previous: previous2, at: at2, cursor: cursor2 };
+        });
+        if (!owns() || !plan) return;
+        if (typeof plan === "string") {
+          this.#snapshot = Object.freeze({ ...this.#snapshot, state: "waiting", reason: plan });
+          return;
+        }
+        const { first, previous, at, cursor } = plan;
+        if (this.routes.isCatalogOnly() && first.decision.routeType !== "catalog-generated") return;
+        const controller = new AbortController();
+        this.#running = { controller, slow };
+        await this.#runRound(first, status, controller, planningMarker, cursor, round);
+        const generation = round.generation;
+        if (round.lastSent || !generation || !owns()) return;
+        await this.meta.withLock((lock) => {
+          if (!lock?.exclusive || !owns() || !first.isCurrent() || !this.meta.coordinationCurrent?.(generation))
+            return;
+          const current = this.meta.get();
+          if (current.lastChallengeAt !== at || current.catalogCursor !== nextCursor(cursor) || !owns())
+            return;
+          this.meta.update(previous);
+          first.releaseUnsent();
+        });
       } catch {
-        if (planningMarker === this.#marker && this.#planning === planning && (!running || this.#running === running && !running.controller.signal.aborted)) {
+        if (owns()) {
           this.#failedAt = this.now();
           this.#snapshot = Object.freeze({
             ...this.#snapshot,
@@ -8268,8 +8296,10 @@
           });
         }
       } finally {
-        if (running && this.#running === running) this.#running = null;
-        if (this.#planning === planning) this.#planning = null;
+        if (owns()) {
+          this.#running = null;
+          this.#planning = null;
+        }
       }
     }
     #reserveChallenge(status, preferNative, excluded, cursor, lock, round, valid, allowNative = true) {
@@ -8356,7 +8386,7 @@
             sizeKnown: range?.sizeKnown ?? false
           }
         });
-        await this.#runCandidate(applied, status.demand, controller, marker, range, round.slow);
+        await this.#runCandidate(applied, status.demand, controller, marker, range, round);
         if (index + 1 === limit || controller.signal.aborted || marker !== this.#marker || this.#running?.controller !== controller)
           break;
         cursor = nextCursor(cursor);
@@ -8375,14 +8405,17 @@
         });
         if (nativeCount >= 1 && next?.decision.routeType === "native-signed") next = null;
       }
-      if (controller.signal.aborted && marker === this.#marker && this.#running?.controller === controller)
+      if (controller.signal.aborted && marker === this.#marker && this.#running?.controller === controller) {
+        if (round.lastSent && next && next !== round.lastSent) next.releaseUnsent();
         this.#snapshot = Object.freeze({
           ...this.#snapshot,
           state: "cancelled",
           reason: String(controller.signal.reason ?? "cancelled").slice(0, 48)
         });
+      }
     }
-    async #runCandidate(applied, demand, round, marker, range, slow) {
+    async #runCandidate(applied, demand, round, marker, range, health) {
+      const { slow } = health;
       this.now();
       const limit = healthProbeLimit(demand);
       const controller = new AbortController();
@@ -8397,22 +8430,20 @@
       const source = range ? this.rangeMetadata?.resolve(range.handle, range.identity) : null;
       const usesRange = !!source && !!applied.url && applied.decision.routeType === "catalog-generated" && mediaIdentity(source) === mediaIdentity(applied.url);
       const startByte = usesRange ? range.startByte : 0;
-      const workCurrent = /* @__PURE__ */ __name(() => !this.#networkProtected() && (!slow || !!this.#lastStatus && !this.#unsafeReason(this.#lastStatus, true, true)) && !this.#disposed && marker === this.#marker && this.#running?.controller === round && !round.signal.aborted, "workCurrent");
+      const owned = /* @__PURE__ */ __name(() => !this.#disposed && marker === this.#marker && this.#running?.controller === round && !round.signal.aborted, "owned");
+      const workCurrent = /* @__PURE__ */ __name(() => (slow ? !!this.#lastStatus && !this.#unsafeReason(this.#lastStatus, true, true) : !this.#networkProtected()) && owned(), "workCurrent");
       try {
-        if (!applied.isCurrent()) {
+        const reason = this.#lastStatus ? this.#unsafeReason(this.#lastStatus, slow) : "no-representation";
+        if (reason || slow && started === null) {
+          round.abort(reason ?? "monotonic-unavailable");
+          return;
+        }
+        if (!applied.isCurrent() || !owned() || controller.signal.aborted) {
           round.abort("source-changed");
           return;
         }
-        if (!this.isActuallyVisible()) {
-          round.abort("hidden");
-          return;
-        }
-        if (!workCurrent() || controller.signal.aborted || slow && (started === null || !this.#lastStatus || this.#unsafeReason(this.#lastStatus, true)))
-          return;
-        if (slow && (!applied.isCurrent() || marker !== this.#marker || controller.signal.aborted || round.signal.aborted || this.#running?.controller !== round || this.#disposed)) {
-          round.abort("source-changed");
-          return;
-        }
+        if (!health.lastSent) this.#preferNative = !this.#preferNative;
+        health.lastSent = applied;
         const pending = this.probe.read({
           url: applied.url,
           host: applied.decision.host,
@@ -8517,36 +8548,21 @@
     ) > 1;
   }
   __name(restorePositionMismatch, "restorePositionMismatch");
+  function restorePositionReachable(baseline, positionSec, now) {
+    const elapsed = Math.max(0, now - baseline.at) / 1e3;
+    return Number.isFinite(positionSec) && positionSec >= baseline.positionSec - 1 && positionSec <= baseline.positionSec + baseline.rate * elapsed + 1;
+  }
+  __name(restorePositionReachable, "restorePositionReachable");
   function restoreProgressMatches(baseline, snapshot, now) {
-    const elapsed = Math.max(0, now() - baseline.at) / 1e3;
-    return snapshot.playbackRate === baseline.rate && Number.isFinite(snapshot.currentTime) && snapshot.currentTime >= baseline.positionSec - 1 && snapshot.currentTime <= baseline.positionSec + baseline.rate * elapsed + 1;
+    const positionMatches2 = restorePositionReachable(baseline, snapshot.currentTime, now());
+    return snapshot.playbackRate === baseline.rate && positionMatches2;
   }
   __name(restoreProgressMatches, "restoreProgressMatches");
-  function restoreTransition(stage, event) {
-    if (stage === "complete" || stage === "failed" || stage === "cancelled")
-      return { next: stage, effects: [], reason: "terminal" };
-    if (event === "cancel" || event === "fail")
-      return {
-        next: event === "cancel" ? "cancelled" : "failed",
-        effects: ["finish"],
-        reason: "accepted"
-      };
-    if (event === "verified") {
-      if (stage === "position") return { next: "rate", effects: ["restore-rate"], reason: "accepted" };
-      if (stage === "rate") return { next: "play", effects: ["play"], reason: "accepted" };
-      if (stage === "play")
-        return { next: "progress", effects: ["confirm-progress"], reason: "accepted" };
-    }
-    if (stage === "progress" && event === "progress-confirmed")
-      return { next: "complete", effects: ["finish"], reason: "accepted" };
-    return { next: stage, effects: [], reason: "illegal-event" };
-  }
-  __name(restoreTransition, "restoreTransition");
 
   // src-v2/application/playback/recovery-restore.ts
+  var nextPhase = { position: "rate", rate: "play", play: "progress", progress: null };
   function advanceRestore(plan, next) {
-    const transition = restoreTransition(plan.step.phase, "verified");
-    if (transition.reason !== "accepted" || transition.next !== next.phase) return false;
+    if (nextPhase[plan.step.phase] !== next.phase) return false;
     plan.step = next;
     return true;
   }
@@ -8827,7 +8843,7 @@
     armRouteFailure(source, snapshot, valid = () => true) {
       if (this.#token || snapshot.paused || snapshot.seeking || snapshot.ended || snapshot.mediaError || !this.#hadHealthy)
         return;
-      this.#begin(source, true, valid);
+      this.#begin(source, valid);
     }
     armStall(snapshot, intent) {
       if (this.#token?.stall?.id === intent.id) return;
@@ -8843,7 +8859,7 @@
       if (this.#token !== token) return;
       if (this.#token) this.#finish("failed", "superseded-by-stall");
       if (!intent.valid() || snapshot.paused || snapshot.ended || snapshot.mediaError) return;
-      this.#begin("stall", true, intent.valid, intent);
+      this.#begin("stall", intent.valid, intent);
     }
     cancelStall(id2) {
       if (this.#token?.stall?.id === id2) this.#finish("failed", "stall-ended");
@@ -8854,7 +8870,7 @@
     armStartupFailure(snapshot, valid = this.captureEligibility()) {
       if (this.#token || this.#startupReloaded || snapshot.paused || snapshot.seeking || snapshot.ended || snapshot.mediaError || !snapshot.available || snapshot.playableBufferSec >= 1)
         return;
-      this.#begin("startup-failure", true, valid);
+      this.#begin("startup-failure", valid);
     }
     tick(snapshot) {
       const now = this.now();
@@ -8959,7 +8975,7 @@
         const wasLong = now - this.#pauseAt >= 3e4;
         this.#pauseAt = 0;
         this.#unhook();
-        if (wasLong) this.#begin("paused-transition", true);
+        if (wasLong) this.#begin("paused-transition");
         else if (healthy && this.#state.state === "pause-armed")
           this.#state = Object.freeze({
             state: "healthy",
@@ -9012,21 +9028,21 @@
       this.#unhook();
       this.#stopIntent = this.player.observePlayIntent(() => {
         if (!this.#suppress && this.#pauseAt && this.now() - this.#pauseAt >= 3e4)
-          this.#begin("trusted-player-play", true);
+          this.#begin("trusted-player-play");
       });
     }
     #unhook() {
       this.#stopIntent?.();
       this.#stopIntent = null;
     }
-    #begin(source, wasPlaying, valid = this.captureEligibility(), stall = null) {
+    #begin(source, valid = this.captureEligibility(), stall = null) {
       const lifecycle = this.#lifecycleSerial, before = this.player.controls();
       if (this.#token || before.dragging || !this.isActive() || !valid() || this.now() < this.#breakerUntil || this.#reloadCount >= 2)
         return;
       const positionCapture = this.player.captureResumePosition(), position = positionCapture.proof ? positionCapture.positionSec : stall?.targetSec ?? positionCapture.positionSec, rate = this.player.playbackRate();
       const snapshot = this.player.snapshot(), now = this.now();
       const positionValid = this.player.validateResumePosition(positionCapture), controls = this.player.controls(), eligible = positionValid && this.isActive() && valid();
-      if (!eligible || this.#lifecycleSerial !== lifecycle || this.#token || controls.dragging || now < this.#breakerUntil || this.#reloadCount >= 2 || snapshot.ended || snapshot.mediaError || controls.mediaId !== before.mediaId || controls.coreId !== before.coreId || controls.seekRevision !== before.seekRevision || controls.userRevision !== before.userRevision)
+      if (!eligible || this.#lifecycleSerial !== lifecycle || this.#token || controls.dragging || now < this.#breakerUntil || this.#reloadCount >= 2 || snapshot.paused && source !== "trusted-player-play" || snapshot.ended || snapshot.mediaError || controls.mediaId !== before.mediaId || controls.coreId !== before.coreId || controls.seekRevision !== before.seekRevision || controls.userRevision !== before.userRevision)
         return;
       this.#failedRestore = null;
       this.cancelSeekKick();
@@ -9036,7 +9052,6 @@
         startedAt: now,
         savedPositionSec: Math.max(0, Number.isFinite(position) ? position : this.#lastHealthyTime),
         savedRate: rate > 0 ? rate : this.#lastHealthyRate || 1,
-        wasPlaying,
         baselinePositionSec: snapshot.currentTime,
         baselineFrames: snapshot.frames,
         reload: { phase: "waiting", revision: null },
@@ -9198,16 +9213,14 @@
       const playAt = this.now();
       const lifecycle = this.#lifecycleSerial;
       let playResult;
-      if (token.wasPlaying) {
-        this.#suppress = true;
-        try {
-          playResult = this.player.play(() => this.#restoreReady(token));
-        } catch {
-          if (this.#token === token) this.#finish("recovered-paused", "play-threw");
-          return;
-        } finally {
-          this.#suppress = false;
-        }
+      this.#suppress = true;
+      try {
+        playResult = this.player.play(() => this.#restoreReady(token));
+      } catch {
+        if (this.#token === token) this.#finish("recovered-paused", "play-threw");
+        return;
+      } finally {
+        this.#suppress = false;
       }
       const ownsPlayPhase = /* @__PURE__ */ __name(() => this.#lifecycleSerial === lifecycle && this.#token === token && token.restore?.step.phase === "play", "ownsPlayPhase");
       const playCurrent = /* @__PURE__ */ __name(() => ownsPlayPhase() && this.#restoreReady(token) && ownsPlayPhase(), "playCurrent");
@@ -9215,9 +9228,11 @@
         if (!playCurrent()) return;
         const reading = this.player.readRestore(rateAttempt);
         if (!ownsPlayPhase()) return;
-        if (!reading.owned || reading.rate !== null && reading.rate !== token.savedRate || reading.positionSec !== null && Math.abs(
-          reading.positionSec - beforePosition - (reading.paused ? 0 : token.savedRate * Math.max(0, this.now() - playAt) / 1e3)
-        ) > 1) {
+        if (!reading.owned || reading.rate !== null && reading.rate !== token.savedRate || reading.positionSec !== null && !restorePositionReachable(
+          { positionSec: beforePosition, at: playAt, rate: token.savedRate },
+          reading.positionSec,
+          reading.paused ? playAt : this.now()
+        )) {
           if (this.#token === token) this.#finish("failed", "restore-mismatch");
           return;
         }
@@ -9386,7 +9401,6 @@
     #stallTicks = 0;
     #awaitingConnection = false;
     #lastRecoveryAt = 0;
-    #seekGraceUntil = 0;
     #manifestTick = 0;
     #manifestReady = false;
     #startupRescue = { phase: "available" };
@@ -9418,7 +9432,6 @@
       this.#stallTicks = 0;
       this.#awaitingConnection = false;
       this.#lastRecoveryAt = 0;
-      this.#seekGraceUntil = 0;
       this.#manifestTick = 0;
       this.#manifestReady = false;
       this.#startupRescue = { phase: "available" };
@@ -9519,7 +9532,7 @@
         progressObservation: this.#observation,
         playableBufferSec: video.playableBufferSec,
         visible,
-        seeking: video.seeking || controls.dragging || now < this.#seekGraceUntil,
+        seeking: video.seeking || controls.dragging,
         recovering: this.recovery.isRecovering(),
         disabled,
         playbackCurrent: /* @__PURE__ */ __name((minimumBufferSec) => {
@@ -9565,7 +9578,7 @@
       this.#publishSnapshot(video, controls, active, watchdog, startupAge, routingPlayback);
     }
     #advanceStall(video, controls, now, disabled, visible, progress, waitForNetwork) {
-      if (waitForNetwork && this.#stall?.action === "armed" && this.#stall.reloadCount === this.recovery.snapshot().reloadCount) {
+      if (this.#stall?.action === "armed" && (waitForNetwork || this.#observation === "stalled" && this.#stall.progress.phase !== "stalled") && this.#stall.reloadCount === this.recovery.snapshot().reloadCount) {
         this.recovery.cancelStall(this.#stall.id);
         this.#stall.action = "waiting";
       }
@@ -9578,6 +9591,7 @@
         this.#failedStall = null;
       const ownedReload = !!this.#stall && this.recovery.ongoingStallReload(this.#stall.id, video, controls);
       const active = !disabled && visible && video.available && (!video.paused || ownedReload) && !video.ended && !video.mediaError && !controls.dragging;
+      if (active && progress && this.#stall) this.#stall.targetSec = video.currentTime;
       if (!active) this.#endStall();
       else if (this.#observation === "progress") {
         if (this.#stall) {
@@ -9599,8 +9613,10 @@
           this.#observeStall(video, controls, now, false);
       }
       if (!disabled && !recoveryTicked) this.recovery.tick(video);
-      if (this.#stall?.action === "armed" && !this.recovery.isRecovering())
-        this.#stall.action = "spent";
+      if (this.#stall?.action === "armed" && !this.recovery.isRecovering()) {
+        const result = this.recovery.snapshot();
+        this.#stall.action = recoveryTicked && result.state === "recovered" && result.reloadCount === this.#stall.reloadCount ? "waiting" : "spent";
+      }
       return { active, ownedReload };
     }
     #observeWatchdog(video, controls, now, progress, advanced, ownedReload) {
@@ -9643,7 +9659,7 @@
     }
     #observeStartup(video, controls, now, disabled, visible, firstMediaAt, waitForNetwork) {
       const startupAge = firstMediaAt ? Math.max(0, now - firstMediaAt) : 0;
-      if (!waitForNetwork && !controls.dragging && !disabled && visible && firstMediaAt && startupAge >= 15e3 && this.#observation === "stalled" && this.#startupRescue.phase !== "committed" && !this.#startupObservedProgress && video.available && !video.paused && !video.seeking && !video.ended && !video.mediaError && video.playableBufferSec < 1 && !this.recovery.isRecovering() && now >= this.#seekGraceUntil) {
+      if (!waitForNetwork && !controls.dragging && !disabled && visible && firstMediaAt && startupAge >= 15e3 && this.#observation === "stalled" && this.#startupRescue.phase !== "committed" && !this.#startupObservedProgress && video.available && !video.paused && !video.seeking && !video.ended && !video.mediaError && video.playableBufferSec < 1 && !this.recovery.isRecovering()) {
         const requested = this.routes.latestRequested("video");
         if (requested?.representation && requested.epoch === this.session.get().epoch && requested.generation === this.session.get().generation && this.routes.recoveryEligible(requested)) {
           if (this.routes.networkRestored?.("video") && this.routes.recoveryEligible(requested)) {
@@ -9669,7 +9685,8 @@
             requested.representation,
             this.#demand(video),
             requested.targetHost,
-            this.measurement.startupFallbackHosts?.() ?? []
+            this.measurement.startupFallbackHosts?.() ?? [],
+            "cold-start-fallback"
           );
           this.#startupRescueState = fallback ? "fallback-submitted" : "no-alternative";
           if (fallback) {
@@ -10816,37 +10833,36 @@
           this.#seek.pointerRevision++;
           if (event.type !== "pointerup" || !drag.routeCore) return;
           if (drag.start) return this.#offerSeekRoute(drag);
+          if (drag.start === null) return;
+          const pointer = this.#seek.pointerRevision, user = this.#userRevision, playback = this.#playbackRevision;
           const window2 = this.environment.captureSeekStart?.();
-          if (window2 && drag.seekRevision === this.#seek.revision) {
-            this.#released = {
-              drag,
-              window: window2,
-              pointer: this.#seek.pointerRevision,
-              rate: video.playbackRate,
-              user: this.#userRevision
-            };
-          }
+          if (!window2) return;
+          const rate = video.playbackRate, goal = video.seeking ? this.#seek.goal : null;
+          if (drag.seekRevision !== this.#seek.revision && (!goal || drag.seekRevision + 1 !== this.#seek.revision || this.#seek.targetSec !== goal.position) || pointer !== this.#seek.pointerRevision || user !== this.#userRevision || playback !== this.#playbackRevision)
+            return;
+          this.#released = { drag, goal, window: window2, pointer, rate, user };
         }
       }, "release");
       this.#inputs.pointerRelease(release);
     }
-    #startSeekRoute(drag, position, window2) {
+    #startSeekRoute(drag, position, window2, revision2) {
+      if (revision2 === drag.seekRevision) return;
       const video = drag.video;
       try {
         const playback = this.#playbackRevision;
         const rate = video.playbackRate, frames = video.getVideoPlaybackQuality().totalVideoFrames;
         if (rate !== 1 && rate !== 2 || !Number.isSafeInteger(frames) || frames < 0 || !video.seeking || video.paused || video.ended || video.error || position === drag.position || !Number.isFinite(position) || playback !== this.#playbackRevision)
           return;
-        drag.start = { window: window2, position, rate, frames, playback };
+        drag.start = { window: window2, position, rate, frames, playback, revision: revision2 };
       } catch {
       }
     }
     #offerSeekRoute(drag) {
       const goal = this.#seek.goal, start2 = drag.start, notify = this.environment.onSeekRelease;
-      if (!goal || !start2 || start2.position !== goal.position || start2.playback !== this.#playbackRevision || !notify || !drag.routeCore || goal.core !== drag.routeCore || goal.video !== drag.video || !Number.isFinite(drag.position) || goal.position === drag.position || this.#seek.revision === drag.seekRevision || this.#seek.targetSec !== goal.position)
+      if (!goal || !start2 || start2.position !== goal.position || start2.playback !== this.#playbackRevision || !notify || !drag.routeCore || goal.core !== drag.routeCore || goal.video !== drag.video || !Number.isFinite(drag.position) || goal.position === drag.position || start2.revision !== this.#seek.revision || this.#seek.targetSec !== goal.position)
         return;
-      const pointer = this.#seek.pointerRevision, revision2 = this.#seek.revision, playback = this.#playbackRevision, video = drag.video;
-      const owned = /* @__PURE__ */ __name(() => this.#seek.goal === goal && !this.#seek.drag && this.#seek.pending === null && !this.#seek.internalDepth && pointer === this.#seek.pointerRevision && revision2 === this.#seek.revision && playback === this.#playbackRevision && goal.userRevision === this.#userRevision, "owned");
+      const pointer = this.#seek.pointerRevision, video = drag.video;
+      const owned = /* @__PURE__ */ __name(() => this.#seek.goal === goal && !this.#seek.drag && this.#seek.pending === null && !this.#seek.internalDepth && pointer === this.#seek.pointerRevision && start2.revision === this.#seek.revision && start2.playback === this.#playbackRevision && goal.userRevision === this.#userRevision, "owned");
       try {
         const { rate, frames } = start2;
         const atTarget = /* @__PURE__ */ __name(() => video.seeking === true && video.playbackRate === rate && video.currentTime === goal.position, "atTarget");
@@ -10929,12 +10945,13 @@
         const released = this.#released;
         this.#invalidatePlayback();
         const drag = this.#seek.drag;
-        if (drag) delete drag.start;
+        if (drag) drag.start = null;
         const start2 = event.isTrusted && (drag?.routeCore || released) ? this.environment.captureSeekStart?.() : null;
         const position = Number.isFinite(video.currentTime) ? video.currentTime : null;
         if (!this.#seek.internalDepth && position !== this.#seek.pending && !this.#restores.pendingSeek(position))
           this.#seek.revision++;
         this.#seek.targetSec = position;
+        const revision2 = this.#seek.revision;
         this.#confirmKeyboardSeek();
         this.#pointerGoal(video);
         const goal = this.#seek.goal;
@@ -10943,12 +10960,13 @@
         if (!start2 || position === null || this.#seek.internalDepth || this.#seek.pending !== null || this.#reload.owner() || this.#restores.pendingSeek(position))
           return;
         if (drag?.routeCore && this.#seek.drag === drag) {
-          this.#startSeekRoute(drag, position, start2);
-        } else if (released && !this.#seek.drag && released.pointer === this.#seek.pointerRevision && released.user === this.#userRevision && released.rate === video.playbackRate && start2.at >= released.window.at && start2.at - released.window.at < 100 && released.drag.video === video && released.drag.player === this.sources.player() && released.drag.lifecycle === this.sources.lifecycleKey() && released.drag.routeCore === safeCall(released.drag.player, "__core") && released.drag.position !== position) {
+          this.#startSeekRoute(drag, position, start2, revision2);
+        } else if (released && !this.#seek.drag && released.rate === video.playbackRate && start2.at >= released.window.at && start2.at - released.window.at < 100 && released.drag.video === video && released.drag.player === this.sources.player() && released.drag.lifecycle === this.sources.lifecycleKey() && released.drag.routeCore === safeCall(released.drag.player, "__core") && released.drag.position !== position) {
           if (!released.window.route()) return;
-          this.#startSeekRoute(released.drag, position, start2);
-          if (!released.drag.start) return;
-          this.#setGoal(video, position);
+          this.#startSeekRoute(released.drag, position, start2, revision2);
+          if (!released.drag.start || revision2 !== this.#seek.revision || released.pointer !== this.#seek.pointerRevision || released.user !== this.#userRevision || released.goal && (released.goal !== this.#seek.goal || released.goal.position !== position))
+            return;
+          if (!released.goal) this.#setGoal(video, position);
           this.#offerSeekRoute(released.drag);
         }
       });
@@ -12351,7 +12369,7 @@
           } else self.measurement.noteUnpreflighted("no-safe-startup-candidate");
         }
         if (self.settings.get().disabled) return await native(sourceRequest, false);
-        if (!self.session.isGeneration(generation)) {
+        if (!self.session.isGeneration(generation) || self.session.get().epoch !== epoch) {
           if (self.routes.isCatalogOnly()) {
             self.blocked(method, originalUrl, "catalog-unavailable");
             throw new TypeError("BiliCDN blocked stale media request: catalog-unavailable");
@@ -12750,8 +12768,21 @@
       meta.bytes = native ? nativeBytes : Math.max(meta.bytes, loaded || 0);
       if (event.isTrusted && event.target === xhr && current()) retry.progress(xhr, meta, loaded);
     }, "progress");
+    const finish = /* @__PURE__ */ __name((status) => {
+      meta.settled = true;
+      meta.cleanup();
+      if (meta.responseAt > 0 || status > 0) {
+        self.count("responseObserved");
+        self.noteResponse(meta.request, Number(status) || 0);
+      }
+    }, "finish");
     const settle = /* @__PURE__ */ __name((outcome, failure, nativeTimeout = false, event) => {
       if (meta.settled || !current()) return;
+      if (!meta.applied || !meta.request) {
+        const status2 = readStatus();
+        if (current() && !meta.settled) finish(status2);
+        return;
+      }
       if (segment && readers && event) {
         if (!event.isTrusted) return;
         if (event.type === "load" && readers.readyState.call(xhr) !== 4) return;
@@ -12789,13 +12820,7 @@
         }
       })();
       if (!current() || meta.settled) return;
-      meta.settled = true;
-      meta.cleanup();
-      if (meta.responseAt > 0 || status > 0) {
-        self.count("responseObserved");
-        self.noteResponse(meta.request, Number(status) || 0);
-      }
-      if (!meta.applied || !meta.request) return;
+      finish(status);
       const mediaRangeIssue = segment?.issue(status);
       const observation = self.observation(
         meta.request,
@@ -12975,31 +13000,23 @@
         if (this.#ready?.get?.call(xhr) < 2 || this.#ready?.get?.call(xhr) >= 4 || this.#status?.get?.call(xhr) !== 206 || !sameUrl(String(this.#responseUrl?.get?.call(xhr) ?? ""), flight.meta.targetUrl))
           return false;
         const value = Reflect.apply(this.#header, xhr, ["Content-Range"]);
-        const parsed = typeof value === "string" ? parseProbeRange(value, flight.start, flight.end - flight.start + 1) : null;
-        if (!parsed || parsed.endByte !== flight.end) return false;
-        flight.total = parsed.endByte - parsed.startByte + 1;
+        const parsed = typeof value === "string" ? parseProbeRange(value, flight.range.start, flight.range.length) : null;
+        if (!parsed || parsed.endByte !== flight.range.end) return false;
+        flight.total = flight.range.length;
         return true;
       } catch {
         return false;
       }
     }
-    register(xhr, meta) {
+    register(xhr, meta, range) {
       if (!this.#enabled() || this.metadata(xhr) !== meta || meta.phase !== "sent" || meta.settled || !meta.request || !meta.async || meta.method !== "GET" || meta.playurl || meta.request.kind !== "video" || meta.request.routeType !== "catalog-generated" || this.#active.size >= 16)
         return;
       try {
         if (this.#timeout(xhr) !== 0 || !/\.m4s$/i.test(new URL(meta.targetUrl).pathname)) return;
-        const headers = meta.headers.filter(([name]) => name.toLowerCase() === "range");
-        if (headers.length !== 1) return;
-        const range = /^bytes=(\d+)-(\d+)$/.exec(headers[0][1].trim());
-        if (!range) return;
-        const start2 = Number(range[1]), end = Number(range[2]);
-        if (![start2, end].every(Number.isSafeInteger) || start2 < 0 || end < start2) return;
         this.#active.set(meta.request.requestId, {
           xhr,
           meta,
-          range: `bytes=${start2}-${end}`,
-          start: start2,
-          end,
+          range,
           loaded: 0,
           total: null,
           samples: [],
@@ -13100,22 +13117,17 @@
         this.#capable = false;
       }
     }
-    select(xhr, meta, mediaRange) {
+    select(xhr, meta, range, mediaRangeEligible) {
       if (!this.#enabled() || !meta.async || meta.method !== "GET") return null;
-      const headers = meta.headers.filter(([name]) => name.toLowerCase() === "range");
-      if (headers.length !== 1) return null;
-      const range = /^bytes=(\d+)-(\d+)$/.exec(headers[0][1].trim());
-      if (!range) return null;
-      const normalized = `bytes=${Number(range[1])}-${Number(range[2])}`;
       for (const action of this.#actions.values()) {
-        if (action.state !== "timedout" || this.context.now() >= action.permit.expiresAt || action.flight.range !== normalized || action.flight.xhr === xhr && action.flight.meta === meta)
+        if (action.state !== "timedout" || this.context.now() >= action.permit.expiresAt || action.flight.range.start !== range.start || action.flight.range.end !== range.end || action.flight.xhr === xhr && action.flight.meta === meta)
           continue;
         if (action.replacement && action.replacement !== meta) continue;
         if (!this.routes.earlyRetryRequestCurrent(action.flight.meta.request)) continue;
         const applied = this.routes.applyEarlyRetry(
           meta.originalUrl,
           action.permit,
-          mediaRange !== null
+          mediaRangeEligible
         );
         if (applied) {
           if (!action.replacement)
@@ -13164,7 +13176,7 @@
               return false;
             }
           })();
-          action.state = kind === "success" && !meta.rangeInvalid && direct && flight?.total !== null && flight?.loaded === action.flight.end - action.flight.start + 1 ? "succeeded" : "failed";
+          action.state = kind === "success" && !meta.rangeInvalid && direct && flight?.total !== null && flight?.loaded === action.flight.range.length ? "succeeded" : "failed";
         }
       return ownTimeout;
     }
@@ -13454,16 +13466,18 @@
               stale = !sameContent;
               if (!meta.playurl && (meta.applied || meta.managedBilibili || self.routes.recognizesMedia(meta.originalUrl) || strictManaged)) {
                 if (!meta.applied) self.count("mediaRecognized");
-                applied = !stale && meta.method === "GET" ? self.routes.apply(
-                  meta.originalUrl,
-                  null,
-                  void 0,
-                  false,
-                  range?.length ?? null,
-                  "xhr-terminal",
-                  mediaRange
-                ) : self.routes.inspectOriginal(meta.originalUrl);
-                applied = retry.select(this, meta, mediaRange) ?? applied;
+                if (sameContent && meta.method === "GET") {
+                  applied = self.routes.apply(
+                    meta.originalUrl,
+                    null,
+                    void 0,
+                    false,
+                    range?.length ?? null,
+                    "xhr-terminal",
+                    mediaRange
+                  );
+                  if (range) applied = retry.select(this, meta, range, mediaRange !== null) ?? applied;
+                } else applied = self.routes.inspectOriginal(meta.originalUrl);
                 if (applied.url) targetUrl = applied.url;
               }
               const reason = self.dispatchFailure({
@@ -13494,8 +13508,8 @@
             nativeAccepted = true;
             return;
           }
-          meta.startedAt = self.now();
           if (meta.applied) {
+            meta.startedAt = self.now();
             meta.request = self.request(
               meta.applied,
               meta.originalUrl,
@@ -13536,7 +13550,7 @@
             if (terminalCurrent(event)) settle("abort", void 0, false, event);
           }, "abort");
           originalAdd.call(this, "readystatechange", noteHeaders);
-          originalAdd.call(this, "progress", progress);
+          if (meta.request) originalAdd.call(this, "progress", progress);
           originalAdd.call(this, "load", load);
           originalAdd.call(this, "error", error);
           meta.onTimeout = timeout;
@@ -13549,13 +13563,13 @@
             delete meta.onRangeHeaders;
             retry.cleanup(this, meta);
             originalRemove.call(this, "readystatechange", noteHeaders);
-            originalRemove.call(this, "progress", progress);
+            if (meta.request) originalRemove.call(this, "progress", progress);
             originalRemove.call(this, "load", load);
             originalRemove.call(this, "error", error);
             originalRemove.call(this, "timeout", timeout, true);
             originalRemove.call(this, "abort", abort2);
           };
-          meta.startedTick = self.tick();
+          if (meta.request) meta.startedTick = self.tick();
           const currentTarget = !meta.request || !meta.applied || self.fixedDispatchCurrent(meta.request, meta.applied);
           if (!waiting(this, meta)) {
             meta.cleanup();
@@ -13602,7 +13616,7 @@
           if (meta.request) self.noteDispatch(meta.request, true);
           try {
             retry.accepted(this, meta);
-            retry.register(this, meta);
+            if (meta.request && range) retry.register(this, meta, range);
           } catch {
             retry.cancel();
           }
@@ -13928,7 +13942,6 @@
     install() {
       if (this.#deactivate) return;
       const hidden = Object.getOwnPropertyDescriptor(Document.prototype, "hidden");
-      Object.getOwnPropertyDescriptor(Document.prototype, "visibilityState");
       this.#nativeHidden = () => {
         try {
           return hidden?.get ? Boolean(hidden.get.call(document)) : document.visibilityState !== "visible";
@@ -14282,6 +14295,7 @@ h2,h3,p{margin:0}h2{font-size:21px;font-weight:600}h3{font-size:15px;font-weight
         reason,
         {
           disabled: "腳本停用，已取消起播測速",
+          seeking: "正在跳轉，已結束起播測速",
           "route-policy-changed": "路線設定已變更，已取消起播測速",
           generation: "播放內容已變更，已取消起播測速"
         },
@@ -14990,7 +15004,7 @@ ${label}備用路線：${row.plannedHost}｜${stage}` + (row.responseHost ? `｜
       this.#subscriptions.push(
         this.deps.model.subscribe((source) => {
           if (source === "settings") this.#refresh();
-          else this.#queueRefresh();
+          else if (this.#binding) this.#queueRefresh();
         })
       );
     }
@@ -15489,7 +15503,7 @@ ${label}備用路線：${row.plannedHost}｜${stage}` + (row.responseHost ? `｜
       monotonicNow
     );
     const webRtc = new WebRtcAdapter(settings);
-    const commands = new ControlCommands(settings, restrictions, evidence, meta, routes);
+    const commands = new ControlCommands(settings, restrictions, evidence, meta);
     const version = GM_info?.script?.version ?? "未知";
     const center = new ControlCenter({
       version,

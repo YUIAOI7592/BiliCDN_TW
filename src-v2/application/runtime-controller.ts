@@ -1,5 +1,5 @@
 import { type SettingsReader, type SettingsObserver } from '../state/settings-contracts.ts'
-import { sameMeasurementSettings, sameRouteSettings } from '../state/settings-policy.ts'
+import { settingsChange } from '../state/settings-policy.ts'
 import { type DomainEvent, type RouteCoordinatorPort } from './routing/route-contracts.ts'
 import { type EarlyRetryPort } from './routing/early-retry-contracts.ts'
 import { type PlayerPort } from './playback/player-contracts.ts'
@@ -48,8 +48,9 @@ export class RuntimeController implements RuntimePort {
       this.settings.subscribe((state) => {
         if (state.disabled) this.earlyRetry?.cancel('settings')
         this.visibility.setEnabled(!state.disabled)
-        if (sameMeasurementSettings(state, routeSettings)) return
-        const routeChanged = !sameRouteSettings(state, routeSettings)
+        const change = settingsChange(state, routeSettings)
+        if (change === 'none') return
+        const routeChanged = change === 'route'
         const disabling = state.disabled && !routeSettings.disabled
         routeSettings = state
         if (routeChanged) {
@@ -68,7 +69,9 @@ export class RuntimeController implements RuntimePort {
     if (
       event.type === 'recovery' &&
       event.action.action === 'route-fallback' &&
-      event.action.kind === 'video'
+      event.action.kind === 'video' &&
+      // The monitor arms its own four-second intent when recoverStartup returns.
+      event.action.decision.reason !== 'cold-start-fallback'
     ) {
       const snapshot = this.player.snapshot()
       const request = this.routes.latestRequested('video')

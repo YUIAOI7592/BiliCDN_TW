@@ -116,6 +116,107 @@ const payload = (sources: readonly string[]) => ({
   },
 })
 
+const opaquePrimary = 'https://opaque.example.invalid/fixture'
+const catalogBackup = url(hosts[0]!, 'fresh%2Bvalue&part=2')
+for (const kind of ['video', 'audio'] as const)
+  for (const mode of ['catalog', 'fixed'] as const)
+    test(`V246 DASH: trusted ${kind} uses a standard backup on first ${mode} output`, async (t) => {
+      const f = fixture(testScope(t))
+      const fixedHost = TRUSTED_CATALOG[3]!
+      if (mode === 'fixed') await f.settings.update({ fixedHost, considerNativeSources: true })
+      const item = payload([opaquePrimary, catalogBackup]).data.dash.video[0]!
+      const body = { code: 0, data: { dash: { [kind]: [item] } } }
+      assert.equal(f.adapter.transform(body, 'trusted-api').accepted, true)
+      const context = f.vault.contextForUrl(catalogBackup)
+      assert.ok(context)
+      assert.equal(context.kind, kind)
+      assert.deepEqual(f.vault.sourceURLs(context.representation), [opaquePrimary, catalogBackup])
+      assert.equal(f.vault.match(opaquePrimary).status, 'weak')
+      assert.equal(f.routes.apply(opaquePrimary).url, null)
+      const outputs = [item.base_url, ...item.backup_url]
+      if (mode === 'fixed') assert.deepEqual(outputs, [catalogBackup.replace(hosts[0]!, fixedHost)])
+      else assert.ok(outputs.length > 1)
+      for (const output of outputs) {
+        const host = new URL(output).hostname
+        assert.ok(TRUSTED_CATALOG.some((candidate) => candidate === host))
+        assert.equal(output, catalogBackup.replace(hosts[0]!, host))
+        assert.equal(f.vault.exactEntry(context, output), null)
+        assert.equal(f.vault.outputRole(context.representation, output)?.catalogGenerated, true)
+      }
+      assert.equal(f.adapter.transform(body, 'trusted-api').accepted, true)
+      assert.deepEqual([item.base_url, ...item.backup_url], outputs)
+    })
+
+test('V246 DASH: an ineligible backup cannot mask a later admitted standard source', (t) => {
+  const f = fixture(testScope(t))
+  const body = payload([opaquePrimary, url('user@' + hosts[1]!), catalogBackup])
+  assert.equal(f.adapter.transform(body, 'trusted-api').accepted, true)
+  const context = f.vault.contextForUrl(catalogBackup)!
+  const handle = f.vault.catalogSourceHandle(context.representation)!
+  assert.equal(f.vault.resolve(handle, context), catalogBackup)
+  const item = body.data.dash.video[0]!
+  for (const output of [item.base_url, ...item.backup_url])
+    assert.equal(output, catalogBackup.replace(hosts[0]!, new URL(output).hostname))
+  assert.equal(f.adapter.transform(payload([opaquePrimary]), 'trusted-api').accepted, false)
+  assert.equal(f.vault.resolve(handle, context), null)
+  assert.equal(f.vault.contextForUrl(item.base_url), null)
+})
+
+test('V246 DASH: a discarded opaque primary cannot promote a credentialed backup', (t) => {
+  const f = fixture(testScope(t))
+  const discarded = 'https://opaque.example.invalid:8443/fixture'
+  const body = payload([discarded, url('user@' + hosts[1]!)])
+  assert.equal(f.adapter.transform(body, 'trusted-api').accepted, false)
+  assert.equal(body.data.dash.video[0]!.base_url, '')
+  assert.equal(f.adapter.transform(body, 'trusted-api').accepted, false)
+  assert.equal(f.vault.match(discarded).source, 'none')
+  const valid = payload([discarded, url('user@' + hosts[1]!), catalogBackup])
+  for (let i = 0; i < 2; ++i) {
+    assert.equal(f.adapter.transform(valid, 'trusted-api').accepted, true)
+    const output = valid.data.dash.video[0]!.base_url
+    assert.equal(output, catalogBackup.replace(hosts[0]!, new URL(output).hostname))
+  }
+})
+
+for (const [label, backup] of [
+  ['opaque', 'https://other.example.invalid/fixture'],
+  ['external', url('cdn.example.invalid')],
+  ['pcdn', url('x.szbdyd.com')],
+  ['credentials', url('user@' + hosts[0]!)],
+  ['port', url(hosts[0]! + ':8443')],
+  ['insecure', catalogBackup.replace('https:', 'http:')],
+] as const)
+  test(`V246 DASH: ${label} backup cannot promote an opaque primary`, (t) => {
+    const f = fixture(testScope(t))
+    const body = payload([opaquePrimary, backup])
+    assert.equal(f.adapter.transform(body, 'trusted-api').accepted, false)
+    assert.equal(body.data.dash.video[0]!.base_url, '')
+    assert.deepEqual(body.data.dash.video[0]!.backup_url, [])
+    assert.equal(f.adapter.transform(body, 'trusted-api').accepted, false)
+  })
+
+for (const mode of ['native', 'page-hint', 'restricted'] as const)
+  test(`V246 DASH: opaque primary with a backup retains ${mode} policy`, async (t) => {
+    const f = fixture(testScope(t))
+    if (mode === 'native') await f.settings.update({ considerNativeSources: true })
+    if (mode === 'restricted') {
+      const fixedHost = TRUSTED_CATALOG[0]!
+      await f.settings.update({ fixedHost })
+      await f.restrictions.add({
+        host: fixedHost,
+        type: 'black',
+        kind: 'all',
+        reason: 'user',
+        expireAt: f.clock.now() + 60_000,
+      })
+    }
+    const body = payload([opaquePrimary, catalogBackup])
+    const result = f.adapter.transform(body, mode === 'page-hint' ? 'page-hint' : 'trusted-api')
+    assert.equal(result.accepted, mode === 'native')
+    assert.equal(body.data.dash.video[0]!.base_url, mode === 'native' ? opaquePrimary : '')
+    if (mode !== 'native') assert.deepEqual(body.data.dash.video[0]!.backup_url, [])
+  })
+
 for (const position of [16, 17])
   test(`V2213 sources: trusted raw position ${position} respects the sixteen-position scan`, () => {
     const f = vaultFixture(),

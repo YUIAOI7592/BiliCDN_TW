@@ -1,11 +1,9 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { defaultSettings } from '../../../src-v2/state/settings-store.ts'
-import {
-  sameRouteSettings,
-  sameMeasurementSettings,
-} from '../../../src-v2/state/settings-policy.ts'
+import { settingsChange } from '../../../src-v2/state/settings-policy.ts'
 import { type SettingsChange } from '../../../src-v2/state/settings-contracts.ts'
+import { TRUSTED_CATALOG } from '../../../src-v2/domain/catalog.ts'
 
 const cases: readonly [string, SettingsChange & Record<string, unknown>, boolean, boolean][] = [
   ['Native permission', { considerNativeSources: false }, false, false],
@@ -29,17 +27,20 @@ for (const [name, change, routeSame, measurementSame] of cases) {
   test(`V220 field comparisons preserve ${name} invalidation scope`, () => {
     const before = defaultSettings(1000),
       after = { ...before, ...change }
-    assert.equal(sameRouteSettings(before, after), routeSame)
-    assert.equal(sameMeasurementSettings(before, after), measurementSame)
+    assert.equal(
+      settingsChange(before, after),
+      !routeSame ? 'route' : measurementSame ? 'none' : 'power',
+    )
   })
 }
 
-test('V220 field comparisons ignore timestamps and preserve override order semantics', () => {
-  const before = { ...defaultSettings(1000), catalogOverrides: { a: true, b: false } }
+test('V246 field comparisons ignore timestamps, redundant defaults and override order', () => {
+  const [a, b] = TRUSTED_CATALOG
+  const before = { ...defaultSettings(1000), catalogOverrides: { [a]: true, [b]: false } }
   const copied = { ...before, updatedAt: 2000, catalogOverrides: { ...before.catalogOverrides } }
-  assert.equal(sameRouteSettings(before, copied), true)
-  assert.equal(sameMeasurementSettings(before, copied), true)
-  const reordered = { ...before, catalogOverrides: { b: false, a: true } }
-  assert.equal(sameRouteSettings(before, reordered), false)
-  assert.equal(sameMeasurementSettings(before, reordered), false)
+  assert.equal(settingsChange(before, copied), 'none')
+  const reordered = { ...before, catalogOverrides: { [b]: false, [a]: true } }
+  assert.equal(settingsChange(before, reordered), 'none')
+  assert.equal(settingsChange(before, { ...before, catalogOverrides: { [b]: false } }), 'none')
+  assert.equal(settingsChange(before, defaultSettings(1000)), 'route')
 })
