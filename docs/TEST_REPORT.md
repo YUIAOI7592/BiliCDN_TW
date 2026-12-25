@@ -6,7 +6,7 @@
 
 **本版整合原作者的 [SeekKick](https://github.com/YUIAOI7592/BiliCDN_TW/blob/main/docs/UPSTREAM_MANIFEST.md#v151-與-v240)。** 從最新一次原生 `seeking` 開始計時。100 毫秒後若同一影片仍在尋位，且期間沒有送出影音分段，腳本只補發一次 `seeking`。連續操作只保留最後一次計時。補發與拖曳選路各自判斷。
 
-受控測試確認事件觸發和取消時機。網站收到事件後何時請求資料、緩衝外拖曳等待時間及 2× 實際播放表現，均未在本版實測。保留[既有的 2× 非手動跳位調查](https://github.com/YUIAOI7592/BiliCDN_TW/blob/main/archive/retired/docs/TEST_REPORT_HISTORY.md#v241-investigation)及[緩衝外超時紀錄](https://github.com/YUIAOI7592/BiliCDN_TW/blob/main/archive/retired/docs/TEST_REPORT_HISTORY.md#v242-iab-r1)。
+[安裝後實站驗證](https://github.com/YUIAOI7592/BiliCDN_TW/blob/main/docs/TEST_REPORT.md#v245-iab-r1)確認六次原生尋位都啟動計時。1× 緩衝外拖曳補發一次，其餘五次已送出影音分段，均未重複提醒。保留[既有的 2× 非手動跳位調查](https://github.com/YUIAOI7592/BiliCDN_TW/blob/main/archive/retired/docs/TEST_REPORT_HISTORY.md#v241-investigation)及[緩衝外超時紀錄](https://github.com/YUIAOI7592/BiliCDN_TW/blob/main/archive/retired/docs/TEST_REPORT_HISTORY.md#v242-iab-r1)。
 
 ## 自動驗證
 
@@ -46,7 +46,40 @@ v2.4.4 五個原件共 848,662 bytes，已完成[公開封存](https://github.co
 
 ## 來源隔離與實際安裝
 
-本次只使用本專案 v2 來源及受控測試環境。未啟動瀏覽器安裝、實站播放或效能測量。未重開已結束的測試窗口。
+發行前驗證限於本專案 v2 來源及受控測試環境。下列安裝驗收於發布後執行。
+
+<a name="v245-iab-r1"></a>
+
+### v2.4.5 安裝後 SeekKick 實站驗證（2026-12-25）
+
+**六次尋位的判斷均符合預期。** 1× 緩衝外拖曳時，計時器回呼仍在尋位、尚未送出影音分段。腳本於 121.7 毫秒補發一次 `seeking`，影片收到一個非原生事件，沒有重複排程。首筆影音 Fetch 於 125.5 毫秒派送，Network 約在 126 毫秒觀察到請求。事件的先後順序無法單獨證明補發縮短了等待。
+
+#### 測試環境與方法
+
+使用乾淨 main `f5c2bf3`，直接在 Codex 內建瀏覽器的單一自有分頁查證 Tampermonkey 已安裝版本。I-ID 通過。從本文件載入來源分離包裝後，完整腳本 715,736 bytes，版本 2.4.5，SHA-256 與[正式發行檔](https://github.com/YUIAOI7592/BiliCDN_TW/blob/main/docs/TEST_REPORT.md#v245-公開交付核對2026-12-25)相同。實際影片的 `seeking`、`seeked` 監聽器與 Fetch、XHR send 均指向這份腳本。未另作管理器或全域唯一實例認證。
+
+沿用 [BV1tFZZBQE57 P1](https://www.bilibili.com/video/BV1tFZZBQE57/)，自動畫質選到 3840 × 2160。導覽後立即對真實影片靜音並讀回，確認前不計入。四次進度條操作均記錄到可信指標按下、拖曳開始與放開。另兩次直接設定影片 `currentTime` 產生原生尋位，未模擬鍵盤或直接呼叫補發函式。
+
+#### 觸發時序
+
+全程以原生 `seeking` 為零點，表內時間單位為毫秒。定時器排定延遲為 100 毫秒，瀏覽器實際執行回呼的時間會受排程影響。六次回呼時影片都還在尋位。分段派送以本版腳本進入原生傳輸前的紀錄為準。
+
+| 案例 | 操作 | 開始計時 | 回呼 | 首筆影音派送 | 實際補發 | seeked | playing | 判定 |
+| --- | --- | ---: | ---: | ---: | --- | ---: | ---: | --- |
+| I-K1i | 1× 緩衝內拖曳 | 0.3 | 100.7 | 4.5 | 0 次 | 118.0 | 119.2 | PASS |
+| I-K1o | 1× 緩衝外拖曳 | 0.4 | 121.5 | 125.5 | 1 次，121.7 | 650.2 | 651.4 | PASS |
+| I-K1n | 1× 直接跳轉 | 0.4 | 110.9 | 34.0 | 0 次 | 769.6 | 770.2 | PASS |
+| I-K2i | 2× 緩衝內拖曳 | 0.4 | 100.7 | 3.4 | 0 次 | 431.9 | 432.9 | PASS |
+| I-K2o | 2× 緩衝外拖曳 | 0.2 | 107.3 | 34.0 | 0 次 | 1,335.8 | 1,337.0 | PASS |
+| I-K2n | 2× 直接跳轉 | 0.3 | 109.6 | 34.0 | 0 次 | 1,749.5 | 1,750.3 | PASS |
+
+2× 三次尋位都已在回呼前派送，因此正確略過補發。2× 符合補發條件時的實站表現仍為**證據不足**。六次都收到 `seeked` 和 `playing`，其後至少觀察 500 毫秒，均有進度且未出現重複補發。未測長時間順播、站方非手動跳位或提速幅度。
+
+#### 證據與清理
+
+台北時間 20:18:33 開始準備，20:20:36 至 20:21:11 執行六次操作及觀察。以 CDP 不暫停的紀錄點和原生事件監聽器共記錄 324 筆，未溢出，均為同一影片。Network 在首案及部分操作間的續讀曾回報截斷，首案不判定外部網路紀錄完整性。後五案各自於操作前排空事件，窗口內未回報截斷。首案可由腳本實際派送、回呼與影片事件獨立判定。
+
+清理通過。已靜音暫停、還原 1×、撤除 11 個紀錄點、計時器、事件監聽及靜音觀察者，解除 Network 和 Debugger 後關閉自有分頁。未注入網路故障、停用其他腳本或修改產品。
 
 <a name="v244-iab-r1"></a>
 
