@@ -48,6 +48,12 @@
 
 v2.4.0 的五項原件共 820,852 bytes，核對原標籤及四列校驗後，封存為 192,700 bytes 的[公開包](https://github.com/YUIAOI7592/BiliCDN_TW/blob/main/archive/retired/bundles/public-release-v2.4.0-2026-12-25.tar.gz)，SHA-256 為 `e0a5558189e6ee9efd421dc0e37c7b4c629f451d8f338ac8b273999a9ef5e3fb`。23 包、637 個內容檔及 23 份索引均已獨立解壓核對。前版含發布及安裝結果的 26,879 bytes 完整正文已逐位元組追加保存。新版封裝快照截至發行前，後續交付紀錄見[現行驗收報告](https://github.com/YUIAOI7592/BiliCDN_TW/blob/main/docs/TEST_REPORT.md)。
 
+### v2.4.1 公開交付核對（2026-12-25）
+
+[正式 Release](https://github.com/YUIAOI7592/BiliCDN_TW/releases/tag/v2.4.1) 於 12:20:36（Asia/Taipei）發布為 latest，無草稿或預發行標記。交付時遠端 main 與標籤 v2.4.1 均指向 [41d8327](https://github.com/YUIAOI7592/BiliCDN_TW/commit/41d83276828a00860bb1b6051e5391c0db8318f0)。唯一附件為 `BiliCDN_TW.user.js`。未登入的[公開更新入口](https://github.com/YUIAOI7592/BiliCDN_TW/releases/latest/download/BiliCDN_TW.user.js) 回應 HTTP 200，標頭版本 2.4.1，715,079 bytes，SHA-256 為 `2b66f701d1d899fa3e6a55c327a07f678001500484a8f8828518ee53d03d6c1e`。與 GitHub 附件摘要、兩次建置和本機封裝一致，下載內容已逐位元組比對。
+
+正式封裝前與五項原件登記後，`npm run verify` 均退出 0。18 套共 2,755 案、162 條業務契約及 108 個成品案例通過，兩輪名稱與順序一致。無略過、取消或待辦。另指定 SHA-256 對正式附件執行 108 案全部通過，137 個建置輸入、四列校驗、工作樹與暫存差異檢查通過。封裝後的文件檢查保留 7 個不可改寫的歷史壞連結，716 個舊址引用已封存，未讀取 18 項私有證據及 1,140 個外部連結。
+
 ## 來源隔離與實際安裝
 
 2026-12-25 約 12:10 至 12:12（Asia/Taipei），在 Codex 內建瀏覽器使用自有同源 HTTP、合成資料及隔離宿主。首次沙箱內連線逾時，未啟動任何案例。相同服務於沙箱外只監聽本機後，以一個執行頁完成原生對照三案及本版 Fetch 來源四案，**7/7 通過**。未使用站方或正式 GM 資料。
