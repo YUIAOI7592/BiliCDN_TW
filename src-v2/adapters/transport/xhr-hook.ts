@@ -266,6 +266,24 @@ export class XhrHookAdapter {
       if (meta.phase !== 'opened' || this.readyState !== 1)
         throw new DOMException('send invalid state', 'InvalidStateError')
       meta.phase = 'waiting'
+      // An opaque source can be admitted after open but before send.
+      const mediaGet =
+        meta.async &&
+        !meta.playurl &&
+        meta.method === 'GET' &&
+        self.routes.recognizesMedia(meta.originalUrl)
+      const current =
+        !meta.playurl && (mediaGet || meta.applied || meta.managedBilibili)
+          ? self.session.get()
+          : null
+      const activity =
+        current &&
+        current.generation === meta.generation &&
+        current.epoch === meta.epoch &&
+        waiting(this, meta)
+          ? self.mediaActivity.begin(current.generation, current.epoch)
+          : null
+      if (activity) meta.cleanup = activity.finish
       const range = closedByteRange(
         meta.headers
           .filter(([key]) => key.toLowerCase() === 'range')
@@ -422,7 +440,17 @@ export class XhrHookAdapter {
         if (mediaRange && meta.request?.mediaRangeEligible) meta.onRangeHeaders = noteRangeHeaders
         originalAdd.call(this, 'timeout', timeout, true)
         originalAdd.call(this, 'abort', abort)
-        meta.cleanup = () => {
+        meta.cleanup = (terminal) => {
+          // An injected terminal at LOADING must not create a false idle proof.
+          // Keep the veto until successful reuse or content retirement if state is uncertain.
+          if (activity) {
+            try {
+              if (!terminal || terminal.isTrusted || nativeReadyState.call(this) === 4)
+                activity.finish()
+            } catch {
+              /* Preserve normal XHR cleanup even if native state is unreadable. */
+            }
+          }
           delete meta.onTimeout
           delete meta.onRangeHeaders
           retry.cleanup(this, meta)
@@ -450,6 +478,7 @@ export class XhrHookAdapter {
         self.count('nativeCalled')
         self.noteNativeCall(meta.request)
         meta.phase = 'sent'
+        activity?.dispatch()
         if (meta.playurl)
           meta.requestContext = self.apiDispatch(meta.originalUrl, meta.requestContext)
         try {
@@ -494,14 +523,12 @@ export class XhrHookAdapter {
           dispatch()
         } finally {
           // Preparation, reentrant open/abort and a thrown send all retire this owner only.
+          if (!nativeAccepted) activity?.finish()
           if (meta.request && !nativeAccepted) self.noteDispatch(meta.request, false)
         }
       }
       if (
-        meta.async &&
-        !meta.playurl &&
-        meta.method === 'GET' &&
-        self.routes.recognizesMedia(meta.originalUrl) &&
+        mediaGet &&
         !self.settings.get().disabled &&
         self.measurement.willGateStartup(meta.originalUrl)
       ) {

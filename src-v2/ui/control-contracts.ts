@@ -9,6 +9,7 @@ import { type RestrictionRecord } from '../state/restriction-contracts.ts'
 import { type SettingsReader, type SettingsState } from '../state/settings-contracts.ts'
 import { type EarlyRetrySnapshot } from '../application/routing/early-retry-contracts.ts'
 export interface ControlCenterSnapshot {
+  readonly networkEnabled: boolean
   readonly earlyRetry?: EarlyRetrySnapshot
   readonly settings: SettingsState
   readonly session: SessionSnapshot
@@ -55,6 +56,7 @@ export interface ControlTransportReader {
 }
 
 export interface ControlModelSources {
+  readonly network?: { enabled(): boolean; subscribe(listener: () => void): () => void }
   readonly earlyRetry?: { snapshot(): EarlyRetrySnapshot }
   readonly settings: SettingsReader & { subscribe?(listener: () => void): () => void }
   readonly restrictions: ControlRestrictionReader

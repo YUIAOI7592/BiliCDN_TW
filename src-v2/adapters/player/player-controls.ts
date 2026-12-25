@@ -6,7 +6,7 @@ import {
 } from './input-bindings.ts'
 import { type PlayerControlSnapshot } from '../../application/playback/player-contracts.ts'
 import { type TimeoutSchedulerPort } from '../../application/scheduler-contracts.ts'
-import { safeCall, type UnknownRecord, observeMethod } from './player-sdk.ts'
+import { safeCall, type UnknownRecord, observeMethod, isRecord } from './player-sdk.ts'
 import { PlayerReloadOwnership, type PlayerControlSources } from './player-reload.ts'
 import { PlayerRestoreCommands, type RestoreCommandResult } from './player-restore.ts'
 import {
@@ -16,6 +16,8 @@ import {
   type RestoreAttempt,
   type RestoreReadback,
   type RestoreReadMode,
+  type SeekKickIntent,
+  type SeekKickWindow,
 } from '../../application/playback/recovery-contracts.ts'
 import { playbackTimeAdvanced, playbackFramesAdvanced } from '../../domain/playback-progress.ts'
 export interface PlayerControlEnvironment {
@@ -23,8 +25,19 @@ export interface PlayerControlEnvironment {
   readonly isActuallyVisible: () => boolean
   readonly subscribeControlLoss: (listener: () => void) => () => void
   readonly now?: () => number
+  readonly onSeekRelease?: (intent: SeekKickIntent | null) => void
+  readonly captureSeekStart?: () => SeekKickWindow | null
 }
 interface ProgressDrag {
+  start?: {
+    window: SeekKickWindow
+    position: number
+    rate: number
+    frames: number
+    playback: number
+  }
+  readonly seekRevision: number
+  readonly kickCore: unknown
   readonly pointerId: number
   readonly video: HTMLVideoElement
   readonly player: UnknownRecord | null
@@ -87,6 +100,14 @@ interface SeekState {
 }
 // One owner coordinates input revisions, observation and bounded reload proof.
 export class PlayerControlObserver {
+  #wakeEvent: Event | null = null
+  #released: {
+    drag: ProgressDrag
+    pointer: number
+    window: SeekKickWindow
+    rate: number
+    user: number
+  } | null = null
   readonly #seek: SeekState = {
     revision: 0,
     drag: null,
@@ -120,7 +141,9 @@ export class PlayerControlObserver {
     return () => this.#playbackListeners.delete(listener)
   }
   #invalidatePlayback(): void {
+    this.#released = null
     const revision = ++this.#playbackRevision
+    this.environment.onSeekRelease?.(null)
     for (const listener of this.#playbackListeners) {
       try {
         listener(revision)
@@ -520,6 +543,11 @@ export class PlayerControlObserver {
       const lifecycle = this.sources.lifecycleKey()
       const pointerId = progressPointerId(event, region)
       if (pointerId === null) return
+      const kickCore =
+        this.environment.captureSeekStart && progressPointerId(event, region, true) === pointerId
+          ? safeCall(player, '__core')
+          : null
+      const position = video.currentTime
       const current =
         video === this.sources.video() &&
         player === this.sources.player() &&
@@ -532,7 +560,15 @@ export class PlayerControlObserver {
         revision !== this.#seek.pointerRevision
       )
         return
-      this.#seek.drag = { pointerId, video, player, lifecycle, position: video.currentTime }
+      this.#seek.drag = {
+        pointerId,
+        video,
+        player,
+        lifecycle,
+        position,
+        seekRevision: this.#seek.revision,
+        kickCore,
+      }
     })
     const release: EventListener = (event) => {
       const drag = this.#seek.drag
@@ -546,15 +582,155 @@ export class PlayerControlObserver {
         return
       if (this.#seek.drag === drag) {
         this.#pointerGoal(video)
+        if (this.#seek.drag !== drag) return
         this.#seek.drag = null
         this.#seek.pointerRevision++
+        if (event.type !== 'pointerup' || !drag.kickCore) return
+        if (drag.start) return this.#offerSeekKick(drag)
+        // Document capture can precede the site's pointerup handler and native seeking.
+        const window = this.environment.captureSeekStart?.()
+        if (window && drag.seekRevision === this.#seek.revision) {
+          this.#released = {
+            drag,
+            window,
+            pointer: this.#seek.pointerRevision,
+            rate: video.playbackRate,
+            user: this.#userRevision,
+          }
+        }
       }
     }
     this.#inputs.pointerRelease(release)
   }
 
+  #startSeekKick(drag: ProgressDrag, position: number, window: SeekKickWindow): void {
+    const video = drag.video
+    try {
+      const playback = this.#playbackRevision
+      const rate = video.playbackRate,
+        frames = video.getVideoPlaybackQuality().totalVideoFrames
+      if (
+        (rate !== 1 && rate !== 2) ||
+        !Number.isSafeInteger(frames) ||
+        frames < 0 ||
+        !video.seeking ||
+        video.paused ||
+        video.ended ||
+        video.error ||
+        position === drag.position ||
+        !Number.isFinite(position) ||
+        playback !== this.#playbackRevision
+      )
+        return
+      drag.start = { window, position, rate, frames, playback }
+    } catch {
+      // A missing media reading leaves the site's seek untouched.
+    }
+  }
+
+  #offerSeekKick(drag: ProgressDrag): void {
+    const goal = this.#seek.goal,
+      start = drag.start,
+      notify = this.environment.onSeekRelease
+    if (
+      !goal ||
+      !start ||
+      start.position !== goal.position ||
+      start.playback !== this.#playbackRevision ||
+      !notify ||
+      !drag.kickCore ||
+      goal.core !== drag.kickCore ||
+      goal.video !== drag.video ||
+      !Number.isFinite(drag.position) ||
+      goal.position === drag.position ||
+      this.#seek.revision === drag.seekRevision ||
+      this.#seek.targetSec !== goal.position
+    )
+      return
+    const pointer = this.#seek.pointerRevision,
+      revision = this.#seek.revision,
+      playback = this.#playbackRevision,
+      video = drag.video
+    const owned = () =>
+      this.#seek.goal === goal &&
+      !goal.completed &&
+      !this.#seek.drag &&
+      this.#seek.pending === null &&
+      !this.#seek.internalDepth &&
+      pointer === this.#seek.pointerRevision &&
+      revision === this.#seek.revision &&
+      playback === this.#playbackRevision &&
+      goal.userRevision === this.#userRevision
+    try {
+      const { rate, frames } = start
+      const current = () => {
+        if (
+          !owned() ||
+          !this.#goalCurrent(goal) ||
+          this.#reload.owner() ||
+          !isRecord(goal.core) ||
+          !isRecord(goal.core.state) ||
+          goal.core.state.initialized !== true ||
+          video.isConnected !== true ||
+          video.paused !== false ||
+          video.ended !== false ||
+          video.error !== null ||
+          video.seeking !== true ||
+          !Number.isInteger(video.readyState) ||
+          video.readyState < 1 ||
+          video.readyState >= 3 ||
+          !Number.isFinite(video.duration) ||
+          goal.position < 0 ||
+          goal.position >= video.duration ||
+          video.playbackRate !== rate ||
+          video.currentTime !== goal.position ||
+          video.getVideoPlaybackQuality().totalVideoFrames !== frames
+        )
+          return false
+        const ranges = video.buffered,
+          count = ranges.length
+        if (!Number.isSafeInteger(count) || count < 0 || count > 128) return false
+        for (let i = 0; i < count; ++i) {
+          const start = ranges.start(i),
+            end = ranges.end(i)
+          if (
+            !Number.isFinite(start) ||
+            !Number.isFinite(end) ||
+            start < 0 ||
+            end <= start ||
+            (start <= goal.position + 0.05 && end >= goal.position - 0.05)
+          )
+            return false
+        }
+        return ranges.length === count && owned() && this.#goalCurrent(goal) && owned()
+      }
+      let used = false
+      notify({
+        window: start.window,
+        current,
+        wake: (permit) => {
+          if (used || this.#wakeEvent) return
+          used = true
+          const event = new Event('seeking'),
+            dispatch = video.dispatchEvent
+          if (!current() || !permit() || !owned()) return
+          this.#wakeEvent = event
+          try {
+            Reflect.apply(dispatch, video, [event])
+          } finally {
+            this.#wakeEvent = null
+          }
+        },
+      })
+    } catch {
+      // A missing target or frame reading never justifies a wake.
+    }
+  }
+
   #bindControlLoss(): void {
     const controlLoss = (): void => {
+      this.#released = null
+      this.environment.onSeekRelease?.(null)
       this.#seek.drag = null
       this.#seek.pointerRevision++
       this.#clearKeyboardSeek()
@@ -599,7 +775,16 @@ export class PlayerControlObserver {
   }
 
   #bindMediaControls(video: HTMLVideoElement): void {
-    this.#inputs.listen(video, 'seeking', () => {
+    this.#inputs.listen(video, 'seeking', (event) => {
+      if (event === this.#wakeEvent) return
+      const released = this.#released
+      this.#invalidatePlayback()
+      const drag = this.#seek.drag
+      if (drag) delete drag.start
+      const start =
+        event.isTrusted && (drag?.kickCore || released)
+          ? this.environment.captureSeekStart?.()
+          : null
       const position = Number.isFinite(video.currentTime) ? video.currentTime : null
       if (
         !this.#seek.internalDepth &&
@@ -619,8 +804,41 @@ export class PlayerControlObserver {
         position !== goal.initialization?.position
       )
         this.#seek.goal = null
+      if (
+        !start ||
+        position === null ||
+        this.#seek.internalDepth ||
+        this.#seek.pending !== null ||
+        this.#reload.owner() ||
+        this.#restores.pendingSeek(position)
+      )
+        return
+      if (drag?.kickCore && this.#seek.drag === drag) {
+        this.#startSeekKick(drag, position, start)
+      } else if (
+        released &&
+        !this.#seek.drag &&
+        released.pointer === this.#seek.pointerRevision &&
+        released.user === this.#userRevision &&
+        released.rate === video.playbackRate &&
+        start.at >= released.window.at &&
+        start.at - released.window.at < 100 &&
+        released.window.quiet() &&
+        released.drag.video === video &&
+        released.drag.player === this.sources.player() &&
+        released.drag.lifecycle === this.sources.lifecycleKey() &&
+        released.drag.kickCore === safeCall(released.drag.player, '__core') &&
+        released.drag.position !== position
+      ) {
+        this.#startSeekKick(released.drag, position, start)
+        if (!released.drag.start) return
+        this.#setGoal(video, position)
+        this.#offerSeekKick(released.drag)
+      }
     })
     this.#inputs.listen(video, 'seeked', () => {
+      this.#released = null
+      this.environment.onSeekRelease?.(null)
       this.#seek.pending = null
       this.#sampleGoal(video, video.currentTime)
       this.#restores.noteLanding()

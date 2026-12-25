@@ -5,6 +5,7 @@ import { measurementCases } from './measurement-cases.mts'
 import { roleCases } from './roles.mts'
 import { audioRangeCases } from './audio-range-cases.mts'
 import { audioRangePolicyCases } from './audio-range-policy-cases.mts'
+import { v240Cases } from './v240-cases.mts'
 
 const artifact = readArtifact(
   process.env.BILICDN_ARTIFACT_PATH ?? '',
@@ -17,6 +18,7 @@ const selected = [
   ...roleCases,
   ...audioRangeCases,
   ...audioRangePolicyCases,
+  ...v240Cases,
 ].filter((row) => match.test(row.name))
 if (!selected.length) throw Error('No artifact cases matched the requested name')
 console.log('Artifact v' + artifact.version + ' SHA-256 ' + artifact.sha256 + ' ' + artifact.path)

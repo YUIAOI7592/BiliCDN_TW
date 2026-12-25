@@ -4,6 +4,7 @@ export function createControlReadModel(sources: ControlModelSources): ControlRea
   const read = () =>
     Object.freeze({
       settings: sources.settings.get(),
+      networkEnabled: sources.network?.enabled() ?? true,
       session: sources.session.get(),
       monitor: sources.monitor.snapshot(),
       recovery: sources.recovery.snapshot(),
@@ -42,6 +43,7 @@ export function createControlReadModel(sources: ControlModelSources): ControlRea
         const source = sources[kind]
         return source.subscribe ? [source.subscribe(() => listener(kind))] : []
       })
+      if (sources.network) stops.push(sources.network.subscribe(() => listener('settings')))
       return () => {
         for (const stop of stops) stop()
       }

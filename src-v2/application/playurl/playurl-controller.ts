@@ -55,6 +55,7 @@ export class PlayurlController implements PlayurlControllerPort {
     private readonly session: PlayurlSessionPort,
     private readonly vault: PlayurlVaultPort,
     private readonly routes: PlayurlRoutesPort,
+    private readonly onPlaybackInfo?: () => void,
   ) {}
 
   catalogOnly(): boolean {
@@ -249,6 +250,7 @@ export class PlayurlController implements PlayurlControllerPort {
         this.#responses.delete(this.#responses.values().next().value as string)
     }
     const state = this.session.get()
+    let registeredVideo = false
     for (const [kind, items] of [
       ['video', dash.video],
       ['audio', dash.audio],
@@ -290,6 +292,7 @@ export class PlayurlController implements PlayurlControllerPort {
         }
         const bandwidth = item.bandwidth
         const rep = this.#registerItem(item, kind, state, urls, source, () => bandwidth)
+        if (rep && kind === 'video') registeredVideo = true
         if (rep && source !== 'trusted-api' && this.vault.source(rep) === 'trusted-api') {
           if (source === 'page-hint' && catalogOnly)
             this.#sanitizeKnownItem(item, rep, kind, 'page-hint', false, rewriteItem)
@@ -354,6 +357,13 @@ export class PlayurlController implements PlayurlControllerPort {
         epoch: state.epoch,
         changedContent,
       }
+    if (registeredVideo && source === 'trusted-api' && !older) {
+      try {
+        this.onPlaybackInfo?.()
+      } catch {
+        // A failed background notification cannot affect the playurl result.
+      }
+    }
     return outputs
   }
 

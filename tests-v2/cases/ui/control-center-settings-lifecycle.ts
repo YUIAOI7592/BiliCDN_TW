@@ -70,7 +70,8 @@ test('CC39-UI three tabs separate CDN controls from maintenance actions', async 
   assert.ok(f.button('清除紀錄'))
   assert.ok(f.button('還原預設'))
   f.button('CDN').emit('click')
-  assert.equal(f.doc.flatten().filter((e) => e.type === 'checkbox').length, 15)
+  assert.equal(f.doc.flatten().filter((e) => e.type === 'checkbox').length, 16)
+  assert.equal(f.toggle('依網路環境分組學習').checked, true)
   for (const label of TRUSTED_CATALOG) {
     const input = f.toggle(label)
     assert.equal(input.checked, true)
@@ -83,6 +84,30 @@ test('CC39-UI three tabs separate CDN controls from maintenance actions', async 
   }
   assert.equal(f.toggle('cn-hk-eq-01-03.bilivideo.com').checked, false)
   assert.equal(f.toggle('允許參考 B 站原生來源').checked, true)
+})
+
+test('V240 UI grouping rejects synthetic input, preserves opt-out on clear and resets explicitly', async (t) => {
+  const f = ui(t)
+  f.button('CDN').emit('click')
+  const input = f.toggle('依網路環境分組學習')
+  assert.equal(input.checked, true)
+  input.checked = false
+  input.emit('change', '', false)
+  assert.equal(input.checked, true)
+  assert.equal(f.storage.values.has('bilicdn.v2.network'), false)
+  input.checked = false
+  input.emit('change')
+  await flushCommands()
+  assert.equal(input.checked, false)
+  assert.equal(f.deps.network.enabled(), false)
+  await f.commands.clearLearning()
+  assert.equal(f.deps.network.enabled(), false)
+  const reset = f.commands.resetSettings()
+  await f.storage.drain()
+  await reset
+  await flushCommands()
+  assert.equal(f.deps.network.enabled(), true)
+  assert.equal(input.checked, true)
 })
 
 async function maintenance(t: TestContext) {

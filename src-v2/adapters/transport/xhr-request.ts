@@ -31,7 +31,7 @@ export interface XhrMeta {
   generation: GenerationId
   epoch: EpochId
   responseKey: string
-  cleanup: () => void
+  cleanup: (terminal?: Event) => void
   onTimeout?: (event: Event) => void
   onRangeHeaders?: (event: Event) => void
   rangeInvalid?: true
@@ -241,7 +241,7 @@ export function createXhrCompletion(
     })()
     if (!current() || meta.settled) return
     meta.settled = true
-    meta.cleanup()
+    meta.cleanup(event)
     if (meta.responseAt > 0 || status > 0) {
       self.count('responseObserved')
       self.noteResponse(meta.request, Number(status) || 0)

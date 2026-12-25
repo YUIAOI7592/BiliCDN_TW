@@ -254,6 +254,7 @@ test('VIS-OWN integration Runtime settings preserve newer owner without extra ac
   r.settings.dispose()
   r.deps.restrictions.dispose()
   r.deps.evidence.dispose()
+  r.deps.network.dispose()
   assert.equal(r.clock.pendingCount, 0, 'owned work is released before FakeClock')
   assert.equal(
     [...storage.listeners.values()].reduce((n, rows) => n + rows.size, 0),

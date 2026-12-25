@@ -3,6 +3,24 @@ import {
   type VideoSnapshot,
   type PlayerControlSnapshot,
 } from './player-contracts.ts'
+import type { TimeoutSchedulerPort } from '../scheduler-contracts.ts'
+
+// Only the clock and observed transport activity cross the player boundary.
+export interface SeekKickWindow {
+  readonly at: number
+  readonly quiet: () => boolean
+}
+export interface SeekKickIntent {
+  readonly window: SeekKickWindow
+  readonly current: () => boolean
+  readonly wake: (permit: () => boolean) => void
+}
+
+export interface SeekKickEnvironment {
+  readonly scheduler: TimeoutSchedulerPort
+  readonly monotonicNow: () => number | null
+  readonly captureQuiet: () => (() => boolean) | null
+}
 export type RecoverySource =
   | 'trusted-player-play'
   | 'paused-transition'

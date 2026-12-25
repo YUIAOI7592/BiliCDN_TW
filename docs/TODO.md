@@ -1,12 +1,16 @@
 # 目前工作
 
-現行版本 **v2.3.4**。本頁只維護工作狀態、未完成項目及停止邊界。驗收結果見 [TEST_REPORT](TEST_REPORT.md)，歷史證據由 [HISTORY](HISTORY.md) 追溯。
+現行版本 **v2.4.0**。本頁只維護工作狀態、未完成項目及停止邊界。驗收結果見 [TEST_REPORT](TEST_REPORT.md)，歷史證據由 [HISTORY](HISTORY.md) 追溯。
 
 <a name="另案處理的產品契約"></a>
 
 ## 目前狀態
 
-v2.3.4 已完成[公開交付核對](TEST_REPORT.md#v234-公開交付核對2026-12-13)。節點預設、設定相容與控制中心改動見[本版驗收](TEST_REPORT.md#驗收結論)。實際安裝驗收另行安排，本次不啟動瀏覽器觀察。[v2.3.1 片頭調查](../archive/retired/docs/TEST_REPORT_HISTORY.md#v231-auto-2x)當時未重現卡頓，使用者現場的成因仍未確認。
+**v2.4.0 依最新指示先正式發布，再由使用者更新 Codex 內建瀏覽器的 Tampermonkey 腳本。** 收到更新完成通知後，直接查證版本與載入狀態，再按各項證據需求進行功能測試。保持靜音，不要求切換前景。先前取消的安全掃描維持停止。
+
+[整合計畫](https://chatgpt.com/space/page_61fe9b1c821c8191ab9890378e3ac8a6)與[八階段驗收手冊](https://chatgpt.com/space/page_26bd1f0888108191b1655de29222f0db)中的拖曳機制改採原作者的 100 毫秒檢查，取消網站內部排程證明。待測分組開關與切網、緩衝修剪、實機調整與還原、資料量與卡頓、1× 和 2× 拖曳。實機配對前固定 Auto 樣片、目標與順序。每種倍速緩衝外 0/20 對、緩衝內 0/5 對，各自檢查中位數改善至少 100 毫秒、P90 不惡化、緩衝內零喚醒，並檢查重複下載、中止、跳轉與重載。
+
+[v2.3.4 公開交付](../archive/retired/docs/TEST_REPORT_HISTORY.md#v234-完整正文保存2026-12-25)與安裝狀態保留在當版紀錄。[v2.3.1 片頭調查](../archive/retired/docs/TEST_REPORT_HISTORY.md#v231-auto-2x)當時未重現卡頓，使用者現場的成因仍未確認。
 
 先前 [v2.3.2 IAB 安裝查證](../archive/retired/docs/TEST_REPORT_HISTORY.md#v232-installed-auto)載入的仍為 v2.3.1，BV1hNHxzhEDv P1 單次 2× Auto 120 秒窗口未啟動。原案須核對相符版本的完整本體，保留設定和歷史，不注入故障，不為自然未觸發的條件追加窗口。換版不自動重啟或移轉該窗口。
 

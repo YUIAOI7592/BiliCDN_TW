@@ -65,7 +65,9 @@ export async function verify() {
     if (output.includes(forbidden))
       throw Error(`Production bundle contains forbidden legacy marker: ${forbidden}`)
   }
-  if (!output.includes('bilicdn.v2.settings') || !output.includes('bilicdn.v2.routeEvidence'))
+  if (
+    !['settings', 'routeEvidence', 'network'].every((key) => output.includes('bilicdn.v2.' + key))
+  )
     throw Error('v2 storage namespace missing')
   if (/unsafeWindow\s*\.\s*Worker|MessageChannel\s*\(/.test(output))
     throw Error('Production bundle touches Worker interception primitives')

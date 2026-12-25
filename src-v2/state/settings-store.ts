@@ -66,6 +66,15 @@ export class SettingsStore implements SettingsPort {
     return Object.freeze({ ...this.#state, considerNativeSources: false })
   }
 
+  networkQueryAllowed(): boolean {
+    if (this.#state.disabled) return false
+    const current = this.storage.readResult<unknown>(SETTINGS_KEY, null)
+    if (!current.ok) return false
+    if (current.value === null) return true
+    const value = current.value as Record<string, unknown>
+    return value?.schema === 2 && value.disabled === false && !this.#state.disabled
+  }
+
   #holdNativeOff(): () => void {
     this.#pendingNativeOff++
     this.#emit()

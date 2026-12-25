@@ -33,6 +33,12 @@ export class SlowTransfers {
     this.#buffers = []
   }
 
+  networkChanged(): void {
+    this.invalidate()
+    // Keep cooldowns and emergency use, but do not carry a speed proof across networks.
+    for (const departure of this.#switches) departure.revalidated = false
+  }
+
   started(request: RequestContext, previous: RequestContext | undefined): void {
     if (previous?.selectionRevision !== request.selectionRevision) this.reset()
     else if (

@@ -1,4 +1,70 @@
 {
+  "v2.4 播放與網路整合": [
+    {
+      "id": "v240-trim",
+      "rule": "連續可播時間只計目前緩衝段並除一次實際倍速。連續前進不誤判，清空後仍辨識真實停滯。",
+      "tests": [
+        ["application", "V240 trim 1x: only the current range supplies playable time"],
+        ["application", "V240 trim 2x: only the current range supplies playable time"],
+        ["application", "V240 trim 1x: empty ranges distinguish progress from a sustained stall"],
+        ["application", "V240 trim 2x: empty ranges distinguish progress from a sustained stall"]
+      ]
+    },
+    {
+      "id": "v240-network-query",
+      "rule": "只在有效播放及重新連線時辨識，拒絕逾時與晚到結果。停用等待鎖時也停止查詢。",
+      "tests": [
+        ["measurement-state", "V240 zone limits disclosure and groups by region and ISP only"],
+        ["measurement-state", "V240 integration only valid trusted playurl schedules a nonblocking lookup in its own generation"],
+        ["measurement-state", "V240 zone rejects redirected, oversized, malformed or incomplete responses"],
+        ["measurement-state", "V240 detection coalesces work, expires on playback and rejects late network replies"],
+        ["measurement-state", "V240 integration suppresses lookup before a pending disable acquires the settings lock"],
+        ["measurement-state", "V240 integration representation changes throttle queries and remote opt-out aborts the active lookup"],
+        ["measurement-state", "V240 integration rejects stale settings and retires unfinished work on content reset"]
+      ]
+    },
+    {
+      "id": "v240-network-performance",
+      "rule": "分組有限且只分隔效能。關閉選擇跨舊版與清除學習保留，舊組速度、晚到工作及故障處置不混用。",
+      "tests": [
+        ["control-center", "V240 UI grouping rejects synthetic input, preserves opt-out on clear and resets explicitly"],
+        ["state", "V240 groups: separate speed, TTFB and media across A to B to A while preserving ungrouped and circuit state"],
+        ["state", "V240 groups: delayed commits and another tab cannot restore grouping after disable, clear or old-version saves"],
+        ["state", "V240 groups: four bounded groups, twelve samples, inclusive TTL and unreadable preferences fail closed"],
+        ["state", "V240 groups: paired A to B to A choices avoid stale host selection under reversed throughput"],
+        ["state", "V240 groups: a stale committed health challenge cannot learn or retry the same station after switching"]
+      ]
+    },
+    {
+      "id": "v240-buffer",
+      "rule": "依近期同組影音實傳及碼率估算緩衝，遵守 180 秒、240 MB 與額外 60 MB 上限，只還原仍持有的欄位。",
+      "tests": [
+        ["state", "V240 groups: dynamic buffer uses matching direct ordinary deliveries and invalidates them on rate or group changes"],
+        ["application", "V240 buffer caps use original media seconds, combined bps and remaining duration"],
+        ["application", "V240 buffer 1x respects a 20 second SDK starting target and restores it"],
+        ["application", "V240 buffer 2x respects a 20 second SDK starting target and restores it"],
+        ["application", "V240 buffer 1x increases gradually and backs down through consecutive bitrate rises"],
+        ["application", "V240 buffer 2x increases gradually and backs down through consecutive bitrate rises"],
+        ["application", "V240 buffer partial setter failure rolls back only committed fields and blocks this core"],
+        ["application", "V240 buffer core replacement does not write either core, late quota cannot affect new owner"]
+      ]
+    },
+    {
+      "id": "v240-seek",
+      "rule": "可信進度條拖曳後從原生 seeking 起計 100 毫秒，只在已放開且目標仍缺資料、沒有待送、在途或期間發生的影音請求時喚醒一次。",
+      "tests": [
+        ["application", "V240 SeekKick wakes once after 100 ms without a segment request at 1x"],
+        ["application", "V240 SeekKick wakes once after 100 ms without a segment request at 2x"],
+        ["application", "V240 SeekKick clocks from native seeking and requires a trusted release"],
+        ["application", "V240 SeekKick accepts a native seek just after pointer release"],
+        ["application", "V240 SeekKick blocks parallel Fetch and XHR gates and a reused replacement independently"],
+        ["application", "V240 SeekKick a segment completed between seeking and release still vetoes the wake"],
+        ["application", "V240 integration switching networks revokes the waiting drag without touching site traffic"],
+        ["application", "V240 integration a drag into the filled extra buffer at 1x needs no wake"],
+        ["application", "V240 integration a drag into the filled extra buffer at 2x needs no wake"]
+      ]
+    }
+  ],
   "設定、限制與停用": [
     {
       "id": "settings-defaults",

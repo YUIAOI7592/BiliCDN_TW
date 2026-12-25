@@ -10,7 +10,8 @@
 
 ## 版本
 
-- [v2.3.4 內建節點預設與控制中心簡化（2026-12-13）](TEST_REPORT.md#驗收結論)及[公開交付核對](TEST_REPORT.md#v234-公開交付核對2026-12-13)。
+- [v2.4.0 網路分組、智慧緩衝與拖曳加速（2026-12-25）](TEST_REPORT.md#驗收結論)。
+- [v2.3.4 內建節點預設、控制中心簡化與公開交付核對（2026-12-13）](../archive/retired/docs/TEST_REPORT_HISTORY.md#v234-完整正文保存2026-12-25)。
 - [v2.3.3 影音分段傳輸可靠性改善與公開交付核對（2026-12-13）](../archive/retired/docs/TEST_REPORT_HISTORY.md#v233-完整正文保存2026-12-13)。
 - [v2.3.2 自動選路穩定性與防震盪（2026-12-13）](../archive/retired/docs/TEST_REPORT_HISTORY.md#v232-完整正文保存2026-12-13)。
 - [v2.3.2 公開交付與安裝查證（2026-12-13）](../archive/retired/docs/TEST_REPORT_HISTORY.md#v232-installed-auto)。
@@ -246,7 +247,8 @@
 
 - [起播探測回報缺檔後的備援重選，v2.2.24](../archive/retired/docs/TEST_REPORT_HISTORY.md#v2224-完整正文保存2026-11-22)
 - [尋位期間的首次派送與起播測速，v2.2.25](../archive/retired/docs/TEST_REPORT_HISTORY.md#v2225-完整正文保存2026-11-22)
-- [節點預設、HTTPDNS 放行與設定相容，v2.3.4](TEST_REPORT.md#自動驗證)
+- [依網路學習、緩衝預算與原生尋位計時，v2.4.0](TEST_REPORT.md#自動驗證)
+- [節點預設、HTTPDNS 放行與設定相容，v2.3.4](../archive/retired/docs/TEST_REPORT_HISTORY.md#v234-完整正文保存2026-12-25)
 - [影音分段超量、短期暫避與緊急回用對照，v2.3.3](../archive/retired/docs/TEST_REPORT_HISTORY.md#v233-完整正文保存2026-12-13)
 - [容量遲滯、冷卻、緊急換站與動態緩衝對照，v2.3.2](../archive/retired/docs/TEST_REPORT_HISTORY.md#v232-完整正文保存2026-12-13)
 - [公開附件與指定樣片載入本體比對，v2.3.2](../archive/retired/docs/TEST_REPORT_HISTORY.md#v232-installed-auto)
@@ -456,7 +458,8 @@
 
 ## 日期
 
-- 2026-12-13 的 [v2.3.4 預設節點與維護工具](TEST_REPORT.md#驗收結論)。
+- 2026-12-25 的 [v2.4.0 播放與網路整合](TEST_REPORT.md#驗收結論)。
+- 2026-12-13 的 [v2.3.4 預設節點與維護工具](../archive/retired/docs/TEST_REPORT_HISTORY.md#v234-完整正文保存2026-12-25)。
 - 2026-12-13 的 [v2.3.3 影音分段傳輸可靠性改善](../archive/retired/docs/TEST_REPORT_HISTORY.md#v233-完整正文保存2026-12-13)。
 - 2026-12-13 的 [v2.3.2 自動選路穩定性與防震盪](../archive/retired/docs/TEST_REPORT_HISTORY.md#v232-完整正文保存2026-12-13)。
 - 2026-12-13 的 [v2.3.2 公開交付與安裝查證](../archive/retired/docs/TEST_REPORT_HISTORY.md#v232-installed-auto)。

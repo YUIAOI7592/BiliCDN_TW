@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Bilibili CDN 台灣優化
 // @namespace    BiliCDN_TW
-// @version      2.3.4
+// @version      2.4.0
 // @description  台灣 CDN 與播放整合：自動選路、香港節點、起播與健康量測、慢請求重試及三頁控制中心
 // @author       jiyunshi <chocosensei214@gmail.com>
 // @license      MIT
@@ -319,6 +319,7 @@
   function createControlReadModel(sources) {
     const read = /* @__PURE__ */ __name(() => Object.freeze({
       settings: sources.settings.get(),
+      networkEnabled: sources.network?.enabled() ?? true,
       session: sources.session.get(),
       monitor: sources.monitor.snapshot(),
       recovery: sources.recovery.snapshot(),
@@ -354,6 +355,7 @@
           const source = sources[kind];
           return source.subscribe ? [source.subscribe(() => listener(kind))] : [];
         });
+        if (sources.network) stops.push(sources.network.subscribe(() => listener("settings")));
         return () => {
           for (const stop of stops) stop();
         };
@@ -400,9 +402,9 @@
     if (url.pathname.includes("/live-bvc/")) return { url, host, kind: "live", replaceable: false };
     if (url.pathname.startsWith("/v1/resource"))
       return { url, host, kind: "resource", replaceable: false };
-    const label = host.split(".")[0] ?? "";
+    const label2 = host.split(".")[0] ?? "";
     const nonDefaultPort = !!url.port && url.port !== "80" && url.port !== "443";
-    const pcdn = /\.mcdn\.bilivideo\.(?:com|cn|net)$/i.test(host) || isKnownPcdnHost(host) || PCDN_HOSTS.has(host) || label.startsWith("upos-") && label.includes("302") || String(url.searchParams.get("os") ?? "").toLowerCase() === "mcdn" || IPV4_RE.test(host) && nonDefaultPort;
+    const pcdn = /\.mcdn\.bilivideo\.(?:com|cn|net)$/i.test(host) || isKnownPcdnHost(host) || PCDN_HOSTS.has(host) || label2.startsWith("upos-") && label2.includes("302") || String(url.searchParams.get("os") ?? "").toLowerCase() === "mcdn" || IPV4_RE.test(host) && nonDefaultPort;
     if (pcdn) return { url, host, kind: "pcdn", replaceable: true };
     if (nonDefaultPort || IPV4_RE.test(host))
       return { url, host, kind: "suspected-pcdn", replaceable: false };
@@ -564,6 +566,471 @@
     }
   };
 
+  // src-v2/adapters/network-zone.ts
+  var ZONE_URL = "https://api.bilibili.com/x/web-interface/zone";
+  var MAX_ZONE_BYTES = 16384;
+  var label = /* @__PURE__ */ __name((s) => typeof s === "string" && s.length <= 96 && !/[\u0000-\u001f\u007f]/.test(s) ? s.trim().toLowerCase() : "", "label");
+  async function zoneKey(body) {
+    const value = JSON.parse(body);
+    if (value?.code !== 0) return null;
+    const data = value.data;
+    const country = label(data?.country_code) || label(data?.country);
+    const province = label(data?.province);
+    const isp = label(data?.isp);
+    if (!country || !isp || data.province != null && data.province !== "" && !province) return null;
+    const bytes = new TextEncoder().encode(JSON.stringify([country, province, isp]));
+    const digest = await crypto.subtle.digest("SHA-256", bytes);
+    return Array.from(new Uint8Array(digest), (n) => n.toString(16).padStart(2, "0")).join("");
+  }
+  __name(zoneKey, "zoneKey");
+  var ZoneReader = class {
+    constructor(dispatch) {
+      this.dispatch = dispatch;
+    }
+    dispatch;
+    static {
+      __name(this, "ZoneReader");
+    }
+    async lookup(signal) {
+      try {
+        if (signal.aborted) return null;
+        const request = new Request(ZONE_URL, {
+          credentials: "omit",
+          redirect: "error",
+          referrerPolicy: "no-referrer",
+          cache: "no-store",
+          signal
+        });
+        if (signal.aborted) return null;
+        const response = await this.dispatch(request);
+        const reader = response.body?.getReader();
+        if (!reader) return null;
+        let complete = false;
+        try {
+          if (signal.aborted || response.redirected || response.url !== ZONE_URL || response.status !== 200)
+            return null;
+          const decoder = new TextDecoder("utf-8", { fatal: true });
+          let text3 = "", bytes = 0;
+          while (!signal.aborted) {
+            const chunk = await reader.read();
+            if (chunk.done) {
+              complete = true;
+              return signal.aborted ? null : await zoneKey(text3 + decoder.decode());
+            }
+            bytes += chunk.value.byteLength;
+            if (!chunk.value.byteLength || bytes > MAX_ZONE_BYTES) return null;
+            text3 += decoder.decode(chunk.value, { stream: true });
+          }
+          return null;
+        } finally {
+          if (!complete) void reader.cancel().catch(() => void 0);
+          reader.releaseLock();
+        }
+      } catch {
+        return null;
+      }
+    }
+  };
+
+  // src-v2/domain/circuit-policy.ts
+  var CIRCUIT_OBSERVATION_MS = 3e5;
+  var CIRCUIT_SUCCESS_GAP_MS = 12e4;
+  var CIRCUIT_SETTLEMENT_GRACE_MS = 6e4;
+  var CIRCUIT_PENDING_LIMIT = 64;
+  var CIRCUIT_BACKOFF_MS = Object.freeze([6e5, 18e5, 72e5, 216e5]);
+  var sameCircuitStamp = /* @__PURE__ */ __name((a, b) => !!a && !!b && a.generation === b.generation && a.recordId === b.recordId && a.revision === b.revision, "sameCircuitStamp");
+  var startCircuitWindow = /* @__PURE__ */ __name((id2, stamp, now) => Object.freeze({
+    id: id2,
+    stamp,
+    start: now,
+    deadline: now + CIRCUIT_OBSERVATION_MS,
+    hardDeadline: now + CIRCUIT_OBSERVATION_MS + CIRCUIT_SETTLEMENT_GRACE_MS,
+    lastSuccess: now
+  }), "startCircuitWindow");
+  function advanceCircuitWindow(period, now) {
+    if (!period) return { period: null, reason: "awaiting-new-transfer" };
+    const reason = !Number.isFinite(now) || now < period.lastSuccess ? "clock-invalid" : now >= period.hardDeadline ? "settlement-expired" : now - period.lastSuccess > CIRCUIT_SUCCESS_GAP_MS ? "success-gap-expired" : null;
+    return { period: reason ? null : period, reason };
+  }
+  __name(advanceCircuitWindow, "advanceCircuitWindow");
+  var circuitWindowReady = /* @__PURE__ */ __name((period, now, pending) => advanceCircuitWindow(period, now).period !== null && now >= period.deadline && period.lastSuccess >= period.deadline && pending === 0, "circuitWindowReady");
+  function failedCircuit(level, until, now) {
+    const next = Math.min(4, Math.max(0, Math.ceil(level)) + 1);
+    return { circuitLevel: next, circuitUntil: Math.max(until, now + CIRCUIT_BACKOFF_MS[next - 1]) };
+  }
+  __name(failedCircuit, "failedCircuit");
+
+  // src-v2/domain/evidence.ts
+  var EVIDENCE_TTL_MS = 24 * 60 * 60 * 1e3;
+  var FRESH_EVIDENCE_MS = 5 * 60 * 1e3;
+  var MAX_EVIDENCE_SAMPLES = 12;
+  var MIN_THROUGHPUT_BYTES = 64 * 1024;
+  var PROVEN_FAILURE_QUIET_MS = 30 * 60 * 1e3;
+  var positive2 = /* @__PURE__ */ __name((value) => typeof value === "number" && Number.isFinite(value) && value > 0, "positive");
+  var speed = /* @__PURE__ */ __name((value) => positive2(value) ? Math.min(1e5, value) : null, "speed");
+  function sampleTiming(bytes, elapsedMs, ttfbMs) {
+    if (!Number.isSafeInteger(bytes) || !positive2(bytes) || !positive2(elapsedMs)) return null;
+    if (ttfbMs != null && (typeof ttfbMs !== "number" || !Number.isFinite(ttfbMs) || ttfbMs < 0 || ttfbMs >= elapsedMs))
+      return null;
+    return { bytes, elapsedMs };
+  }
+  __name(sampleTiming, "sampleTiming");
+  var emptyEvidence = /* @__PURE__ */ __name((host, kind) => ({
+    host,
+    kind,
+    samples: Object.freeze([]),
+    circuitLevel: 0,
+    circuitUntil: 0,
+    updatedAt: 0
+  }), "emptyEvidence");
+  var pruneSamples = /* @__PURE__ */ __name((samples, now) => Object.freeze(
+    samples.filter(
+      (sample) => Number.isFinite(sample.at) && sample.at <= now && now - sample.at <= EVIDENCE_TTL_MS
+    ).sort(
+      (a, b) => a.at - b.at || (a.requestId < b.requestId ? -1 : a.requestId > b.requestId ? 1 : 0)
+    ).slice(-MAX_EVIDENCE_SAMPLES)
+  ), "pruneSamples");
+  var hasSpeed = /* @__PURE__ */ __name((sample) => sample.outcome === "success" && speed(sample.throughputMbps) !== null && (sample.bytes === void 0 || sample.bytes >= MIN_THROUGHPUT_BYTES), "hasSpeed");
+  var addEvidenceSample = /* @__PURE__ */ __name((evidence, sample, now) => {
+    const samples = pruneSamples([...evidence.samples, Object.freeze({ ...sample })], now);
+    const failed = sample.outcome === "failure", verified = hasSpeed(sample);
+    const circuit = failed ? failedCircuit(evidence.circuitLevel, evidence.circuitUntil, now) : {
+      circuitLevel: evidence.circuitLevel,
+      circuitUntil: verified && evidence.circuitUntil <= now ? 0 : evidence.circuitUntil
+    };
+    return Object.freeze({ ...evidence, samples, ...circuit, updatedAt: now });
+  }, "addEvidenceSample");
+  function conservativeEwma(values) {
+    if (!values.length) return null;
+    let fast = values[0], slow = fast;
+    for (const value of values.slice(1)) {
+      fast += (1 - 2 ** (-1 / 2)) * (value - fast);
+      slow += (1 - 2 ** (-1 / 5)) * (value - slow);
+    }
+    return speed(Math.min(fast, slow, values.at(-1)) * (values.length === 1 ? 0.7 : 1));
+  }
+  __name(conservativeEwma, "conservativeEwma");
+  var evidenceMetrics = /* @__PURE__ */ __name((evidence, now, basis) => {
+    const unique = /* @__PURE__ */ new Map();
+    for (const sample of pruneSamples(evidence?.samples ?? [], now))
+      unique.set(sample.requestId || `${sample.at}:${sample.source}:${sample.outcome}`, sample);
+    const samples = [...unique.values()];
+    const successes = samples.filter((sample) => sample.outcome === "success");
+    const failures = samples.filter((sample) => sample.outcome === "failure");
+    const throughput = successes.filter(hasSpeed);
+    const fresh = throughput.filter((sample) => now - sample.at <= FRESH_EVIDENCE_MS);
+    const freshCount = new Set(
+      fresh.filter((sample) => sample.requestId).map((sample) => sample.requestId)
+    ).size;
+    const ttfb = successes.map((sample) => sample.ttfbMs).filter((value) => value !== null && Number.isFinite(value) && value >= 0).sort((a, b) => a - b);
+    const payload = fresh.flatMap((sample) => {
+      if (!basis || sample.timingBasis !== basis) return [];
+      const timing = sampleTiming(sample.bytes, sample.elapsedMs, sample.ttfbMs);
+      if (!timing || sample.ttfbMs === null) return [];
+      const rate = speed(timing.bytes * 8 / (timing.elapsedMs - sample.ttfbMs) / 1e3);
+      return rate === null ? [] : [{ rate, ttfb: sample.ttfbMs }];
+    });
+    const revalidationRequired = !!evidence?.circuitUntil && evidence.circuitUntil <= now;
+    const recentFailure = failures.some((sample) => now - sample.at < PROVEN_FAILURE_QUIET_MS);
+    const state = evidence && evidence.circuitUntil > now ? "circuit-open" : successes.length >= 2 && !recentFailure ? "proven" : successes.length ? "usable" : failures.length ? "degraded" : "unknown";
+    const capacityConfidence = revalidationRequired ? "revalidation" : freshCount >= 2 ? "sufficient" : freshCount === 1 ? "provisional" : throughput.length ? "historical" : "missing";
+    return {
+      state,
+      capacityConfidence,
+      revalidationRequired,
+      safeThroughputMbps: conservativeEwma(throughput.map((sample) => sample.throughputMbps)),
+      medianTtfbMs: ttfb.length ? ttfb[Math.floor((ttfb.length - 1) / 2)] : null,
+      successCount: successes.length,
+      failureCount: failures.length,
+      speedSampleCount: throughput.length,
+      freshSpeedCount: freshCount,
+      newestSpeedAt: throughput.at(-1)?.at ?? null,
+      safePayloadMbps: conservativeEwma(payload.map((row) => row.rate)),
+      predictionTtfbMs: payload.length ? Math.max(...payload.map((row) => row.ttfb)) : null
+    };
+  }, "evidenceMetrics");
+
+  // src-v2/state/network-store.ts
+  var NETWORK_KEY = "bilicdn.v2.network";
+  var GROUP_LIMIT = 4;
+  var groupId = /* @__PURE__ */ __name((value) => typeof value === "string" && /^[0-9a-f]{64}$/.test(value), "groupId");
+  var identifier = /* @__PURE__ */ __name((value) => typeof value === "string" && /^[a-zA-Z0-9:_-]{1,64}$/.test(value), "identifier");
+  var networkHost = /* @__PURE__ */ __name((host) => typeof host === "string" && host.length <= 253 && /^[a-z0-9.-]+\.[a-z]{2,63}$/.test(host), "networkHost");
+  var field = /* @__PURE__ */ __name((value, key) => {
+    if (!value || typeof value !== "object" || Array.isArray(value)) return void 0;
+    return Object.getOwnPropertyDescriptor(value, key)?.value;
+  }, "field");
+  var within = /* @__PURE__ */ __name((n, max) => typeof n === "number" && Number.isFinite(n) && n >= 0 && n <= max, "within");
+  function performanceSample(value, now) {
+    const requestId2 = field(value, "requestId"), at = field(value, "at"), source = field(value, "source"), speed2 = field(value, "throughputMbps"), wait = field(value, "ttfbMs");
+    if (!identifier(requestId2) || !within(at, now) || now - at > EVIDENCE_TTL_MS || field(value, "outcome") !== "success" || source !== "transport" && source !== "challenge")
+      return null;
+    const throughputMbps = within(speed2, 1e5) && speed2 > 0 ? speed2 : null;
+    const ttfbMs = within(wait, 12e4) ? wait : null;
+    if (throughputMbps === null && ttfbMs === null) return null;
+    const basis = timingBasis(field(value, "timingBasis"));
+    return Object.freeze({
+      requestId: requestId2,
+      at,
+      source,
+      outcome: "success",
+      throughputMbps,
+      ttfbMs,
+      failureKind: null,
+      ...sampleTiming(field(value, "bytes"), field(value, "elapsedMs"), ttfbMs) ?? {},
+      ...basis ? { timingBasis: basis } : {}
+    });
+  }
+  __name(performanceSample, "performanceSample");
+  function parse(value, now) {
+    if (value === null) return { schema: 1, enabled: true, generation: 0, groups: [] };
+    const enabled = field(value, "enabled"), generation = field(value, "generation"), rawGroups = field(value, "groups");
+    if (field(value, "schema") !== 1 || typeof enabled !== "boolean" || !within(generation, Number.MAX_SAFE_INTEGER) || !Number.isSafeInteger(generation) || !Array.isArray(rawGroups) || rawGroups.length > GROUP_LIMIT)
+      return null;
+    const groups = [];
+    for (const raw of rawGroups) {
+      const id2 = field(raw, "id"), entries = field(raw, "rows");
+      if (!groupId(id2) || groups.some((group) => group.id === id2) || !Array.isArray(entries)) continue;
+      const rows = [];
+      for (const row of entries.slice(0, 96)) {
+        const host = field(row, "host"), kind = field(row, "kind"), rawSamples = field(row, "samples");
+        const recordId = field(row, "recordId");
+        if (!networkHost(host) || recordId !== null && !identifier(recordId) || kind !== "video" && kind !== "audio" || !Array.isArray(rawSamples))
+          continue;
+        const samples = rawSamples.slice(-MAX_EVIDENCE_SAMPLES).map((sample) => performanceSample(sample, now)).filter((sample) => sample !== null);
+        if (samples.length) rows.push({ host, kind, samples, recordId });
+      }
+      if (rows.length) groups.push({ id: id2, rows });
+    }
+    return { schema: 1, enabled, generation, groups };
+  }
+  __name(parse, "parse");
+  var NetworkStore = class {
+    constructor(storage, now) {
+      this.storage = storage;
+      this.now = now;
+      this.#refresh();
+      this.#stop = storage.listen(NETWORK_KEY, (_, remote) => {
+        if (remote) this.#refresh();
+      });
+    }
+    storage;
+    now;
+    static {
+      __name(this, "NetworkStore");
+    }
+    #data = null;
+    #active = null;
+    #revision = 0;
+    #disposed = false;
+    #listeners = /* @__PURE__ */ new Set();
+    #revisions = /* @__PURE__ */ new Set();
+    #stop;
+    available() {
+      return !this.#disposed && !!this.storage.readResult && this.storage.sharedLockAvailable?.() === true;
+    }
+    enabled() {
+      return !this.#disposed && this.#data?.enabled === true;
+    }
+    readEnabled() {
+      return this.#refresh()?.enabled ?? null;
+    }
+    revision() {
+      return this.#revision;
+    }
+    #invalidate() {
+      this.#revision++;
+      for (const listen of this.#revisions) {
+        try {
+          listen();
+        } catch {
+        }
+      }
+    }
+    select(group) {
+      const active = this.enabled() && groupId(group) && this.available() ? group : null;
+      if (this.#active !== active) {
+        this.#active = active;
+        this.#invalidate();
+      }
+      return this.#active === group;
+    }
+    subscribe(listener) {
+      this.#listeners.add(listener);
+      return () => this.#listeners.delete(listener);
+    }
+    subscribeRevision(listener) {
+      this.#revisions.add(listener);
+      return () => this.#revisions.delete(listener);
+    }
+    #refresh() {
+      if (this.#disposed) return null;
+      let data = null;
+      try {
+        const result = this.storage.readResult?.(NETWORK_KEY, null);
+        if (result?.ok) data = parse(result.value, this.now());
+      } catch {
+      }
+      const previous = this.#data, changed = previous?.enabled !== data?.enabled;
+      this.#data = data;
+      if (changed || previous?.generation !== data?.generation) {
+        if (changed) this.#active = null;
+        this.#invalidate();
+      }
+      if (changed)
+        for (const listen of this.#listeners) {
+          try {
+            listen(this.enabled());
+          } catch {
+          }
+        }
+      return this.#data;
+    }
+    #save(data) {
+      try {
+        this.storage.set(NETWORK_KEY, data);
+      } catch {
+      }
+      const read = this.#refresh();
+      return !!read && read.generation === data.generation && read.enabled === data.enabled;
+    }
+    async setEnabled(enabled) {
+      try {
+        return await this.storage.withLock("routeEvidence", () => {
+          const latest = this.#refresh();
+          if (!latest) return false;
+          if (latest.enabled === enabled) return true;
+          return this.#save({ ...latest, enabled, generation: latest.generation + 1 });
+        });
+      } catch {
+        return false;
+      }
+    }
+    grouped() {
+      return this.#active !== null;
+    }
+    #rows() {
+      return this.#data?.groups.find((group) => group.id === this.#active)?.rows ?? [];
+    }
+    project(row) {
+      if (!this.#active) return row;
+      const group = this.#rows().find(
+        (item) => item.host === row.host && item.kind === row.kind && item.recordId === (row.circuitControl?.recordId ?? null)
+      );
+      const failures = row.samples.filter((sample) => sample.outcome === "failure").map((s) => s.ttfbMs === null ? s : Object.freeze({ ...s, ttfbMs: null }));
+      const samples = [...failures, ...group?.samples ?? []].sort((a, b) => a.at - b.at).slice(-MAX_EVIDENCE_SAMPLES);
+      return Object.freeze({ ...row, samples: Object.freeze(samples) });
+    }
+    // Called only inside EvidenceStore's routeEvidence critical section. Never write
+    // cached groups back after a delayed preference notification or a lost lock.
+    recordLocked(row, sample, revision2) {
+      const { host, kind } = row, recordId = row.circuitControl?.recordId ?? null;
+      const latest = this.#refresh(), id2 = this.#active;
+      if (!id2 || !networkHost(host) || !latest?.enabled || revision2 !== this.#revision) return false;
+      const clean = performanceSample(sample, this.now());
+      if (!clean) return false;
+      const previous = this.#rows().find((row2) => row2.kind === kind && row2.host === host);
+      const prior = previous?.recordId === recordId ? previous.samples : [];
+      const samples = [...prior.filter((s) => s.requestId !== clean.requestId), clean].sort((a, b) => a.at - b.at).slice(-MAX_EVIDENCE_SAMPLES);
+      const rows = [
+        { host, kind, samples, recordId },
+        ...this.#rows().filter((row2) => row2 !== previous)
+      ];
+      const groups = [
+        {
+          id: id2,
+          rows: [
+            ...rows.filter((r) => r.kind === "video").slice(0, 64),
+            ...rows.filter((r) => r.kind === "audio").slice(0, 32)
+          ]
+        },
+        ...latest.groups.filter((g) => g.id !== id2)
+      ].slice(0, GROUP_LIMIT);
+      if (!this.#save({ ...latest, groups }) || revision2 !== this.#revision) return false;
+      return !!this.#rows().find((row2) => row2.kind === kind && row2.host === host && row2.recordId === recordId)?.samples.some(
+        (s) => s.requestId === clean.requestId && s.at === clean.at && s.throughputMbps === clean.throughputMbps && s.ttfbMs === clean.ttfbMs
+      );
+    }
+    clearLocked() {
+      const latest = this.#refresh();
+      if (!latest) return false;
+      if (!latest.groups.length && !latest.generation) return true;
+      return this.#save({ ...latest, groups: [], generation: latest.generation + 1 }) && !this.#data?.groups.length;
+    }
+    dispose() {
+      this.#disposed = true;
+      this.#stop();
+      this.#listeners.clear();
+      this.#revisions.clear();
+      this.#active = null;
+      this.#data = null;
+    }
+  };
+
+  // src-v2/domain/dynamic-buffer.ts
+  var stepDown = /* @__PURE__ */ __name((seconds) => Math.floor(seconds / 5) * 5, "stepDown");
+  function bufferLimitSeconds(original, bitrateBps, remaining) {
+    if (![original, bitrateBps, remaining].every((n) => Number.isFinite(n) && n > 0)) return original;
+    const total = 24e7 * 8 / 1.2 / bitrateBps - 20;
+    const additional = 6e7 * 8 / bitrateBps;
+    return Math.max(original, stepDown(Math.min(180, remaining, total, original + additional)));
+  }
+  __name(bufferLimitSeconds, "bufferLimitSeconds");
+  function bufferTarget({ bitrateBps, samplesMbps }, rate, ahead, remaining) {
+    const demand = observedPlaybackDemand("video", bitrateBps, rate);
+    if (!demand || !Number.isFinite(ahead) || ahead / rate < 10 || !Number.isFinite(remaining) || remaining <= 0 || samplesMbps.length < 3 || samplesMbps.some((n) => !Number.isFinite(n) || n <= 0) || samplesMbps.slice(-2).some((n) => n < demand.requiredMbps) || Math.min(...samplesMbps) > Math.max(...samplesMbps) * 0.75)
+      return null;
+    return (original, applied) => {
+      const limit = bufferLimitSeconds(original, bitrateBps, remaining);
+      if (limit <= applied) return limit;
+      return ahead >= applied * 0.8 ? Math.min(limit, stepDown(applied + 15)) : applied;
+    };
+  }
+  __name(bufferTarget, "bufferTarget");
+
+  // src-v2/application/playback/dynamic-buffer-controller.ts
+  var DynamicBufferController = class {
+    constructor(player, supply) {
+      this.player = player;
+      this.supply = supply;
+    }
+    player;
+    supply;
+    static {
+      __name(this, "DynamicBufferController");
+    }
+    #revision = 0;
+    reset() {
+      this.#revision++;
+      this.player.resetBuffer();
+    }
+    tick(snapshot) {
+      const { video, routingPlayback: facts } = snapshot;
+      if (!facts || snapshot.stall || snapshot.recoveryActive || snapshot.watchdog !== "healthy" || snapshot.progressObservation !== "progress" || !stableProgress(snapshot.stableProgressTicks, snapshot.stableProgressMs, 10) || !video.available || video.paused || video.seeking || video.ended || video.mediaError || video.bufferedToEnd || video.coreInitialized === false || video.playbackRate !== facts.playbackRate || video.bufferAheadSec !== facts.bufferAheadSec || !Number.isFinite(video.currentTime) || video.currentTime < 0 || video.duration === null)
+        return this.reset();
+      const revision2 = ++this.#revision;
+      try {
+        const supply = this.supply(facts);
+        const target = supply && bufferTarget(
+          supply,
+          video.playbackRate,
+          video.bufferAheadSec,
+          video.duration - video.currentTime
+        );
+        if (!target) return this.reset();
+        const owner = this.player.controls();
+        const current = /* @__PURE__ */ __name(() => {
+          const control = this.player.controls();
+          return control.coreId > 0 && control.mediaId > 0 && !control.dragging && !control.pendingSeekGoal && comparePlaybackControls(control, owner) === "same" && this.player.playbackRevision() === facts.playbackRevision && supply.current() && revision2 === this.#revision;
+        }, "current");
+        if (!current()) return this.reset();
+        this.player.adjustBuffer(target, video.playbackRate, current);
+      } catch {
+        this.reset();
+      }
+    }
+  };
+
   // src-v2/domain/catalog.ts
   var HK_CATALOG_HOSTS = Object.freeze([
     "cn-hk-eq-01-03.bilivideo.com",
@@ -657,10 +1124,10 @@
   var aidKeys = ["aid", "avid", "oid"];
   var episodeKeys = ["ep_id", "epid"];
   function checkedIdentity(query, pathId = {}) {
-    const read = /* @__PURE__ */ __name((keys, parse2, path) => {
+    const read = /* @__PURE__ */ __name((keys, parse3, path) => {
       const values = keys.flatMap((key) => query.getAll(key));
       if (!values.length) return path ?? null;
-      const value = values.length === 1 ? parse2(values[0]) : null;
+      const value = values.length === 1 ? parse3(values[0]) : null;
       return value && (!path || value === path) ? value : void 0;
     }, "read");
     const video = read(["bvid"], bvid, pathId.bvid);
@@ -769,14 +1236,16 @@
 
   // src-v2/application/playurl/playurl-controller.ts
   var PlayurlController = class {
-    constructor(session, vault, routes) {
+    constructor(session, vault, routes, onPlaybackInfo) {
       this.session = session;
       this.vault = vault;
       this.routes = routes;
+      this.onPlaybackInfo = onPlaybackInfo;
     }
     session;
     vault;
     routes;
+    onPlaybackInfo;
     static {
       __name(this, "PlayurlController");
     }
@@ -935,6 +1404,7 @@
           this.#responses.delete(this.#responses.values().next().value);
       }
       const state = this.session.get();
+      let registeredVideo = false;
       for (const [kind, items] of [
         ["video", dash.video],
         ["audio", dash.audio]
@@ -973,6 +1443,7 @@
           }
           const bandwidth = item.bandwidth;
           const rep = this.#registerItem(item, kind, state, urls, source, () => bandwidth);
+          if (rep && kind === "video") registeredVideo = true;
           if (rep && source !== "trusted-api" && this.vault.source(rep) === "trusted-api") {
             if (source === "page-hint" && catalogOnly)
               this.#sanitizeKnownItem(item, rep, kind, "page-hint", false, rewriteItem2);
@@ -1026,6 +1497,12 @@
           epoch: state.epoch,
           changedContent
         };
+      if (registeredVideo && source === "trusted-api" && !older) {
+        try {
+          this.onPlaybackInfo?.();
+        } catch {
+        }
+      }
       return outputs;
     }
     // Called at each original branch boundary. Normal input already captured its
@@ -1115,7 +1592,7 @@
 
   // src-v2/application/runtime-controller.ts
   var RuntimeController = class {
-    constructor(settings, routes, player, monitor, measurement, recovery, visibility, content, earlyRetry) {
+    constructor(settings, routes, player, monitor, measurement, recovery, visibility, content, earlyRetry, buffer) {
       this.settings = settings;
       this.routes = routes;
       this.player = player;
@@ -1125,6 +1602,7 @@
       this.visibility = visibility;
       this.content = content;
       this.earlyRetry = earlyRetry;
+      this.buffer = buffer;
     }
     settings;
     routes;
@@ -1135,6 +1613,7 @@
     visibility;
     content;
     earlyRetry;
+    buffer;
     static {
       __name(this, "RuntimeController");
     }
@@ -1144,16 +1623,19 @@
       if (this.#stops.length) return;
       if (this.player.observePlaybackInvalidation)
         this.#stops.push(
-          this.player.observePlaybackInvalidation(
-            (revision2) => this.routes.observePlaybackFacts(null, revision2)
-          )
+          this.player.observePlaybackInvalidation((revision2) => {
+            this.routes.observePlaybackFacts(null, revision2);
+            this.buffer?.reset();
+          })
         );
       this.#stops.push(this.content.subscribeEpoch(() => this.reset()));
       this.#stops.push(this.routes.subscribe((event) => this.handleRouteEvent(event)));
       this.#stops.push(
         this.monitor.subscribe((snapshot) => {
-          if (this.#stops.length && this.#running)
-            this.routes.observePlaybackFacts(snapshot.routingPlayback ?? null);
+          if (!this.#stops.length || !this.#running) return;
+          this.routes.observePlaybackFacts(snapshot.routingPlayback ?? null);
+          if (this.#stops.length && this.#running && !this.settings.get().disabled)
+            this.buffer?.tick(snapshot);
         })
       );
       this.visibility.setEnabled(!this.settings.get().disabled);
@@ -1170,8 +1652,10 @@
             this.earlyRetry?.cancel("route-policy");
             this.routes.invalidateForUserSetting();
           }
-          if (disabling || routeChanged)
+          if (disabling || routeChanged) {
+            this.buffer?.reset();
             this.measurement.reset(disabling ? "disabled" : "route-policy-changed");
+          }
           if (routeChanged) this.recovery.reset();
         })
       );
@@ -1193,10 +1677,12 @@
     }
     stop() {
       this.#running = false;
+      this.buffer?.reset();
       this.routes.observePlaybackFacts(null);
       this.monitor.stop();
     }
     reset() {
+      this.buffer?.reset();
       this.routes.observePlaybackFacts(null);
       this.monitor.reset();
       this.measurement.reset();
@@ -1207,6 +1693,7 @@
       this.#running = false;
       for (const stop of [
         ...this.#stops.splice(0).reverse(),
+        () => this.buffer?.reset(),
         () => this.routes.observePlaybackFacts(null),
         () => this.earlyRetry?.dispose()
       ]) {
@@ -1608,23 +2095,38 @@
 
   // src-v2/application/control-commands.ts
   var ControlCommands = class {
-    constructor(settings, restrictions, evidence, meta, routes) {
+    constructor(settings, restrictions, evidence, meta, routes, network) {
       this.settings = settings;
       this.restrictions = restrictions;
       this.evidence = evidence;
       this.meta = meta;
       this.routes = routes;
+      this.network = network;
     }
     settings;
     restrictions;
     evidence;
     meta;
     routes;
+    network;
     static {
       __name(this, "ControlCommands");
     }
     updateSettings(change) {
+      if (change.disabled && this.network) {
+        const release = this.network.hold();
+        return this.settings.update(change).finally(release);
+      }
       return this.settings.update(change);
+    }
+    async setNetworkEnabled(enabled) {
+      const release = !enabled ? this.network?.hold() : void 0;
+      try {
+        if (!await this.network?.setEnabled(enabled))
+          throw new Error("Unable to save network preference");
+      } finally {
+        release?.();
+      }
     }
     setCatalogEnabled(host, enabled) {
       return this.settings.setCatalogEnabled(host, enabled);
@@ -1637,60 +2139,33 @@
     async resetSettings() {
       await this.settings.reset();
       this.routes.invalidateForUserSetting();
+      if (this.network) await this.setNetworkEnabled(true);
     }
   };
 
-  // src-v2/domain/circuit-policy.ts
-  var CIRCUIT_OBSERVATION_MS = 3e5;
-  var CIRCUIT_SUCCESS_GAP_MS = 12e4;
-  var CIRCUIT_SETTLEMENT_GRACE_MS = 6e4;
-  var CIRCUIT_PENDING_LIMIT = 64;
-  var CIRCUIT_BACKOFF_MS = Object.freeze([6e5, 18e5, 72e5, 216e5]);
-  var sameCircuitStamp = /* @__PURE__ */ __name((a, b) => !!a && !!b && a.generation === b.generation && a.recordId === b.recordId && a.revision === b.revision, "sameCircuitStamp");
-  var startCircuitWindow = /* @__PURE__ */ __name((id2, stamp, now) => Object.freeze({
-    id: id2,
-    stamp,
-    start: now,
-    deadline: now + CIRCUIT_OBSERVATION_MS,
-    hardDeadline: now + CIRCUIT_OBSERVATION_MS + CIRCUIT_SETTLEMENT_GRACE_MS,
-    lastSuccess: now
-  }), "startCircuitWindow");
-  function advanceCircuitWindow(period, now) {
-    if (!period) return { period: null, reason: "awaiting-new-transfer" };
-    const reason = !Number.isFinite(now) || now < period.lastSuccess ? "clock-invalid" : now >= period.hardDeadline ? "settlement-expired" : now - period.lastSuccess > CIRCUIT_SUCCESS_GAP_MS ? "success-gap-expired" : null;
-    return { period: reason ? null : period, reason };
-  }
-  __name(advanceCircuitWindow, "advanceCircuitWindow");
-  var circuitWindowReady = /* @__PURE__ */ __name((period, now, pending) => advanceCircuitWindow(period, now).period !== null && now >= period.deadline && period.lastSuccess >= period.deadline && pending === 0, "circuitWindowReady");
-  function failedCircuit(level, until, now) {
-    const next = Math.min(4, Math.max(0, Math.ceil(level)) + 1);
-    return { circuitLevel: next, circuitUntil: Math.max(until, now + CIRCUIT_BACKOFF_MS[next - 1]) };
-  }
-  __name(failedCircuit, "failedCircuit");
-
   // src-v2/state/measurement-meta-store.ts
   var MEASUREMENT_META_KEY = "bilicdn.v2.meta";
-  var field = /* @__PURE__ */ __name((value, key) => {
+  var field2 = /* @__PURE__ */ __name((value, key) => {
     if (!value || typeof value !== "object" || Array.isArray(value)) return void 0;
     const descriptor = Object.getOwnPropertyDescriptor(value, key);
     return descriptor && "value" in descriptor ? descriptor.value : void 0;
   }, "field");
   var cursorValue = /* @__PURE__ */ __name((value) => typeof value === "number" && Number.isSafeInteger(value) && value >= 0 ? value : void 0, "cursorValue");
   var timeValue = /* @__PURE__ */ __name((value, ceiling = Number.MAX_SAFE_INTEGER) => typeof value === "number" && Number.isFinite(value) && value >= 0 && value <= ceiling ? value : void 0, "timeValue");
-  var parse = /* @__PURE__ */ __name((raw, now) => ({
-    catalogCursor: field(raw, "schema") === 2 ? cursorValue(field(raw, "catalogCursor")) ?? 0 : 0,
-    lastChallengeAt: field(raw, "schema") === 2 ? timeValue(field(raw, "lastChallengeAt"), now) ?? 0 : 0
+  var parse2 = /* @__PURE__ */ __name((raw, now) => ({
+    catalogCursor: field2(raw, "schema") === 2 ? cursorValue(field2(raw, "catalogCursor")) ?? 0 : 0,
+    lastChallengeAt: field2(raw, "schema") === 2 ? timeValue(field2(raw, "lastChallengeAt"), now) ?? 0 : 0
   }), "parse");
   var id = /* @__PURE__ */ __name((value) => typeof value === "string" && /^[a-zA-Z0-9:_-]{1,64}$/.test(value), "id");
   var parseCoordination = /* @__PURE__ */ __name((raw) => {
-    const generation = field(raw, "coordinationGeneration"), rows = field(raw, "revalidationClaims");
-    if (field(raw, "coordinationProtocol") !== 1 || !id(generation) || !Array.isArray(rows) || rows.length > 96)
+    const generation = field2(raw, "coordinationGeneration"), rows = field2(raw, "revalidationClaims");
+    if (field2(raw, "coordinationProtocol") !== 1 || !id(generation) || !Array.isArray(rows) || rows.length > 96)
       return null;
     const claims = [], keys = /* @__PURE__ */ new Set();
     for (const row of rows) {
-      const host = field(row, "host"), kind = field(row, "kind"), stamp = field(row, "stamp");
-      const stampGeneration = field(stamp, "generation"), recordId = field(stamp, "recordId"), revision2 = field(stamp, "revision");
-      const claimId = field(row, "claimId"), roundId = field(row, "roundId");
+      const host = field2(row, "host"), kind = field2(row, "kind"), stamp = field2(row, "stamp");
+      const stampGeneration = field2(stamp, "generation"), recordId = field2(stamp, "recordId"), revision2 = field2(stamp, "revision");
+      const claimId = field2(row, "claimId"), roundId = field2(row, "roundId");
       if (typeof host !== "string" || !/^[a-z0-9.-]{1,253}$/.test(host) || !host.includes(".") || kind !== "video" && kind !== "audio" || !id(stampGeneration) || !id(recordId) || !Number.isSafeInteger(revision2) || Number(revision2) < 0 || !id(claimId) || !id(roundId))
         return null;
       const key = `${kind}:${host}`;
@@ -1742,25 +2217,25 @@
       }
       const raw = this.#read();
       const expectedCoordination = parseCoordination(payload), actualCoordination = parseCoordination(raw);
-      if (field(raw, "schema") !== 2 || field(raw, "catalogCursor") !== payload.catalogCursor || field(raw, "lastChallengeAt") !== payload.lastChallengeAt || field(raw, "updatedAt") !== payload.updatedAt || JSON.stringify(actualCoordination) !== JSON.stringify(expectedCoordination))
+      if (field2(raw, "schema") !== 2 || field2(raw, "catalogCursor") !== payload.catalogCursor || field2(raw, "lastChallengeAt") !== payload.lastChallengeAt || field2(raw, "updatedAt") !== payload.updatedAt || JSON.stringify(actualCoordination) !== JSON.stringify(expectedCoordination))
         throw Error("Measurement metadata write unconfirmed");
     }
     get() {
-      return parse(this.storage.get(MEASUREMENT_META_KEY, null), timeValue(this.now()) ?? 0);
+      return parse2(this.storage.get(MEASUREMENT_META_KEY, null), timeValue(this.now()) ?? 0);
     }
     update(change) {
       const now = timeValue(this.now()) ?? 0;
       const result = this.storage.readResult?.(MEASUREMENT_META_KEY, null);
       if (result && !result.ok) throw Error("Measurement metadata read unconfirmed");
       const raw = result?.ok ? result.value : this.storage.get(MEASUREMENT_META_KEY, null);
-      const current = parse(raw, now), coordination = parseCoordination(raw);
-      if (field(raw, "coordinationProtocol") !== void 0 && !coordination)
+      const current = parse2(raw, now), coordination = parseCoordination(raw);
+      if (field2(raw, "coordinationProtocol") !== void 0 && !coordination)
         throw Error("Invalid measurement coordination");
       if (this.#seenProtocol && !coordination) this.#protocolLost = true;
       this.storage.set(MEASUREMENT_META_KEY, {
         schema: 2,
-        catalogCursor: cursorValue(field(change, "catalogCursor")) ?? current.catalogCursor,
-        lastChallengeAt: timeValue(field(change, "lastChallengeAt"), now) ?? current.lastChallengeAt,
+        catalogCursor: cursorValue(field2(change, "catalogCursor")) ?? current.catalogCursor,
+        lastChallengeAt: timeValue(field2(change, "lastChallengeAt"), now) ?? current.lastChallengeAt,
         updatedAt: now,
         ...coordinationFields(coordination)
       });
@@ -1790,7 +2265,7 @@
         this.#seenProtocol = true;
         return existing;
       }
-      if (this.#seenProtocol || field(raw, "coordinationProtocol") !== void 0) {
+      if (this.#seenProtocol || field2(raw, "coordinationProtocol") !== void 0) {
         this.#protocolLost = true;
         return null;
       }
@@ -1799,7 +2274,7 @@
       try {
         this.#save({
           schema: 2,
-          ...parse(raw, timeValue(this.now()) ?? 0),
+          ...parse2(raw, timeValue(this.now()) ?? 0),
           updatedAt: this.now(),
           ...coordinationFields(initialized)
         });
@@ -1840,7 +2315,7 @@
       const next = { generation, claims };
       const payload = {
         schema: 2,
-        ...parse(raw, timeValue(this.now()) ?? 0),
+        ...parse2(raw, timeValue(this.now()) ?? 0),
         updatedAt: this.now(),
         ...coordinationFields(next)
       };
@@ -2000,6 +2475,14 @@
     get() {
       if (!this.#pendingNativeOff) return this.#state;
       return Object.freeze({ ...this.#state, considerNativeSources: false });
+    }
+    networkQueryAllowed() {
+      if (this.#state.disabled) return false;
+      const current = this.storage.readResult(SETTINGS_KEY, null);
+      if (!current.ok) return false;
+      if (current.value === null) return true;
+      const value = current.value;
+      return value?.schema === 2 && value.disabled === false && !this.#state.disabled;
     }
     #holdNativeOff() {
       this.#pendingNativeOff++;
@@ -2294,107 +2777,17 @@
   }
   __name(correlatedFailure, "correlatedFailure");
 
-  // src-v2/domain/evidence.ts
-  var EVIDENCE_TTL_MS = 24 * 60 * 60 * 1e3;
-  var FRESH_EVIDENCE_MS = 5 * 60 * 1e3;
-  var MAX_EVIDENCE_SAMPLES = 12;
-  var MIN_THROUGHPUT_BYTES = 64 * 1024;
-  var PROVEN_FAILURE_QUIET_MS = 30 * 60 * 1e3;
-  var positive2 = /* @__PURE__ */ __name((value) => typeof value === "number" && Number.isFinite(value) && value > 0, "positive");
-  var speed = /* @__PURE__ */ __name((value) => positive2(value) ? Math.min(1e5, value) : null, "speed");
-  function sampleTiming(bytes, elapsedMs, ttfbMs) {
-    if (!Number.isSafeInteger(bytes) || !positive2(bytes) || !positive2(elapsedMs)) return null;
-    if (ttfbMs != null && (typeof ttfbMs !== "number" || !Number.isFinite(ttfbMs) || ttfbMs < 0 || ttfbMs >= elapsedMs))
-      return null;
-    return { bytes, elapsedMs };
-  }
-  __name(sampleTiming, "sampleTiming");
-  var emptyEvidence = /* @__PURE__ */ __name((host, kind) => ({
-    host,
-    kind,
-    samples: Object.freeze([]),
-    circuitLevel: 0,
-    circuitUntil: 0,
-    updatedAt: 0
-  }), "emptyEvidence");
-  var pruneSamples = /* @__PURE__ */ __name((samples, now) => Object.freeze(
-    samples.filter(
-      (sample) => Number.isFinite(sample.at) && sample.at <= now && now - sample.at <= EVIDENCE_TTL_MS
-    ).sort(
-      (a, b) => a.at - b.at || (a.requestId < b.requestId ? -1 : a.requestId > b.requestId ? 1 : 0)
-    ).slice(-MAX_EVIDENCE_SAMPLES)
-  ), "pruneSamples");
-  var hasSpeed = /* @__PURE__ */ __name((sample) => sample.outcome === "success" && speed(sample.throughputMbps) !== null && (sample.bytes === void 0 || sample.bytes >= MIN_THROUGHPUT_BYTES), "hasSpeed");
-  var addEvidenceSample = /* @__PURE__ */ __name((evidence, sample, now) => {
-    const samples = pruneSamples([...evidence.samples, Object.freeze({ ...sample })], now);
-    const failed = sample.outcome === "failure", verified = hasSpeed(sample);
-    const circuit = failed ? failedCircuit(evidence.circuitLevel, evidence.circuitUntil, now) : {
-      circuitLevel: evidence.circuitLevel,
-      circuitUntil: verified && evidence.circuitUntil <= now ? 0 : evidence.circuitUntil
-    };
-    return Object.freeze({ ...evidence, samples, ...circuit, updatedAt: now });
-  }, "addEvidenceSample");
-  function conservativeEwma(values) {
-    if (!values.length) return null;
-    let fast = values[0], slow = fast;
-    for (const value of values.slice(1)) {
-      fast += (1 - 2 ** (-1 / 2)) * (value - fast);
-      slow += (1 - 2 ** (-1 / 5)) * (value - slow);
-    }
-    return speed(Math.min(fast, slow, values.at(-1)) * (values.length === 1 ? 0.7 : 1));
-  }
-  __name(conservativeEwma, "conservativeEwma");
-  var evidenceMetrics = /* @__PURE__ */ __name((evidence, now, basis) => {
-    const unique = /* @__PURE__ */ new Map();
-    for (const sample of pruneSamples(evidence?.samples ?? [], now))
-      unique.set(sample.requestId || `${sample.at}:${sample.source}:${sample.outcome}`, sample);
-    const samples = [...unique.values()];
-    const successes = samples.filter((sample) => sample.outcome === "success");
-    const failures = samples.filter((sample) => sample.outcome === "failure");
-    const throughput = successes.filter(hasSpeed);
-    const fresh = throughput.filter((sample) => now - sample.at <= FRESH_EVIDENCE_MS);
-    const freshCount = new Set(
-      fresh.filter((sample) => sample.requestId).map((sample) => sample.requestId)
-    ).size;
-    const ttfb = successes.map((sample) => sample.ttfbMs).filter((value) => value !== null && Number.isFinite(value) && value >= 0).sort((a, b) => a - b);
-    const payload = fresh.flatMap((sample) => {
-      if (!basis || sample.timingBasis !== basis) return [];
-      const timing = sampleTiming(sample.bytes, sample.elapsedMs, sample.ttfbMs);
-      if (!timing || sample.ttfbMs === null) return [];
-      const rate = speed(timing.bytes * 8 / (timing.elapsedMs - sample.ttfbMs) / 1e3);
-      return rate === null ? [] : [{ rate, ttfb: sample.ttfbMs }];
-    });
-    const revalidationRequired = !!evidence?.circuitUntil && evidence.circuitUntil <= now;
-    const recentFailure = failures.some((sample) => now - sample.at < PROVEN_FAILURE_QUIET_MS);
-    const state = evidence && evidence.circuitUntil > now ? "circuit-open" : successes.length >= 2 && !recentFailure ? "proven" : successes.length ? "usable" : failures.length ? "degraded" : "unknown";
-    const capacityConfidence = revalidationRequired ? "revalidation" : freshCount >= 2 ? "sufficient" : freshCount === 1 ? "provisional" : throughput.length ? "historical" : "missing";
-    return {
-      state,
-      capacityConfidence,
-      revalidationRequired,
-      safeThroughputMbps: conservativeEwma(throughput.map((sample) => sample.throughputMbps)),
-      medianTtfbMs: ttfb.length ? ttfb[Math.floor((ttfb.length - 1) / 2)] : null,
-      successCount: successes.length,
-      failureCount: failures.length,
-      speedSampleCount: throughput.length,
-      freshSpeedCount: freshCount,
-      newestSpeedAt: throughput.at(-1)?.at ?? null,
-      safePayloadMbps: conservativeEwma(payload.map((row) => row.rate)),
-      predictionTtfbMs: payload.length ? Math.max(...payload.map((row) => row.ttfb)) : null
-    };
-  }, "evidenceMetrics");
-
   // src-v2/state/evidence-store.ts
   var EVIDENCE_KEY = "bilicdn.v2.routeEvidence";
   var MAX_VIDEO_HOSTS = 64;
   var MAX_AUDIO_HOSTS = 32;
   var recordKey = /* @__PURE__ */ __name((host, kind) => `${kind}:${host}`, "recordKey");
-  var identifier = /* @__PURE__ */ __name((value) => typeof value === "string" && /^[a-zA-Z0-9:_-]{1,64}$/.test(value), "identifier");
+  var identifier2 = /* @__PURE__ */ __name((value) => typeof value === "string" && /^[a-zA-Z0-9:_-]{1,64}$/.test(value), "identifier");
   var revision = /* @__PURE__ */ __name((value) => Number.isSafeInteger(value) && Number(value) >= 0, "revision");
   var parseControl = /* @__PURE__ */ __name((value) => {
     if (!value || typeof value !== "object") return void 0;
     const row = value;
-    if (!identifier(row.recordId) || !revision(row.revision) || row.lastCommitId !== null && !identifier(row.lastCommitId))
+    if (!identifier2(row.recordId) || !revision(row.revision) || row.lastCommitId !== null && !identifier2(row.lastCommitId))
       return void 0;
     return Object.freeze({
       recordId: row.recordId,
@@ -2453,17 +2846,18 @@
       records[recordKey(host, kind)] = evidence;
     }
     return Object.freeze({
-      ...raw.controlProtocol === 1 && identifier(raw.generation) && revision(raw.dataRevision) ? { controlProtocol: 1, generation: raw.generation, dataRevision: raw.dataRevision } : {},
+      ...raw.controlProtocol === 1 && identifier2(raw.generation) && revision(raw.dataRevision) ? { controlProtocol: 1, generation: raw.generation, dataRevision: raw.dataRevision } : {},
       schema: 2,
       records: Object.freeze(records),
       updatedAt: Number(raw.updatedAt) || now
     });
   }, "parsePayload");
   var EvidenceStore = class {
-    constructor(storage, now, ids) {
+    constructor(storage, now, ids, network) {
       this.storage = storage;
       this.now = now;
       this.ids = ids;
+      this.network = network;
       this.#payload = parsePayload2(null, now());
       this.#refresh();
       this.#stopRemote = storage.listen(EVIDENCE_KEY, (_value, remote) => {
@@ -2474,6 +2868,7 @@
     storage;
     now;
     ids;
+    network;
     static {
       __name(this, "EvidenceStore");
     }
@@ -2503,7 +2898,7 @@
       return this.control(host, kind);
     }
     control(host, kind) {
-      const row = this.get(host, kind), control = row?.circuitControl;
+      const row = this.#payload.records[recordKey(host, kind)], control = row?.circuitControl;
       return {
         level: row?.circuitLevel ?? 0,
         until: row?.circuitUntil ?? 0,
@@ -2556,11 +2951,12 @@
       return { confirmed, ...error !== void 0 ? { error } : {} };
     }
     get(host, kind) {
-      return this.#payload.records[recordKey(host, kind)] ?? null;
+      const row = this.#payload.records[recordKey(host, kind)];
+      return row ? this.network?.project(row) ?? row : null;
     }
     list(kind) {
       return Object.freeze(
-        Object.values(this.#payload.records).filter((row) => !kind || row.kind === kind)
+        Object.values(this.#payload.records).filter((row) => !kind || row.kind === kind).map((row) => this.network?.project(row) ?? row)
       );
     }
     async record(host, kind, sample, valid = () => true) {
@@ -2579,17 +2975,26 @@
       }
       if (operations.size >= MAX_VIDEO_HOSTS + MAX_AUDIO_HOSTS)
         return this.#result("invalid", host, kind);
+      const network = this.network, revision2 = network?.revision();
+      const current = /* @__PURE__ */ __name(() => valid() && (sample.outcome === "failure" || network?.revision() === revision2), "current");
       const pending = Promise.resolve().then(
-        () => this.storage.withLock("routeEvidence", () => {
+        () => this.storage.withLock("routeEvidence", (lock) => {
           const latest = this.#refresh();
           if (!latest) return this.#result("unconfirmed", host, kind);
-          if (!valid()) return this.#result("invalid", host, kind);
+          const grouped = network && network.grouped();
+          if (grouped && !networkHost(host)) return this.#result("invalid", host, kind);
+          if (grouped && sample.outcome === "success" && (network.readEnabled() !== true || !lock?.exclusive))
+            return this.#result("invalid", host, kind);
+          if (!current()) return this.#result("invalid", host, kind);
           const prior = latest.records[recordKey(host, kind)] ?? emptyEvidence(host, kind);
           const deduped = {
             ...prior,
             samples: prior.samples.filter((row) => row.requestId !== sample.requestId)
           };
-          let updated = addEvidenceSample(deduped, sample, this.now());
+          const shared = grouped && sample.outcome === "failure" ? { ...sample, ttfbMs: null } : sample;
+          let updated = addEvidenceSample(deduped, shared, this.now());
+          if (grouped && sample.outcome === "success")
+            updated = { ...updated, samples: prior.samples };
           if (this.ids) {
             const old = prior.circuitControl;
             const rotate = !old || old.revision === Number.MAX_SAFE_INTEGER;
@@ -2602,8 +3007,13 @@
               })
             };
           }
-          if (!valid()) return this.#result("invalid", host, kind);
+          if (!current()) return this.#result("invalid", host, kind);
           const saved = this.#save(this.#updatedPayload(latest, updated));
+          if (grouped && sample.outcome === "success" && saved.confirmed) {
+            if (!current()) return this.#result("invalid", host, kind);
+            if ((sample.throughputMbps !== null || sample.ttfbMs !== null) && !network.recordLocked(updated, sample, revision2))
+              return this.#result("unconfirmed", host, kind);
+          }
           return {
             ...this.#result(saved.confirmed ? "committed" : "unconfirmed", host, kind),
             ...saved.error !== void 0 ? { error: saved.error } : {}
@@ -2630,9 +3040,9 @@
           if (!latest) return this.#result("unconfirmed", host, kind);
           if (!sameCircuitStamp(stamp, this.control(host, kind).stamp))
             return this.#result("stale", host, kind);
-          const prior = this.get(host, kind);
+          const prior = latest.records[recordKey(host, kind)];
           const reconnect = operation === "reconnect", now = this.now();
-          if ((reconnect ? lastNetworkFailure(prior, now) === null : prior.circuitLevel <= 0 || prior.circuitUntil > now) || !valid() || !identifier(commitId))
+          if ((reconnect ? lastNetworkFailure(prior, now) === null : prior.circuitLevel <= 0 || prior.circuitUntil > now) || !valid() || !identifier2(commitId))
             return this.#result("invalid", host, kind);
           const old = prior.circuitControl, rotate = old.revision === Number.MAX_SAFE_INTEGER;
           const updated = {
@@ -2660,6 +3070,8 @@
     }
     async clear() {
       await this.storage.withLock("routeEvidence", () => {
+        if (this.network && !this.network.clearLocked())
+          throw Error("Network learning clear unconfirmed");
         const empty = {
           schema: 2,
           records: Object.freeze({}),
@@ -3284,6 +3696,10 @@
       this.#receipts = /* @__PURE__ */ new WeakSet();
       this.#samples = [];
       this.#buffers = [];
+    }
+    networkChanged() {
+      this.invalidate();
+      for (const departure of this.#switches) departure.revalidated = false;
     }
     started(request, previous) {
       if (previous?.selectionRevision !== request.selectionRevision) this.reset();
@@ -4476,6 +4892,7 @@
     #routeSerial = 0;
     #planRevisions = /* @__PURE__ */ new Map();
     #measurementIds = /* @__PURE__ */ new WeakMap();
+    #networkWork = null;
     #serial = 0;
     #recoverySerial = 0;
     #decisionPolicies = /* @__PURE__ */ new Map();
@@ -4505,9 +4922,12 @@
     #rangeMoves = /* @__PURE__ */ new Map();
     #rangeParents = /* @__PURE__ */ new WeakMap();
     #slow = new SlowTransfers();
+    #supplyOwners = /* @__PURE__ */ new WeakSet();
+    #supply = [];
     #acceptedVideo;
     #moves = /* @__PURE__ */ new Map();
     #resetCapacity() {
+      this.#resetSupply();
       this.#slow.reset();
       this.#moves.clear();
       this.#acceptedVideo = void 0;
@@ -4515,6 +4935,18 @@
     subscribe(listener) {
       this.#listeners.add(listener);
       return () => this.#listeners.delete(listener);
+    }
+    networkChanged() {
+      this.#networkWork = /* @__PURE__ */ new WeakSet();
+      this.#challengeProposals = /* @__PURE__ */ new WeakMap();
+      this.#slow.networkChanged();
+      this.#resetSupply();
+      this.#retryEvidence.reset();
+      this.#retryPermits.clear();
+      this.#lastVideoEvidence = null;
+    }
+    #sameNetwork(work) {
+      return !this.#networkWork || this.#networkWork.has(work);
     }
     resetEpoch() {
       this.#connection.reset(true);
@@ -4635,6 +5067,7 @@
         return;
       const previous = this.#acceptedVideo;
       this.#acceptedVideo = owner;
+      this.#supplyOwners.add(owner);
       this.#mediaRanges.video.accepted(owner, identity, !!move && move.rangeReturn);
       this.#slow.started(owner, previous);
       if (move && tick !== null && previous === move.owner && previous.targetHost !== owner.targetHost && this.#moves.get(move.decision.id) === move && this.#plans.get(owner.representation) === move.decision)
@@ -4702,6 +5135,9 @@
         return;
       const current = this.#requested.get(stamped.kind ?? "unknown");
       if ((current?.dispatchSequence ?? -1) > stamped.dispatchSequence) return;
+      this.#networkWork?.add(stamped);
+      if (stamped.kind && (!current || current.representation !== stamped.representation || current.authorityRevision !== stamped.authorityRevision || current.targetHost !== stamped.targetHost || current.timingBasis !== stamped.timingBasis))
+        this.#resetSupply();
       this.#ownership.started(stamped);
       if (request.kind && !this.#firstMediaAt) this.#firstMediaAt = request.startedAt;
       if (request.kind === "video" && !this.#firstVideoAt) this.#firstVideoAt = request.startedAt;
@@ -4775,7 +5211,7 @@
       const plan = request.representation ? this.#plans.get(request.representation) : null;
       const preparedRetry = this.#retryPermits.applied()?.decision.id === request.decisionId;
       const currentOwner = !owned || this.#ownership.selection?.representation === request.representation && this.#ownership.selection.revision === owned.selectionRevision && (preparedRetry || plan?.id === request.decisionId && owned.routeRevision === this.#planRevisions.get(request.representation));
-      return currentOwner && !this.networkProtected("video") && !settings.disabled && !state.disabled && !settings.fixedHost && (!this.#ownership.selection || this.#ownership.selection.phase === "confirmed") && request.kind === "video" && request.routeType === "catalog-generated" && request.attributionStatus === "matched" && request.generation === state.generation && request.epoch === state.epoch && request.routePolicyRevision === this.#policyRevision && !!request.representation && state.representation === request.representation && request.authorityRevision === this.vault.identity(request.representation)?.authorityRevision;
+      return currentOwner && this.#sameNetwork(owned ?? request) && !this.networkProtected("video") && !settings.disabled && !state.disabled && !settings.fixedHost && (!this.#ownership.selection || this.#ownership.selection.phase === "confirmed") && request.kind === "video" && request.routeType === "catalog-generated" && request.attributionStatus === "matched" && request.generation === state.generation && request.epoch === state.epoch && request.routePolicyRevision === this.#policyRevision && !!request.representation && state.representation === request.representation && request.authorityRevision === this.vault.identity(request.representation)?.authorityRevision;
     }
     earlyRetryAlternatives(request, demand) {
       const context = this.#earlyRetryContext(request, demand);
@@ -4888,6 +5324,7 @@
           this.#planRevisions.get(request.representation)
         );
         this.#requested.set("video", committed);
+        if (this.#sameNetwork(accepted)) this.#networkWork?.add(committed);
         if (this.#acceptedVideo === accepted) {
           this.#acceptedVideo = committed;
           this.#mediaRanges.video.accepted(
@@ -4917,6 +5354,7 @@
     observePlaybackRate(rate) {
       const next = Number.isFinite(rate) && rate > 0 ? rate : 2;
       if (next !== this.#effectiveRate) {
+        this.#resetSupply();
         this.#slow.invalidate();
         this.#circuits.invalidate("rate-changed");
       }
@@ -5018,6 +5456,7 @@
       if (revision2 !== void 0 && Number.isSafeInteger(revision2) && revision2 >= this.#playbackRevision)
         this.#playbackRevision = revision2;
       if (!facts) {
+        this.#resetSupply();
         this.#slow.invalidate();
         this.#circuits.playbackActive(false);
         return;
@@ -5043,6 +5482,7 @@
         bufferAheadSec: facts.bufferAheadSec,
         playbackRevision: facts.playbackRevision
       });
+      if (this.#playbackRevision !== facts.playbackRevision) this.#resetSupply();
       this.#playbackRevision = facts.playbackRevision;
       this.#slow.playback(this.#playbackFacts);
     }
@@ -5122,7 +5562,7 @@
       return this.#startupCandidateCurrent(candidate, revision2) ? demand : null;
     }
     #startupCandidateCurrent(candidate, revision2) {
-      return !this.session.get().disabled && !this.settings.get().disabled && candidate.context.generation === this.session.get().generation && candidate.context.epoch === this.session.get().epoch && this.vault.isCurrentIdentity(candidate.context) && (!this.isCatalogOnly() || candidate.type === "catalog-generated") && !this.#hardRestriction(candidate.host, candidate.context.kind) && !this.vault.isInvalid(candidate.context.representation, candidate.host) && this.#policyRevision === revision2;
+      return !this.session.get().disabled && !this.settings.get().disabled && candidate.context.generation === this.session.get().generation && candidate.context.epoch === this.session.get().epoch && this.vault.isCurrentIdentity(candidate.context) && (!this.isCatalogOnly() || candidate.type === "catalog-generated") && !this.#hardRestriction(candidate.host, candidate.context.kind) && !this.vault.isInvalid(candidate.context.representation, candidate.host) && this.#sameNetwork(candidate) && this.#policyRevision === revision2;
     }
     startupCapacity(candidate, sample) {
       const revision2 = this.#policyRevision;
@@ -5236,7 +5676,11 @@
       if (bytes < 64 * 1024 || elapsedMs <= 0 || measurement?.speedEligible === false) return;
       if (this.isCatalogOnly() && candidate.type !== "catalog-generated") return;
       const context = candidate.context;
-      const valid = /* @__PURE__ */ __name(() => this.#measurementCurrent(context, workCurrent, () => candidate.type === "catalog-generated"), "valid");
+      const valid = /* @__PURE__ */ __name(() => this.#measurementCurrent(
+        context,
+        workCurrent,
+        () => candidate.type === "catalog-generated"
+      ) && this.#sameNetwork(candidate), "valid");
       if (!valid()) return;
       await this.evidence.record(
         candidate.host,
@@ -5818,7 +6262,7 @@
         context,
         streamKey: proposal.streamKey,
         sourceHost: parseMediaUrl(proof.root)?.host ?? null,
-        isCurrent: /* @__PURE__ */ __name(() => this.#challengeCurrent(proposal, proof), "isCurrent")
+        isCurrent: /* @__PURE__ */ __name(() => this.#challengeCurrent(proposal, proof) && this.#sameNetwork(applied), "isCurrent")
       });
       this.#measurementId(applied, "challenge");
       return applied.isCurrent() ? applied : null;
@@ -5831,7 +6275,7 @@
         context,
         workCurrent,
         () => applied.decision.routeType === "catalog-generated"
-      ), "valid");
+      ) && this.#sameNetwork(applied), "valid");
       if (!valid()) return false;
       if (failureKind === "native-invalid" && applied.decision.routeType === "native-signed") {
         this.vault.invalidate(context.representation, applied.decision.host);
@@ -5856,7 +6300,7 @@
         valid
       );
       if (saved.status === "unconfirmed") throw saved.error ?? Error("Evidence write unconfirmed");
-      if (saved.status !== "committed") return false;
+      if (saved.status !== "committed" || !this.#sameNetwork(applied)) return false;
       const started = measurement?.startedTick;
       if (context.kind === "video" && started != null && measurement?.timingBasis === "probe-reader" && measurement.speedEligible === true && bytes >= 64 * 1024 && Number.isSafeInteger(bytes) && elapsedMs > 0 && Number.isFinite(elapsedMs)) {
         const now = this.#circuitTick();
@@ -6041,7 +6485,7 @@
       let releaseFailure = null;
       let confirmed = true;
       try {
-        const valid = /* @__PURE__ */ __name(() => observation.generation === this.session.get().generation && observation.epoch === this.session.get().epoch && !this.session.get().disabled && (observation.request?.authorityRevision == null || !observation.representation || this.vault.identity(observation.representation)?.authorityRevision === observation.request.authorityRevision), "valid");
+        const valid = /* @__PURE__ */ __name(() => this.#sameNetwork(receipt) && observation.generation === this.session.get().generation && observation.epoch === this.session.get().epoch && !this.session.get().disabled && (observation.request?.authorityRevision == null || !observation.representation || this.vault.identity(observation.representation)?.authorityRevision === observation.request.authorityRevision) && this.#sameNetwork(receipt), "valid");
         const catalogObserved = /* @__PURE__ */ __name(() => catalogObservationAllowed(this.isCatalogOnly(), observation), "catalogObserved");
         const controlsCurrent = /* @__PURE__ */ __name(() => valid() && this.#controlCurrent(observation) && (observation.request ? observation.request.routePolicyRevision === this.#policyRevision : !!observation.decisionId && this.#decisionPolicies.get(observation.decisionId) === this.#policyRevision), "controlsCurrent");
         if (controlsCurrent() && this.isCatalogOnly() && observation.routeType === "catalog-generated" && isCatalogHost(observation.targetHost) && observation.finalHost && observation.finalHost !== observation.targetHost && observation.streamKey)
@@ -6478,13 +6922,50 @@
         action: { action: "route-fallback", id: actionId, kind, identity, decision }
       });
     }
+    #resetSupply() {
+      this.#supplyOwners = /* @__PURE__ */ new WeakSet();
+      this.#supply = [];
+    }
+    bufferSupply(facts) {
+      const video = this.#requested.get("video"), audio = this.#requested.get("audio");
+      const playback = this.#playbackFacts, samples = this.#supply;
+      if (!video?.representation || !audio?.representation || !playback || samples.length < 3 || video.representation !== facts.representation || video.selectionRevision !== facts.selectionRevision || video.authorityRevision !== facts.authorityRevision || video.routePolicyRevision !== facts.routePolicyRevision || video.generation !== facts.generation || video.epoch !== facts.epoch || playback.sampledTick !== facts.sampledTick || playback.playbackRevision !== facts.playbackRevision || playback.playbackRate !== facts.playbackRate)
+        return null;
+      const rep = video.representation, track = audio.representation;
+      const videoBps = this.vault.groupSummary(rep)?.bandwidth;
+      const audioBps = this.vault.groupSummary(track)?.bandwidth;
+      if (!videoBps || !audioBps || videoBps <= 0 || audioBps <= 0 || !Number.isFinite(videoBps + audioBps))
+        return null;
+      const tick = this.#circuitTick();
+      if (tick === null) return null;
+      const fresh = samples.filter((row) => row.tick <= tick && tick - row.tick <= 6e4);
+      if (fresh.length < 3) return null;
+      const current = /* @__PURE__ */ __name(() => {
+        if (!this.#slowOwnerCurrent(rep, video.targetHost, "record") || !this.#circuitOwnerCurrent(audio) || this.networkProtected("audio") || this.vault.groupSummary(rep)?.bandwidth !== videoBps || this.vault.groupSummary(track)?.bandwidth !== audioBps)
+          return false;
+        const now = this.#circuitTick();
+        return now !== null && now >= tick && now - fresh[0].tick <= 6e4 && this.#sameNetwork(video) && this.#sameNetwork(audio) && this.#requested.get("video") === video && this.#requested.get("audio") === audio && this.#playbackFacts === playback && this.#supply === samples;
+      }, "current");
+      return current() ? Object.freeze({
+        bitrateBps: videoBps + audioBps,
+        samplesMbps: Object.freeze(fresh.map((row) => row.mbps)),
+        current
+      }) : null;
+    }
     #recordSlowTransfer(observation, sample, terminalTick) {
       const request = observation.request && this.#ownership.owner(observation.request);
       if (!request?.representation || request.kind !== "video" || request.targetHost !== observation.finalHost || request.targetHost !== observation.targetHost || observation.responseUrlMatchesRequest !== true || observation.timingBasis === "probe-reader" || observation.speedEligible === false || sample.throughputMbps === null || terminalTick === null || !this.#slowOwnerCurrent(request.representation, request.targetHost, "record"))
         return;
       const demand = this.#demandFor(request.representation, "video");
-      if (this.#acceptedVideo?.routeRevision === request.routeRevision && this.#acceptedVideo?.decisionId === request.decisionId)
+      if (this.#acceptedVideo?.routeRevision === request.routeRevision && this.#acceptedVideo?.decisionId === request.decisionId) {
         this.#slow.record(request, sample.throughputMbps / demand.requiredMbps, terminalTick);
+        if (this.#supplyOwners.delete(request) && request.attributionStatus === "matched" && observation.speedEligible === true && observation.timingBasis === request.timingBasis && (request.timingBasis === "fetch-consumer" || request.timingBasis === "xhr-terminal" && observation.trustedTerminal && observation.circuitVerified) && !this.#supply.some((row) => row.id === request.requestId)) {
+          this.#supply = [
+            ...this.#supply,
+            { id: request.requestId, tick: terminalTick, mbps: sample.throughputMbps }
+          ].sort((a, b) => a.tick - b.tick).slice(-6);
+        }
+      }
     }
     #slowOwnerCurrent(representation, host, action) {
       const facts = this.#playbackFacts, request = this.#requested.get("video");
@@ -6902,10 +7383,115 @@
     #measurementId(work, kind) {
       let id2 = this.#measurementIds.get(work);
       if (!id2) {
+        this.#networkWork?.add(work);
         id2 = this.ids.next(kind);
         this.#measurementIds.set(work, id2);
       }
       return id2;
+    }
+  };
+
+  // src-v2/application/measurement/network-detection.ts
+  var CHECK_INTERVAL = 5 * 6e4;
+  var DEADLINE = 3e3;
+  var NetworkDetection = class {
+    constructor(ports, scheduler, clock) {
+      this.ports = ports;
+      this.scheduler = scheduler;
+      this.clock = clock;
+    }
+    ports;
+    scheduler;
+    clock;
+    static {
+      __name(this, "NetworkDetection");
+    }
+    #online = true;
+    #playing = false;
+    #disposed = false;
+    #holds = 0;
+    #last = null;
+    #task = null;
+    #enabled() {
+      const { groups, allowed } = this.ports;
+      return !this.#disposed && !this.#holds && this.#online && this.#playing && groups.available() && groups.readEnabled() === true && allowed();
+    }
+    playback() {
+      if (this.#disposed) return;
+      this.#playing = true;
+      if (this.#task || !this.#online) return;
+      const at = readMonotonic(this.clock);
+      if (at === null || this.#last !== null && at >= this.#last && at - this.#last < CHECK_INTERVAL)
+        return;
+      const controller = new AbortController();
+      const task = { controller, stop: /* @__PURE__ */ __name(() => {
+      }, "stop") };
+      this.#task = task;
+      const owns = /* @__PURE__ */ __name(() => this.#task === task && !controller.signal.aborted, "owns");
+      const { groups, reader } = this.ports;
+      const finish = /* @__PURE__ */ __name((key) => {
+        if (!owns()) return;
+        this.#task = null;
+        task.stop();
+        groups.select(key);
+      }, "finish");
+      try {
+        if (!this.#enabled() || !owns()) return finish(null);
+        const revision2 = groups.revision();
+        this.#last = at;
+        task.stop = this.scheduler.timeout(() => {
+          if (!owns()) return;
+          finish(null);
+          controller.abort();
+        }, DEADLINE);
+        if (!owns()) return task.stop();
+        void reader.lookup(controller.signal).then((key) => {
+          if (!owns()) return;
+          const end = readMonotonic(this.clock);
+          if (!this.#enabled() || end === null || end < at || end - at >= DEADLINE)
+            return finish(null);
+          if (revision2 !== groups.revision()) {
+            this.#cancel();
+            return;
+          }
+          finish(key);
+        }).catch(() => finish(null));
+      } catch {
+        finish(null);
+      }
+    }
+    #cancel() {
+      const task = this.#task;
+      this.#task = null;
+      task?.stop();
+      task?.controller.abort();
+    }
+    hold() {
+      this.#holds++;
+      this.reset();
+      return () => {
+        this.#holds--;
+      };
+    }
+    endPlayback() {
+      this.#playing = false;
+      this.#cancel();
+    }
+    connectivity(online) {
+      if (this.#disposed || online === this.#online) return;
+      this.#online = online;
+      if (!online) this.reset(false);
+      else if (this.#playing) this.playback();
+    }
+    reset(forgetPlayback = true) {
+      if (forgetPlayback) this.#playing = false;
+      this.#last = null;
+      this.#cancel();
+      this.ports.groups.select(null);
+    }
+    dispose() {
+      this.#disposed = true;
+      this.reset();
     }
   };
 
@@ -6967,7 +7553,7 @@
   }
   __name(untilCancelled, "untilCancelled");
   var MeasurementController = class {
-    constructor(routes, meta, probe, now, scheduler, rangeMetadata, random = () => 0, settings, monotonicNow = () => null, ids, readStartupSeeking, isActuallyVisible = () => true) {
+    constructor(routes, meta, probe, now, scheduler, rangeMetadata, random = () => 0, settings, monotonicNow = () => null, ids, readStartupSeeking, isActuallyVisible = () => true, network) {
       this.routes = routes;
       this.meta = meta;
       this.probe = probe;
@@ -6980,6 +7566,7 @@
       this.ids = ids;
       this.readStartupSeeking = readStartupSeeking;
       this.isActuallyVisible = isActuallyVisible;
+      if (network) this.#detection = new NetworkDetection(network, scheduler, monotonicNow);
     }
     routes;
     meta;
@@ -7018,6 +7605,45 @@
       reason: "startup",
       host: null
     });
+    #detection;
+    #detectedFor = null;
+    notePlaybackInfo() {
+      if (this.#disposed || !this.#detection) return;
+      const owner = this.#marker;
+      this.scheduler.microtask(() => {
+        if (!this.#disposed && owner === this.#marker) this.#detection?.playback();
+      });
+    }
+    noteConnectivity(online) {
+      this.#detection?.connectivity(online);
+    }
+    holdNetworkQuery() {
+      const release = this.#detection?.hold();
+      return () => {
+        release?.();
+        this.#detectedFor = null;
+      };
+    }
+    networkPreferenceChanged() {
+      this.#detectedFor = null;
+      this.#detection?.reset();
+    }
+    #networkRevision = 0;
+    networkChanged() {
+      if (this.#disposed) return;
+      this.#networkRevision++;
+      this.#startupQualifiedHosts = [];
+      const lease = this.#startupLease;
+      const running = this.#running;
+      this.#planning = null;
+      this.#running = null;
+      if (running) {
+        this.#snapshot = Object.freeze({ state: "cancelled", reason: "network-changed", host: null });
+        running.controller.abort("network-changed");
+      }
+      if (lease.phase === "reserved" || lease.phase === "probing")
+        lease.controller.abort("network-changed");
+    }
     snapshot() {
       return Object.freeze({
         ...this.#snapshot,
@@ -7025,6 +7651,9 @@
       });
     }
     reset(reason = "generation") {
+      this.#detectedFor = null;
+      if (reason === "disabled") this.#detection?.reset();
+      else this.#detection?.endPlayback();
       this.cancel(reason);
       this.#closeStartup(reason);
       this.#startupQualifiedHosts = [];
@@ -7039,6 +7668,7 @@
     }
     dispose() {
       this.#disposed = true;
+      this.#detection?.dispose();
       this.reset();
     }
     #closeStartup(reason) {
@@ -7196,6 +7826,7 @@
       if (lease.phase === "available" || lease.phase === "closed" || lease.controller !== controller || startupTransition(lease.phase, "probe").reason !== "accepted")
         return;
       lease.phase = "probing";
+      const networkRevision = this.#networkRevision;
       const current = /* @__PURE__ */ __name(() => this.#startupCurrent(marker) && this.#startupLease === lease, "current");
       const results = [];
       const { startedTick, deadlineTick } = lease;
@@ -7265,6 +7896,21 @@
         controller.abort("startup-complete");
       }
       if (!current()) return;
+      if (networkRevision !== this.#networkRevision || controller.signal.reason === "network-changed") {
+        const revision2 = this.#networkRevision;
+        const fallback = this.routes.startupFallback(url, /* @__PURE__ */ new Set());
+        if (!current() || revision2 !== this.#networkRevision) return;
+        const decision2 = fallback && this.routes.commitStartupChoice(url, fallback, "startup-inconclusive");
+        if (!current() || revision2 !== this.#networkRevision) return;
+        this.#startupState = Object.freeze({
+          state: "complete",
+          result: decision2 ? "unverified" : "none",
+          reason: "network-changed",
+          candidates: options.candidates.length,
+          selectedHost: decision2?.host ?? null
+        });
+        return;
+      }
       if (releaseReason === "clock-invalid") {
         this.#startupState = Object.freeze({
           ...this.#startupState,
@@ -7435,6 +8081,11 @@
     tick(status) {
       if (this.#disposed) return;
       this.#lastStatus = status;
+      if (this.#detection && status.generationActive && !status.disabled && !status.seeking && status.progressObservation === "progress" && status.representation && status.representation !== this.#detectedFor) {
+        this.#detectedFor = status.representation;
+        this.#detection.playback();
+        if (this.#disposed || this.#lastStatus !== status) return;
+      }
       if (this.#networkProtected()) {
         if (this.#running || this.#planning) this.cancel("network-protected");
         if (this.#startupLease.phase === "reserved" || this.#startupLease.phase === "probing")
@@ -7920,21 +8571,24 @@
   }
   __name(restored, "restored");
   var RecoveryController = class {
-    constructor(player, now, isActive = () => true, captureEligibility = () => () => true, networkProtected = () => false) {
+    constructor(player, now, isActive = () => true, captureEligibility = () => () => true, networkProtected = () => false, seek) {
       this.player = player;
       this.now = now;
       this.isActive = isActive;
       this.captureEligibility = captureEligibility;
       this.networkProtected = networkProtected;
+      this.seek = seek;
     }
     player;
     now;
     isActive;
     captureEligibility;
     networkProtected;
+    seek;
     static {
       __name(this, "RecoveryController");
     }
+    #kick = null;
     #pauseAt = 0;
     #hadHealthy = false;
     #lastHealthyTime = 0;
@@ -7956,6 +8610,56 @@
       source: null,
       reloadCount: 0
     });
+    cancelSeekKick() {
+      const pending = this.#kick;
+      this.#kick = null;
+      pending?.cancel?.();
+    }
+    captureSeekStart() {
+      const seek = this.seek;
+      if (!seek || this.#token) return null;
+      try {
+        const at = seek.monotonicNow();
+        const quiet = seek.captureQuiet();
+        if (at === null || !Number.isFinite(at) || at < 0 || !quiet || !this.isActive() || this.networkProtected() || this.#token)
+          return null;
+        return { at, quiet };
+      } catch {
+        return null;
+      }
+    }
+    offerSeekKick(intent) {
+      this.cancelSeekKick();
+      const seek = this.seek;
+      if (!intent || !seek || this.#token) return;
+      const owner = {};
+      this.#kick = owner;
+      try {
+        const { at: start2, quiet } = intent.window;
+        const eligible = this.captureEligibility();
+        const active = /* @__PURE__ */ __name(() => this.#kick === owner && !this.#token && this.isActive() && !this.networkProtected() && eligible() && quiet() && this.#kick === owner && !this.#token, "active");
+        if (!active() || !intent.current() || !active()) return;
+        const check = /* @__PURE__ */ __name(() => {
+          try {
+            const permit = /* @__PURE__ */ __name(() => {
+              const now2 = seek.monotonicNow();
+              return now2 !== null && now2 - start2 >= 100 && now2 - start2 < 200 && active();
+            }, "permit");
+            if (permit() && intent.current()) intent.wake(permit);
+          } catch {
+          } finally {
+            if (this.#kick === owner) this.#kick = null;
+          }
+        }, "check");
+        const now = seek.monotonicNow();
+        if (now === null || !Number.isFinite(now) || now < start2 || now - start2 >= 100) return;
+        owner.cancel = seek.scheduler.timeout(check, Math.ceil(100 - (now - start2)));
+        if (this.#kick !== owner) owner.cancel();
+      } catch {
+      } finally {
+        if (this.#kick === owner && !owner.cancel) this.#kick = null;
+      }
+    }
     snapshot() {
       const restoration = this.#restoration();
       const token = this.#token;
@@ -7983,6 +8687,7 @@
       return !!token && token.stall?.id === id2 && this.isActive() && !snapshot.ended && !snapshot.mediaError && (this.#ownedReload(token, controls) || this.#acceptedReloadProgress(token, snapshot, controls));
     }
     reset() {
+      this.cancelSeekKick();
       if (this.#token) this.#finish("failed", "lifecycle-ended");
       this.#lifecycleSerial++;
       this.#lastFrames = null;
@@ -8210,6 +8915,7 @@
       if (!eligible || this.#lifecycleSerial !== lifecycle || this.#token || controls.dragging || now < this.#breakerUntil || this.#reloadCount >= 2 || snapshot.ended || snapshot.mediaError || controls.mediaId !== before.mediaId || controls.coreId !== before.coreId || controls.seekRevision !== before.seekRevision || controls.userRevision !== before.userRevision)
         return;
       this.#failedRestore = null;
+      this.cancelSeekKick();
       this.#token = {
         positionCapture,
         source,
@@ -9303,8 +10009,8 @@
       this.#stops.push(stop);
     }
     playback(video, invalidate) {
-      for (const type of ["pause", "play", "ratechange", "seeking", "emptied", "ended"])
-        this.listen(video, type, () => invalidate());
+      for (const type of ["pause", "play", "ratechange", "emptied", "ended"])
+        this.listen(video, type, invalidate);
     }
     pointerRelease(release) {
       for (const type of ["pointerup", "pointercancel", "lostpointercapture"])
@@ -9325,10 +10031,9 @@
     return target instanceof Element && (!!target.closest('input, textarea, select, [role="textbox"], #bilicdn-v2-control-center') || target instanceof HTMLElement && target.isContentEditable);
   }
   __name(isEditableTarget, "isEditableTarget");
-  function progressPointerId(event, region) {
-    const hit = event.target instanceof Element ? event.target.closest(
-      '.bpx-player-progress-wrap, .bpx-player-progress, .bilibili-player-video-progress, [role="slider"]'
-    ) : null;
+  var progressSelector = ".bpx-player-progress-wrap, .bpx-player-progress, .bilibili-player-video-progress";
+  function progressPointerId(event, region, strict = false) {
+    const hit = event.target instanceof Element ? event.target.closest(strict ? progressSelector : progressSelector + ', [role="slider"]') : null;
     if (!hit || !region?.contains(hit) || typeof PointerEvent !== "function" || !(event instanceof PointerEvent))
       return null;
     const pointerId = event.pointerId;
@@ -9721,6 +10426,8 @@
     static {
       __name(this, "PlayerControlObserver");
     }
+    #wakeEvent = null;
+    #released = null;
     #seek = {
       revision: 0,
       drag: null,
@@ -9754,7 +10461,9 @@
       return () => this.#playbackListeners.delete(listener);
     }
     #invalidatePlayback() {
+      this.#released = null;
       const revision2 = ++this.#playbackRevision;
+      this.environment.onSeekRelease?.(null);
       for (const listener of this.#playbackListeners) {
         try {
           listener(revision2);
@@ -9963,10 +10672,20 @@
         const lifecycle = this.sources.lifecycleKey();
         const pointerId = progressPointerId(event, region);
         if (pointerId === null) return;
+        const kickCore = this.environment.captureSeekStart && progressPointerId(event, region, true) === pointerId ? safeCall(player, "__core") : null;
+        const position = video.currentTime;
         const current = video === this.sources.video() && player === this.sources.player() && lifecycle === this.sources.lifecycleKey() && this.environment.isActuallyVisible();
         if (!current || video !== this.#controlVideo || player !== this.#seekOwner || revision2 !== this.#seek.pointerRevision)
           return;
-        this.#seek.drag = { pointerId, video, player, lifecycle, position: video.currentTime };
+        this.#seek.drag = {
+          pointerId,
+          video,
+          player,
+          lifecycle,
+          position,
+          seekRevision: this.#seek.revision,
+          kickCore
+        };
       });
       const release = /* @__PURE__ */ __name((event) => {
         const drag = this.#seek.drag;
@@ -9974,14 +10693,80 @@
           return;
         if (this.#seek.drag === drag) {
           this.#pointerGoal(video);
+          if (this.#seek.drag !== drag) return;
           this.#seek.drag = null;
           this.#seek.pointerRevision++;
+          if (event.type !== "pointerup" || !drag.kickCore) return;
+          if (drag.start) return this.#offerSeekKick(drag);
+          const window2 = this.environment.captureSeekStart?.();
+          if (window2 && drag.seekRevision === this.#seek.revision) {
+            this.#released = {
+              drag,
+              window: window2,
+              pointer: this.#seek.pointerRevision,
+              rate: video.playbackRate,
+              user: this.#userRevision
+            };
+          }
         }
       }, "release");
       this.#inputs.pointerRelease(release);
     }
+    #startSeekKick(drag, position, window2) {
+      const video = drag.video;
+      try {
+        const playback = this.#playbackRevision;
+        const rate = video.playbackRate, frames = video.getVideoPlaybackQuality().totalVideoFrames;
+        if (rate !== 1 && rate !== 2 || !Number.isSafeInteger(frames) || frames < 0 || !video.seeking || video.paused || video.ended || video.error || position === drag.position || !Number.isFinite(position) || playback !== this.#playbackRevision)
+          return;
+        drag.start = { window: window2, position, rate, frames, playback };
+      } catch {
+      }
+    }
+    #offerSeekKick(drag) {
+      const goal = this.#seek.goal, start2 = drag.start, notify = this.environment.onSeekRelease;
+      if (!goal || !start2 || start2.position !== goal.position || start2.playback !== this.#playbackRevision || !notify || !drag.kickCore || goal.core !== drag.kickCore || goal.video !== drag.video || !Number.isFinite(drag.position) || goal.position === drag.position || this.#seek.revision === drag.seekRevision || this.#seek.targetSec !== goal.position)
+        return;
+      const pointer = this.#seek.pointerRevision, revision2 = this.#seek.revision, playback = this.#playbackRevision, video = drag.video;
+      const owned = /* @__PURE__ */ __name(() => this.#seek.goal === goal && !goal.completed && !this.#seek.drag && this.#seek.pending === null && !this.#seek.internalDepth && pointer === this.#seek.pointerRevision && revision2 === this.#seek.revision && playback === this.#playbackRevision && goal.userRevision === this.#userRevision, "owned");
+      try {
+        const { rate, frames } = start2;
+        const current = /* @__PURE__ */ __name(() => {
+          if (!owned() || !this.#goalCurrent(goal) || this.#reload.owner() || !isRecord2(goal.core) || !isRecord2(goal.core.state) || goal.core.state.initialized !== true || video.isConnected !== true || video.paused !== false || video.ended !== false || video.error !== null || video.seeking !== true || !Number.isInteger(video.readyState) || video.readyState < 1 || video.readyState >= 3 || !Number.isFinite(video.duration) || goal.position < 0 || goal.position >= video.duration || video.playbackRate !== rate || video.currentTime !== goal.position || video.getVideoPlaybackQuality().totalVideoFrames !== frames)
+            return false;
+          const ranges = video.buffered, count = ranges.length;
+          if (!Number.isSafeInteger(count) || count < 0 || count > 128) return false;
+          for (let i = 0; i < count; ++i) {
+            const start3 = ranges.start(i), end = ranges.end(i);
+            if (!Number.isFinite(start3) || !Number.isFinite(end) || start3 < 0 || end <= start3 || start3 <= goal.position + 0.05 && end >= goal.position - 0.05)
+              return false;
+          }
+          return ranges.length === count && owned() && this.#goalCurrent(goal) && owned();
+        }, "current");
+        let used = false;
+        notify({
+          window: start2.window,
+          current,
+          wake: /* @__PURE__ */ __name((permit) => {
+            if (used || this.#wakeEvent) return;
+            used = true;
+            const event = new Event("seeking"), dispatch = video.dispatchEvent;
+            if (!current() || !permit() || !owned()) return;
+            this.#wakeEvent = event;
+            try {
+              Reflect.apply(dispatch, video, [event]);
+            } finally {
+              this.#wakeEvent = null;
+            }
+          }, "wake")
+        });
+      } catch {
+      }
+    }
     #bindControlLoss() {
       const controlLoss = /* @__PURE__ */ __name(() => {
+        this.#released = null;
+        this.environment.onSeekRelease?.(null);
         this.#seek.drag = null;
         this.#seek.pointerRevision++;
         this.#clearKeyboardSeek();
@@ -10014,7 +10799,13 @@
       this.#inputs.keyboard(observeKeyboard);
     }
     #bindMediaControls(video) {
-      this.#inputs.listen(video, "seeking", () => {
+      this.#inputs.listen(video, "seeking", (event) => {
+        if (event === this.#wakeEvent) return;
+        const released = this.#released;
+        this.#invalidatePlayback();
+        const drag = this.#seek.drag;
+        if (drag) delete drag.start;
+        const start2 = event.isTrusted && (drag?.kickCore || released) ? this.environment.captureSeekStart?.() : null;
         const position = Number.isFinite(video.currentTime) ? video.currentTime : null;
         if (!this.#seek.internalDepth && position !== this.#seek.pending && !this.#restores.pendingSeek(position))
           this.#seek.revision++;
@@ -10024,8 +10815,20 @@
         const goal = this.#seek.goal;
         if (!this.#seek.internalDepth && !this.#restores.pendingSeek(position) && goal && position !== goal.position && position !== goal.initialization?.position)
           this.#seek.goal = null;
+        if (!start2 || position === null || this.#seek.internalDepth || this.#seek.pending !== null || this.#reload.owner() || this.#restores.pendingSeek(position))
+          return;
+        if (drag?.kickCore && this.#seek.drag === drag) {
+          this.#startSeekKick(drag, position, start2);
+        } else if (released && !this.#seek.drag && released.pointer === this.#seek.pointerRevision && released.user === this.#userRevision && released.rate === video.playbackRate && start2.at >= released.window.at && start2.at - released.window.at < 100 && released.window.quiet() && released.drag.video === video && released.drag.player === this.sources.player() && released.drag.lifecycle === this.sources.lifecycleKey() && released.drag.kickCore === safeCall(released.drag.player, "__core") && released.drag.position !== position) {
+          this.#startSeekKick(released.drag, position, start2);
+          if (!released.drag.start) return;
+          this.#setGoal(video, position);
+          this.#offerSeekKick(released.drag);
+        }
       });
       this.#inputs.listen(video, "seeked", () => {
+        this.#released = null;
+        this.environment.onSeekRelease?.(null);
         this.#seek.pending = null;
         this.#sampleGoal(video, video.currentTime);
         this.#restores.noteLanding();
@@ -10377,6 +11180,146 @@
     }
   };
 
+  // src-v2/adapters/player/player-buffer.ts
+  function bufferField(owner, name) {
+    const getter = "get" + name, setter = "set" + name;
+    const get = owner[getter], set = owner[setter];
+    if (typeof get !== "function" || typeof set !== "function")
+      throw Error("Missing buffer capability");
+    const read = /* @__PURE__ */ __name(() => {
+      if (owner[getter] !== get || owner[setter] !== set) throw Error("Buffer methods changed");
+      const value = Reflect.apply(get, owner, []);
+      if (typeof value !== "number" || !Number.isFinite(value) || value <= 0)
+        throw Error("Invalid buffer time");
+      return value;
+    }, "read");
+    const original = read();
+    return { original, applied: original, read, write: /* @__PURE__ */ __name((value) => Reflect.apply(set, owner, [value]), "write") };
+  }
+  __name(bufferField, "bufferField");
+  var PlayerBufferSettings = class {
+    constructor(player, video, visible) {
+      this.player = player;
+      this.video = video;
+      this.visible = visible;
+    }
+    player;
+    video;
+    visible;
+    static {
+      __name(this, "PlayerBufferSettings");
+    }
+    #lease = null;
+    #blocked = /* @__PURE__ */ new WeakSet();
+    #busy = false;
+    #revoked = false;
+    #sameCore(lease) {
+      return this.player() === lease.player && safeCall(lease.player, "__core") === lease.core && safeCall(lease.core, "getCorePlayer") === lease.dash;
+    }
+    #acquire(target, current) {
+      const player = this.player(), core = safeCall(player, "__core"), dash = safeCall(core, "getCorePlayer");
+      if (!player || !isRecord2(core) || !isRecord2(dash) || this.#blocked.has(core)) return null;
+      const stable = bufferField(core, "StableBufferTime");
+      const fields = [
+        stable,
+        bufferField(dash, "BufferTimeAtTopQuality"),
+        bufferField(dash, "BufferTimeAtTopQualityLongForm")
+      ];
+      const on = dash.on, off = dash.off;
+      if (typeof on !== "function" || typeof off !== "function" || !fields.some((f) => target(f.original, f.applied) > f.original))
+        return null;
+      const quota = /* @__PURE__ */ __name(() => {
+        if (this.#lease !== lease) return;
+        this.#blocked.add(core);
+        this.reset();
+      }, "quota");
+      const lease = {
+        player,
+        core,
+        dash,
+        fields,
+        stop: /* @__PURE__ */ __name(() => Reflect.apply(off, dash, ["quotaExceeded", quota]), "stop")
+      };
+      if (!current() || !this.#sameCore(lease) || this.#revoked) return null;
+      this.#lease = lease;
+      Reflect.apply(on, dash, ["quotaExceeded", quota]);
+      return lease;
+    }
+    adjust(target, rate, current) {
+      if (this.#busy) return;
+      this.#busy = true;
+      this.#revoked = false;
+      try {
+        const video = this.video();
+        const active = /* @__PURE__ */ __name(() => !!video && this.video() === video && video.isConnected && !video.paused && !video.seeking && !video.ended && !video.error && video.playbackRate === rate && this.visible() && current(), "active");
+        const lease = this.#lease ?? this.#acquire(target, active);
+        if (!lease) return;
+        const valid = /* @__PURE__ */ __name(() => active() && this.#sameCore(lease) && !this.#revoked, "valid");
+        const verify = /* @__PURE__ */ __name(() => {
+          if (lease.fields.some((field3) => field3.read() !== field3.applied))
+            throw Error("Site changed buffer time");
+        }, "verify");
+        if (!valid()) return this.reset();
+        verify();
+        let changed = false;
+        for (const field3 of lease.fields) {
+          const next = target(field3.original, field3.applied);
+          if (next === field3.applied) continue;
+          if (field3.read() !== field3.applied) throw Error("Site changed buffer time");
+          if (!valid()) return this.reset();
+          field3.pending = next;
+          field3.write(next);
+          if (field3.read() !== next) throw Error("Buffer write rejected");
+          field3.applied = next;
+          delete field3.pending;
+          changed = true;
+          if (!valid()) return this.reset();
+        }
+        if (changed) verify();
+        if (!valid() || lease.fields.every((f) => f.applied === f.original)) this.reset();
+      } catch {
+        if (this.#lease) this.#blocked.add(this.#lease.core);
+        this.reset();
+      } finally {
+        if (this.#revoked) this.#release();
+        this.#busy = false;
+      }
+    }
+    reset() {
+      this.#revoked = true;
+      if (this.#busy || !this.#lease) return;
+      this.#busy = true;
+      this.#release();
+      this.#busy = false;
+    }
+    #release() {
+      const lease = this.#lease;
+      if (!lease) return;
+      this.#lease = null;
+      try {
+        lease.stop();
+      } catch {
+        this.#blocked.add(lease.core);
+      }
+      for (const field3 of lease.fields) {
+        if (field3.original === field3.applied && field3.pending === void 0) continue;
+        try {
+          if (!this.#sameCore(lease)) return;
+          const observed = field3.read();
+          if (observed === field3.original) continue;
+          if (observed !== field3.applied && observed !== field3.pending || !this.#sameCore(lease)) {
+            this.#blocked.add(lease.core);
+            continue;
+          }
+          field3.write(field3.original);
+          if (field3.read() !== field3.original) this.#blocked.add(lease.core);
+        } catch {
+          this.#blocked.add(lease.core);
+        }
+      }
+    }
+  };
+
   // src-v2/adapters/player/player-media.ts
   var PlayerMediaReader = class {
     static {
@@ -10511,6 +11454,11 @@
   var PlayerAdapter = class {
     constructor(playurl, environment) {
       this.playurl = playurl;
+      this.#buffers = new PlayerBufferSettings(
+        () => this.player(),
+        () => this.video(),
+        () => environment.isActuallyVisible()
+      );
       this.#controls = new PlayerControlObserver(
         {
           video: /* @__PURE__ */ __name(() => this.video(), "video"),
@@ -10526,6 +11474,7 @@
     }
     #media = new PlayerMediaReader();
     #controls;
+    #buffers;
     #manifestFingerprint = "";
     player() {
       try {
@@ -10624,7 +11573,14 @@
     play(canCommit) {
       return this.#controls.play(canCommit);
     }
+    adjustBuffer(target, rate, current) {
+      this.#buffers.adjust(target, rate, current);
+    }
+    resetBuffer() {
+      this.#buffers.reset();
+    }
     reset() {
+      this.resetBuffer();
       this.#controls.reset();
       this.#media.reset();
       this.#manifestFingerprint = "";
@@ -10763,6 +11719,44 @@
     }
   };
 
+  // src-v2/adapters/transport/media-activity.ts
+  var MediaActivity = class {
+    static {
+      __name(this, "MediaActivity");
+    }
+    #current = null;
+    begin(generation, epoch) {
+      const value = this.#get(generation, epoch);
+      value.waiting++;
+      value.revision++;
+      let phase = "waiting";
+      return {
+        dispatch() {
+          if (phase !== "waiting") return;
+          value.waiting--;
+          value.sent++;
+          phase = "sent";
+        },
+        finish() {
+          if (phase === "finished") return;
+          value[phase]--;
+          phase = "finished";
+        }
+      };
+    }
+    capture(generation, epoch) {
+      const value = this.#get(generation, epoch);
+      if (value.waiting || value.sent) return null;
+      const revision2 = value.revision;
+      return () => this.#current === value && value.revision === revision2;
+    }
+    #get(generation, epoch) {
+      if (this.#current?.generation !== generation || this.#current.epoch !== epoch)
+        this.#current = { generation, epoch, waiting: 0, sent: 0, revision: 0 };
+      return this.#current;
+    }
+  };
+
   // src-v2/adapters/transport/transport-context.ts
   var hostOf = /* @__PURE__ */ __name((value) => {
     try {
@@ -10832,6 +11826,7 @@
     static {
       __name(this, "TransportContext");
     }
+    mediaActivity = new MediaActivity();
     #requestSerial = 0;
     #apiDispatchSerial = 0;
     #stats = {
@@ -11158,18 +12153,18 @@
       const wrapped = /* @__PURE__ */ __name(async function(input, init) {
         self.count("enteredFetch");
         let activeRequest = null;
-        const observeResponse = /* @__PURE__ */ __name(async (pending2) => {
-          const response2 = await pending2;
+        const observeResponse = /* @__PURE__ */ __name(async (pending) => {
+          const response = await pending;
           self.count("responseObserved");
-          self.noteResponse(activeRequest, response2.status);
-          return response2;
+          self.noteResponse(activeRequest, response.status);
+          return response;
         }, "observeResponse");
         const native = /* @__PURE__ */ __name((source, originalInit = true) => {
           self.count("nativeCalled");
           self.noteNativeCall(activeRequest);
-          const pending2 = Reflect.apply(original, this, originalInit ? [source, init] : [source]);
+          const pending = Reflect.apply(original, this, originalInit ? [source, init] : [source]);
           if (activeRequest) self.noteDispatch(activeRequest, true);
-          return observeResponse(pending2);
+          return observeResponse(pending);
         }, "native");
         if (self.settings.get().disabled) return await native(input);
         const sourceRequest = new Request(input, init);
@@ -11180,38 +12175,38 @@
         if (endpoint) {
           const generation2 = self.session.get().generation, responseKey = self.nextResponseKey("api-fetch");
           const requestContext = self.apiDispatch(originalUrl);
-          const response2 = await native(sourceRequest, false);
-          if (self.settings.get().disabled) return response2;
-          if (requestContext.auxiliary && !self.routes.isCatalogOnly()) return response2;
+          const response = await native(sourceRequest, false);
+          if (self.settings.get().disabled) return response;
+          if (requestContext.auxiliary && !self.routes.isCatalogOnly()) return response;
           const catalogOnly = /* @__PURE__ */ __name(() => !self.settings.get().disabled && self.routes.isCatalogOnly(), "catalogOnly");
           const blocked = /* @__PURE__ */ __name(() => copyResponseSurface(
             new Response(blockedPlayurlText(), {
               status: 503,
               headers: { "content-type": "application/json; charset=utf-8" }
             }),
-            response2
+            response
           ), "blocked");
           const unreadable = /* @__PURE__ */ __name(() => {
             self.notePlayurl(
               "fetch",
-              response2.status,
+              response.status,
               rejectedPlayurl(
                 self.session.isGeneration(generation2) && !self.settings.get().disabled ? "malformed-payload" : "inactive"
               ),
               endpoint
             );
-            return catalogOnly() ? blocked() : response2;
+            return catalogOnly() ? blocked() : response;
           }, "unreadable");
-          if (response2.body === null) return unreadable();
+          if (response.body === null) return unreadable();
           let text3;
           try {
-            text3 = await response2.text();
+            text3 = await response.text();
           } catch {
             return unreadable();
           }
           return rewritePlayurlBody(
             self,
-            response2,
+            response,
             text3,
             { endpoint, generation: generation2, responseKey, requestContext },
             catalogOnly,
@@ -11224,180 +12219,196 @@
         const range = method === "GET" ? closedByteRange(sourceRequest.headers.get("Range")) : null;
         const requestBytes = range?.length ?? null;
         const mediaRange = range && !sourceRequest.headers.has("If-Range") ? range : null;
-        const generation = self.session.get().generation;
-        if (method === "GET") {
-          if (self.measurement.willGateStartup(originalUrl)) {
-            await self.measurement.prepareStartup(originalUrl, sourceRequest.signal, requestBytes);
-          } else self.measurement.noteUnpreflighted("no-safe-startup-candidate");
-        }
-        if (self.settings.get().disabled) return await native(sourceRequest, false);
-        if (!self.session.isGeneration(generation)) {
-          if (self.routes.isCatalogOnly()) {
-            self.blocked(method, originalUrl, "catalog-unavailable");
-            throw new TypeError("BiliCDN blocked stale media request: catalog-unavailable");
-          }
-          const original2 = self.routes.inspectOriginal(originalUrl);
-          if (original2.decision.action === "block" || !original2.url) {
-            self.blocked(method, originalUrl, original2.decision.reason);
-            throw new TypeError(`BiliCDN blocked media request: ${original2.decision.reason}`);
-          }
-          return await native(sourceRequest, false);
-        }
-        const applied = method === "GET" ? self.routes.apply(
-          originalUrl,
-          null,
-          void 0,
-          false,
-          requestBytes,
-          "fetch-consumer",
-          mediaRange
-        ) : self.routes.inspectOriginal(originalUrl);
-        const reason = self.dispatchFailure({
-          generation,
-          applied,
-          targetUrl: applied.url ?? "",
-          managedMedia: true
-        });
-        if (reason || !applied.url) {
-          self.blocked(method, originalUrl, reason ?? "catalog-unavailable");
-          throw new TypeError(`BiliCDN blocked media request: ${reason}`);
-        }
-        const targetInput = applied.url === originalUrl ? sourceRequest : new Request(applied.url, sourceRequest);
-        const outbound = self.routes.isCatalogOnly() ? new Request(targetInput, { redirect: "error" }) : targetInput;
-        const startedAt = self.now();
-        const request = self.request(
-          applied,
-          originalUrl,
-          applied.url,
-          startedAt,
-          method,
-          requestBytes,
-          "fetch-consumer"
-        );
-        activeRequest = request;
-        let startedTick, pending;
+        const { generation, epoch } = self.session.get();
+        const activity = self.mediaActivity.begin(generation, epoch);
+        let bodyOwnsActivity = false;
         try {
-          self.routes.requestStarted(request);
-          startedTick = self.tick();
-          if (!self.fixedDispatchCurrent(request, applied)) {
-            self.blocked(method, originalUrl, "host-lock");
-            throw new TypeError("BiliCDN blocked media request: host-lock");
+          if (method === "GET") {
+            if (self.measurement.willGateStartup(originalUrl)) {
+              await self.measurement.prepareStartup(originalUrl, sourceRequest.signal, requestBytes);
+            } else self.measurement.noteUnpreflighted("no-safe-startup-candidate");
           }
-          pending = native(outbound, false);
-        } catch (error) {
-          self.noteDispatch(request, false);
-          self.observeInBackground(
-            self.observeFetch(request, applied, applied.url, null, startedAt, 0, 0, "abort")
-          );
-          throw error;
-        }
-        let response;
-        try {
-          response = await pending;
-        } catch (error) {
-          const signal = sourceRequest.signal;
-          const aborted = signal?.aborted === true || error instanceof DOMException && error.name === "AbortError";
-          self.observeInBackground(
-            self.observeFetch(
-              request,
-              applied,
-              applied.url,
-              null,
-              startedAt,
-              0,
-              0,
-              aborted ? "abort" : "failure",
-              aborted ? void 0 : "network",
-              self.freezeMeasurement(startedTick, null, "fetch-consumer")
-            )
-          );
-          throw error;
-        }
-        const responseAt = self.now();
-        const responseTick = self.tick();
-        const segment = mediaRangeResponse(self.routes, request, mediaRange);
-        const checkRange = /* @__PURE__ */ __name((delivered = 0) => {
-          if (!segment || segment.reported) return;
-          try {
-            const status = response.status;
-            if (status !== 200 && status !== 206) return;
-            if (response.redirected || !applied.url || !sameUrl(response.url, applied.url)) return;
-            const length = response.headers.get("Content-Length");
-            const interval = status === 206 ? response.headers.get("Content-Range") : null;
-            segment.read(status, length, interval, delivered);
-          } catch {
-          }
-        }, "checkRange");
-        const nativeBody = response.body;
-        checkRange();
-        if (!nativeBody) {
-          self.observeInBackground(
-            self.observeFetch(
-              request,
-              applied,
-              applied.url,
-              response,
-              startedAt,
-              responseAt,
-              0,
-              response.ok ? "success" : "failure",
-              responseFailure(applied.decision.routeType, response.status),
-              self.freezeMeasurement(startedTick, responseTick, "fetch-consumer"),
-              segment?.issue(response.status)
-            )
-          );
-          return response;
-        }
-        const reader = nativeBody.getReader();
-        let bytes = 0, settled = false;
-        const settle = /* @__PURE__ */ __name((outcome, failure) => {
-          if (settled) return;
-          const measurement = self.freezeMeasurement(startedTick, responseTick, "fetch-consumer");
-          settled = true;
-          if (outcome === "success") checkRange(bytes);
-          self.observeInBackground(
-            self.observeFetch(
-              request,
-              applied,
-              applied.url ?? originalUrl,
-              response,
-              startedAt,
-              responseAt,
-              bytes,
-              outcome,
-              failure,
-              measurement,
-              segment?.issue(response.status)
-            )
-          );
-        }, "settle");
-        const body = new ReadableStream({
-          async pull(controller) {
-            try {
-              const result = await reader.read();
-              if (result.done) {
-                settle(
-                  response.ok ? "success" : "failure",
-                  responseFailure(applied.decision.routeType, response.status)
-                );
-                controller.close();
-                return;
-              }
-              bytes += result.value.byteLength;
-              controller.enqueue(result.value);
-            } catch (error) {
-              const signal = sourceRequest.signal;
-              if (signal?.aborted) settle("abort");
-              else settle("failure", "body");
-              controller.error(error);
+          if (self.settings.get().disabled) return await native(sourceRequest, false);
+          if (!self.session.isGeneration(generation)) {
+            if (self.routes.isCatalogOnly()) {
+              self.blocked(method, originalUrl, "catalog-unavailable");
+              throw new TypeError("BiliCDN blocked stale media request: catalog-unavailable");
             }
-          },
-          async cancel(reason2) {
-            settle("abort");
-            await reader.cancel(reason2);
+            const original2 = self.routes.inspectOriginal(originalUrl);
+            if (original2.decision.action === "block" || !original2.url) {
+              self.blocked(method, originalUrl, original2.decision.reason);
+              throw new TypeError(`BiliCDN blocked media request: ${original2.decision.reason}`);
+            }
+            return await native(sourceRequest, false);
           }
-        });
-        return rebuildResponse(response, body);
+          const applied = method === "GET" ? self.routes.apply(
+            originalUrl,
+            null,
+            void 0,
+            false,
+            requestBytes,
+            "fetch-consumer",
+            mediaRange
+          ) : self.routes.inspectOriginal(originalUrl);
+          const reason = self.dispatchFailure({
+            generation,
+            applied,
+            targetUrl: applied.url ?? "",
+            managedMedia: true
+          });
+          if (reason || !applied.url) {
+            self.blocked(method, originalUrl, reason ?? "catalog-unavailable");
+            throw new TypeError(`BiliCDN blocked media request: ${reason}`);
+          }
+          const targetInput = applied.url === originalUrl ? sourceRequest : new Request(applied.url, sourceRequest);
+          const outbound = self.routes.isCatalogOnly() ? new Request(targetInput, { redirect: "error" }) : targetInput;
+          const startedAt = self.now();
+          const request = self.request(
+            applied,
+            originalUrl,
+            applied.url,
+            startedAt,
+            method,
+            requestBytes,
+            "fetch-consumer"
+          );
+          activeRequest = request;
+          let startedTick, pending;
+          try {
+            self.routes.requestStarted(request);
+            startedTick = self.tick();
+            if (!self.fixedDispatchCurrent(request, applied)) {
+              self.blocked(method, originalUrl, "host-lock");
+              throw new TypeError("BiliCDN blocked media request: host-lock");
+            }
+            activity.dispatch();
+            pending = native(outbound, false);
+          } catch (error) {
+            self.noteDispatch(request, false);
+            self.observeInBackground(
+              self.observeFetch(request, applied, applied.url, null, startedAt, 0, 0, "abort")
+            );
+            throw error;
+          }
+          let response;
+          try {
+            response = await pending;
+          } catch (error) {
+            const signal = sourceRequest.signal;
+            const aborted = signal?.aborted === true || error instanceof DOMException && error.name === "AbortError";
+            self.observeInBackground(
+              self.observeFetch(
+                request,
+                applied,
+                applied.url,
+                null,
+                startedAt,
+                0,
+                0,
+                aborted ? "abort" : "failure",
+                aborted ? void 0 : "network",
+                self.freezeMeasurement(startedTick, null, "fetch-consumer")
+              )
+            );
+            throw error;
+          }
+          const responseAt = self.now();
+          const responseTick = self.tick();
+          const segment = mediaRangeResponse(self.routes, request, mediaRange);
+          const checkRange = /* @__PURE__ */ __name((delivered = 0) => {
+            if (!segment || segment.reported) return;
+            try {
+              const status = response.status;
+              if (status !== 200 && status !== 206) return;
+              if (response.redirected || !applied.url || !sameUrl(response.url, applied.url)) return;
+              const length = response.headers.get("Content-Length");
+              const interval = status === 206 ? response.headers.get("Content-Range") : null;
+              segment.read(status, length, interval, delivered);
+            } catch {
+            }
+          }, "checkRange");
+          const nativeBody = response.body;
+          checkRange();
+          if (!nativeBody) {
+            self.observeInBackground(
+              self.observeFetch(
+                request,
+                applied,
+                applied.url,
+                response,
+                startedAt,
+                responseAt,
+                0,
+                response.ok ? "success" : "failure",
+                responseFailure(applied.decision.routeType, response.status),
+                self.freezeMeasurement(startedTick, responseTick, "fetch-consumer"),
+                segment?.issue(response.status)
+              )
+            );
+            return response;
+          }
+          const reader = nativeBody.getReader();
+          let bytes = 0, settled = false;
+          const settle = /* @__PURE__ */ __name((outcome, failure) => {
+            if (settled) return;
+            const measurement = self.freezeMeasurement(startedTick, responseTick, "fetch-consumer");
+            settled = true;
+            if (outcome !== "abort") activity.finish();
+            if (outcome === "success") checkRange(bytes);
+            self.observeInBackground(
+              self.observeFetch(
+                request,
+                applied,
+                applied.url ?? originalUrl,
+                response,
+                startedAt,
+                responseAt,
+                bytes,
+                outcome,
+                failure,
+                measurement,
+                segment?.issue(response.status)
+              )
+            );
+          }, "settle");
+          const body = new ReadableStream({
+            async pull(controller) {
+              try {
+                const result2 = await reader.read();
+                if (result2.done) {
+                  settle(
+                    response.ok ? "success" : "failure",
+                    responseFailure(applied.decision.routeType, response.status)
+                  );
+                  controller.close();
+                  return;
+                }
+                bytes += result2.value.byteLength;
+                controller.enqueue(result2.value);
+              } catch (error) {
+                const signal = sourceRequest.signal;
+                if (signal?.aborted && !settled) {
+                  settle("abort");
+                  activity.finish();
+                } else settle("failure", "body");
+                controller.error(error);
+              }
+            },
+            async cancel(reason2) {
+              try {
+                settle("abort");
+                await reader.cancel(reason2);
+              } finally {
+                activity.finish();
+              }
+            }
+          });
+          const result = rebuildResponse(response, body);
+          bodyOwnsActivity = true;
+          return result;
+        } finally {
+          if (!bodyOwnsActivity) activity.finish();
+        }
       }, "wrapped");
       try {
         unsafeWindow.fetch = wrapped;
@@ -11662,7 +12673,7 @@
       })();
       if (!current() || meta.settled) return;
       meta.settled = true;
-      meta.cleanup();
+      meta.cleanup(event);
       if (meta.responseAt > 0 || status > 0) {
         self.count("responseObserved");
         self.noteResponse(meta.request, Number(status) || 0);
@@ -12290,6 +13301,10 @@
         if (meta.phase !== "opened" || this.readyState !== 1)
           throw new DOMException("send invalid state", "InvalidStateError");
         meta.phase = "waiting";
+        const mediaGet = meta.async && !meta.playurl && meta.method === "GET" && self.routes.recognizesMedia(meta.originalUrl);
+        const current = !meta.playurl && (mediaGet || meta.applied || meta.managedBilibili) ? self.session.get() : null;
+        const activity = current && current.generation === meta.generation && current.epoch === meta.epoch && waiting(this, meta) ? self.mediaActivity.begin(current.generation, current.epoch) : null;
+        if (activity) meta.cleanup = activity.finish;
         const range = closedByteRange(
           meta.headers.filter(([key]) => key.toLowerCase() === "range").map(([, value]) => value).join(",")
         );
@@ -12413,7 +13428,14 @@
           if (mediaRange && meta.request?.mediaRangeEligible) meta.onRangeHeaders = noteRangeHeaders;
           originalAdd.call(this, "timeout", timeout, true);
           originalAdd.call(this, "abort", abort2);
-          meta.cleanup = () => {
+          meta.cleanup = (terminal) => {
+            if (activity) {
+              try {
+                if (!terminal || terminal.isTrusted || nativeReadyState.call(this) === 4)
+                  activity.finish();
+              } catch {
+              }
+            }
             delete meta.onTimeout;
             delete meta.onRangeHeaders;
             retry.cleanup(this, meta);
@@ -12439,6 +13461,7 @@
           self.count("nativeCalled");
           self.noteNativeCall(meta.request);
           meta.phase = "sent";
+          activity?.dispatch();
           if (meta.playurl)
             meta.requestContext = self.apiDispatch(meta.originalUrl, meta.requestContext);
           try {
@@ -12479,10 +13502,11 @@
           try {
             dispatch();
           } finally {
+            if (!nativeAccepted) activity?.finish();
             if (meta.request && !nativeAccepted) self.noteDispatch(meta.request, false);
           }
         }, "perform");
-        if (meta.async && !meta.playurl && meta.method === "GET" && self.routes.recognizesMedia(meta.originalUrl) && !self.settings.get().disabled && self.measurement.willGateStartup(meta.originalUrl)) {
+        if (mediaGet && !self.settings.get().disabled && self.measurement.willGateStartup(meta.originalUrl)) {
           const release = /* @__PURE__ */ __name(() => {
             try {
               perform();
@@ -12707,6 +13731,24 @@
       }
       this.#hookState = "installed";
       this.#hookReason = "fetch-and-xhr-verified";
+    }
+    captureSeekQuiet() {
+      const fetch = this.#fetch, xhr = this.#xhr;
+      if (!fetch || !xhr) return null;
+      const { generation, epoch } = this.#context.session.get();
+      const quiet = this.#context.mediaActivity.capture(generation, epoch);
+      if (!quiet) return null;
+      const current = /* @__PURE__ */ __name(() => {
+        try {
+          if (!fetch.isInstalled() || !xhr.isInstalled() || this.#context.settings.get().disabled)
+            return false;
+          const state = this.#context.session.get();
+          return !state.disabled && state.generation === generation && state.epoch === epoch && fetch === this.#fetch && xhr === this.#xhr && quiet();
+        } catch {
+          return false;
+        }
+      }, "current");
+      return current() ? current : null;
     }
     snapshot() {
       let fetchInstalled = false, xhrInstalled = false;
@@ -12979,11 +14021,11 @@ h2,h3,p{margin:0}h2{font-size:21px;font-weight:600}h3{font-size:15px;font-weight
   __name(createControlCenterStyle, "createControlCenterStyle");
 
   // src-v2/ui/elements.ts
-  function createButton(label, action, tone = "") {
+  function createButton(label2, action, tone = "") {
     const button = document.createElement("button");
     button.type = "button";
     button.className = `btn ${tone}`.trim();
-    button.textContent = label;
+    button.textContent = label2;
     button.addEventListener("click", (event) => {
       if (!event.isTrusted) return;
       event.preventDefault();
@@ -12993,11 +14035,11 @@ h2,h3,p{margin:0}h2{font-size:21px;font-weight:600}h3{font-size:15px;font-weight
     return button;
   }
   __name(createButton, "createButton");
-  function createRow(label, control, detail = "") {
+  function createRow(label2, control, detail = "") {
     const row = document.createElement("div");
     row.className = "row";
     const text3 = document.createElement("label");
-    text3.textContent = label;
+    text3.textContent = label2;
     if (detail) {
       const small = document.createElement("span");
       small.className = "detail";
@@ -13478,7 +14520,7 @@ ${row.host}：${circuitPresentation(row)}`;
     if (restricted.length)
       summary += `
 候選限制：${restricted.map((row) => `${row.host}（${row.reasons.map(restrictionLabel).join("、")}）`).join("；")}`;
-    for (const [kind, label] of [
+    for (const [kind, label2] of [
       ["video", "影片"],
       ["audio", "音訊"],
       ["unknown", "尚未分類媒體"]
@@ -13487,13 +14529,13 @@ ${row.host}：${circuitPresentation(row)}`;
       const row = kind === "unknown" ? latest[kind] : transfer?.observed;
       if (!row) {
         if (kind !== "unknown") summary += `
-${label}：${transfer.detail}`;
+${label2}：${transfer.detail}`;
         continue;
       }
       const age = Math.max(0, Math.floor((now - Number(row.observedAt)) / 1e3));
       const outcome = transferLabel(row);
       summary += `
-${label}：送往 ${row.targetHost ?? "未知"} → ${row.responseHost ? `回應來自 ${row.responseHost}` : "尚未取得回應來源"}｜${age} 秒前｜${outcome}${row.status ? `（HTTP ${row.status}）` : ""}
+${label2}：送往 ${row.targetHost ?? "未知"} → ${row.responseHost ? `回應來自 ${row.responseHost}` : "尚未取得回應來源"}｜${age} 秒前｜${outcome}${row.status ? `（HTTP ${row.status}）` : ""}
   腳本在送出前換 CDN：${row.hostChanged === true ? "有" : row.hostChanged === false ? "沒有" : "尚未確認"}｜提供播放器時換 CDN：${row.playurlHostChanged === true ? "有" : row.playurlHostChanged === false ? "沒有" : "尚未確認"}｜這筆請求：${attributionLabel(row.attributionStatus)}`;
       const output = row.playurlOutput;
       if (output)
@@ -13503,7 +14545,7 @@ ${label}：送往 ${row.targetHost ?? "未知"} → ${row.responseHost ? `回應
     summary += `
 目前畫質：${display.format}`;
     const fallback = routes.fallback;
-    for (const [kind, label] of [
+    for (const [kind, label2] of [
       ["video", "影片"],
       ["audio", "音訊"]
     ]) {
@@ -13516,7 +14558,7 @@ ${label}：送往 ${row.targetHost ?? "未知"} → ${row.responseHost ? `回應
       });
       if (row)
         summary += `
-${label}備用路線：${row.plannedHost}｜${stage}` + (row.responseHost ? `｜回應來自 ${row.responseHost}${row.status ? `（HTTP ${row.status}）` : ""}` : "");
+${label2}備用路線：${row.plannedHost}｜${stage}` + (row.responseHost ? `｜回應來自 ${row.responseHost}${row.status ? `（HTTP ${row.status}）` : ""}` : "");
     }
     summary += "\n※ 上述請求與回應由腳本觀察；要確認瀏覽器實際送出的網址，仍須查看 Chrome「網路」面板。";
     return summary;
@@ -13531,12 +14573,12 @@ ${label}備用路線：${row.plannedHost}｜${stage}` + (row.responseHost ? `｜
     return node;
   }
   __name(text2, "text");
-  function metric(label, unit) {
+  function metric(label2, unit) {
     const node = text2("section", "metric");
     const value = text2("strong", "value", "—"), hint = text2("p", "detail");
     const number = text2("div", "number");
     number.append(value, text2("span", "unit", unit));
-    node.append(text2("p", "detail", label), number, hint);
+    node.append(text2("p", "detail", label2), number, hint);
     return { node, value, hint };
   }
   __name(metric, "metric");
@@ -13614,7 +14656,7 @@ ${label}備用路線：${row.plannedHost}｜${stage}` + (row.responseHost ? `｜
       pending = busy;
       for (const button of buttons) button.setAttribute("aria-disabled", String(busy));
     }, "setPending");
-    const resetDetail = "啟用腳本，恢復自動選路、允許原生來源並啟用全部內建 CDN。測速紀錄、黑名單與故障標記將保留。";
+    const resetDetail = "啟用腳本，恢復自動選路、允許原生來源並啟用全部內建 CDN。測速紀錄、黑名單與故障標記將保留。網路環境分組也會恢復啟用。";
     const tools = [
       {
         title: "清除測速紀錄、黑名單與故障標記",
@@ -13690,10 +14732,10 @@ ${label}備用路線：${row.plannedHost}｜${stage}` + (row.responseHost ? `｜
   __name(renderMaintenance, "renderMaintenance");
 
   // src-v2/ui/setting-controls.ts
-  function settingToggle(label, value, update, actions, model, detail = "") {
+  function settingToggle(label2, value, update, actions, model, detail = "") {
     const input = document.createElement("input");
     input.type = "checkbox";
-    input.setAttribute("aria-label", label);
+    input.setAttribute("aria-label", label2);
     let expected = value(model), pending = false;
     input.checked = expected;
     input.addEventListener("change", (event) => {
@@ -13710,7 +14752,7 @@ ${label}備用路線：${row.plannedHost}｜${stage}` + (row.responseHost ? `｜
       });
     });
     return {
-      row: createRow(label, input, detail),
+      row: createRow(label2, input, detail),
       refresh(model2) {
         if (!pending) {
           expected = value(model2);
@@ -13750,6 +14792,14 @@ ${label}備用路線：${row.plannedHost}｜${stage}` + (row.responseHost ? `｜
       initialModel,
       "預設啟用。自動模式可使用 B 站當次授權的來源。嚴格固定時只使用指定節點。"
     );
+    const grouping = settingToggle(
+      "依網路環境分組學習",
+      (m) => m.networkEnabled,
+      (enabled) => commands.setNetworkEnabled(enabled),
+      actions,
+      initialModel,
+      "預設啟用。播放時向 B 站查詢地區與網路業者，本機只保存分組代號與效能紀錄。關閉後停止查詢，使用未分組紀錄。"
+    );
     const list = document.createElement("div");
     list.className = "grid";
     const nodes = TRUSTED_CATALOG.map((host) => {
@@ -13777,6 +14827,7 @@ ${label}備用路線：${row.plannedHost}｜${stage}` + (row.responseHost ? `｜
       status,
       createRow("CDN 選擇方式", mode, "嚴格固定時，節點過慢或斷線也不換站。指定節點受限時會等待。"),
       native.row,
+      grouping.row,
       list
     );
     const refresh = /* @__PURE__ */ __name((model) => {
@@ -13788,6 +14839,7 @@ ${label}備用路線：${row.plannedHost}｜${stage}` + (row.responseHost ? `｜
       measurement.textContent = display.measurement;
       if (!pending) mode.value = model.settings.fixedHost ?? "";
       native.refresh(model);
+      grouping.refresh(model);
       for (const node of nodes) {
         node.toggle.refresh(model);
         const rows = model.restrictions.filter((row) => row.host === node.host);
@@ -13933,12 +14985,12 @@ ${label}備用路線：${row.plannedHost}｜${stage}` + (row.responseHost ? `｜
       nav.className = "tabs";
       nav.setAttribute("aria-label", "控制中心頁面");
       this.#tabs = {};
-      for (const [page, label] of [
+      for (const [page, label2] of [
         ["overview", "總覽"],
         ["cdn", "CDN"],
         ["maintenance", "維護工具"]
       ]) {
-        const tab = createButton(label, () => {
+        const tab = createButton(label2, () => {
           if (this.#open && this.#tabs[page] === tab) this.#navigate(page);
         });
         tab.className = "tab";
@@ -14207,7 +15259,8 @@ ${label}備用路線：${row.plannedHost}｜${stage}` + (row.responseHost ? `｜
     const settings = new SettingsStore(storage, now);
     const restrictions = new RestrictionStore(storage, now);
     const ids = createRuntimeIds();
-    const evidence = new EvidenceStore(storage, now, ids);
+    const network = new NetworkStore(storage, now);
+    const evidence = new EvidenceStore(storage, now, ids, network);
     const session = new SessionStore();
     const vault = new SignedRouteVault();
     const routes = new RouteCoordinator(clock, session, settings, restrictions, evidence, vault, ids);
@@ -14217,15 +15270,23 @@ ${label}備用路線：${row.plannedHost}｜${stage}` + (row.responseHost ? `｜
       ids,
       (host, kind) => evidence.readCurrentControl(host, kind)
     );
-    const content = new PlayurlController(session, vault, routes);
+    const content = new PlayurlController(
+      session,
+      vault,
+      routes,
+      () => measurement.notePlaybackInfo()
+    );
     const playurl = new PlayurlAdapter(content);
     const visibility = new VisibilityAdapter();
     const player = new PlayerAdapter(playurl, {
       scheduler,
       now,
+      onSeekRelease: /* @__PURE__ */ __name((intent) => recovery.offerSeekKick(intent), "onSeekRelease"),
+      captureSeekStart: /* @__PURE__ */ __name(() => recovery.captureSeekStart(), "captureSeekStart"),
       isActuallyVisible: /* @__PURE__ */ __name(() => visibility.isActuallyVisible(), "isActuallyVisible"),
       subscribeControlLoss: /* @__PURE__ */ __name((listener) => visibility.subscribeControlLoss(listener), "subscribeControlLoss")
     });
+    const buffer = new DynamicBufferController(player, (facts) => routes.bufferSupply(facts));
     const recovery = new RecoveryController(
       player,
       now,
@@ -14234,7 +15295,16 @@ ${label}備用路線：${row.plannedHost}｜${stage}` + (row.responseHost ? `｜
         const request = routes.latestRequested("video");
         return () => !!request && routes.recoveryEligible(request) && routes.latestRequested("video")?.representation === request.representation;
       },
-      () => routes.networkProtected("video")
+      () => routes.networkProtected("video"),
+      {
+        scheduler,
+        monotonicNow,
+        captureQuiet: /* @__PURE__ */ __name(() => {
+          const revision2 = network.revision();
+          const quiet = transport.captureSeekQuiet();
+          return quiet ? () => quiet() && revision2 === network.revision() : null;
+        }, "captureQuiet")
+      }
     );
     const nativeFetch = unsafeWindow.fetch.bind(unsafeWindow);
     const measurement = new MeasurementController(
@@ -14249,7 +15319,12 @@ ${label}備用路線：${row.plannedHost}｜${stage}` + (row.responseHost ? `｜
       monotonicNow,
       ids,
       () => player.readStartupSeeking(),
-      () => visibility.isActuallyVisible()
+      () => visibility.isActuallyVisible(),
+      {
+        reader: new ZoneReader(nativeFetch),
+        groups: network,
+        allowed: /* @__PURE__ */ __name(() => settings.networkQueryAllowed(), "allowed")
+      }
     );
     const transport = new TransportAdapter(
       session,
@@ -14294,7 +15369,8 @@ ${label}備用路線：${row.plannedHost}｜${stage}` + (row.responseHost ? `｜
       recovery,
       visibility,
       content,
-      earlyRetry
+      earlyRetry,
+      buffer
     );
     let lifecycle = null;
     const pagePlayinfo = new PagePlayinfoAdapter(
@@ -14315,13 +15391,17 @@ ${label}備用路線：${row.plannedHost}｜${stage}` + (row.responseHost ? `｜
       monotonicNow
     );
     const webRtc = new WebRtcAdapter(settings);
-    const commands = new ControlCommands(settings, restrictions, evidence, meta, routes);
+    const commands = new ControlCommands(settings, restrictions, evidence, meta, routes, {
+      setEnabled: /* @__PURE__ */ __name((enabled) => network.setEnabled(enabled), "setEnabled"),
+      hold: /* @__PURE__ */ __name(() => measurement.holdNetworkQuery(), "hold")
+    });
     const version = GM_info?.script?.version ?? "未知";
     const center = new ControlCenter({
       version,
       commands,
       now,
       model: createControlReadModel({
+        network,
         settings,
         restrictions,
         session,
@@ -14334,11 +15414,22 @@ ${label}備用路線：${row.plannedHost}｜${stage}` + (row.responseHost ? `｜
       })
     });
     const panel = new PlayerPanel(center, settings, session, monitor);
+    const noteConnectivity = /* @__PURE__ */ __name((online) => {
+      routes.noteConnectivity(online);
+      measurement.noteConnectivity(online);
+    }, "noteConnectivity");
     const connection = /* @__PURE__ */ __name((event) => {
-      if (event.isTrusted) routes.noteConnectivity(event.type === "online");
+      if (event.isTrusted) noteConnectivity(event.type === "online");
     }, "connection");
     try {
-      routes.noteConnectivity(typeof navigator === "undefined" || navigator.onLine !== false);
+      network.subscribeRevision(() => {
+        routes.networkChanged();
+        measurement.networkChanged();
+        recovery.cancelSeekKick();
+        buffer.reset();
+      });
+      network.subscribe(() => measurement.networkPreferenceChanged());
+      noteConnectivity(typeof navigator === "undefined" || navigator.onLine !== false);
       window.addEventListener("online", connection);
       window.addEventListener("offline", connection);
       transport.install();
@@ -14359,6 +15450,7 @@ ${label}備用路線：${row.plannedHost}｜${stage}` + (row.responseHost ? `｜
         () => player.reset(),
         () => visibility.dispose(),
         () => evidence.dispose(),
+        () => network.dispose(),
         () => restrictions.dispose(),
         () => settings.dispose()
       ]) {

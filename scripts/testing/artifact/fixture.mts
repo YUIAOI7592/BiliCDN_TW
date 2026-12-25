@@ -219,8 +219,11 @@ class ControlElement extends PageNode {
   }
   focus() {}
 }
+export const zoneUrl = 'https://api.bilibili.com/x/web-interface/zone'
 export class ArtifactPage extends ComparisonPage {
   fetchHandler: ((request: Request) => Promise<Response>) | null = null
+  readonly zoneRequests: Request[] = []
+  zoneHandler: ((request: Request) => Promise<Response>) | null = null
   readonly wire: WireSend[] = []
   manualXhr = false
   nextSendError: Error | null = null
@@ -238,6 +241,14 @@ export class ArtifactPage extends ComparisonPage {
     super(1, ['upos-sz-mirrorcosov.bilivideo.com', 'upos-sz-mirroraliov.bilivideo.com'])
     this.window.XMLHttpRequest = xhrConstructor(this)
     this.window.EventTarget = PageNode
+    this.window.Option = class extends PageNode {
+      value: string
+      constructor(text: string, value: string) {
+        super('OPTION')
+        this.textContent = text
+        this.value = value
+      }
+    }
     this.window.GM_registerMenuCommand = (_name: string, action: () => void) => {
       this.#menu = action
     }
@@ -275,11 +286,15 @@ export class ArtifactPage extends ComparisonPage {
     for (const row of this.#gmListeners.values())
       if (row.key === key) row.notify(key, prior, next, true)
   }
-  openOverview(): string {
+  openCenter(): PageNode {
     assert.ok(this.#menu, 'userscript did not register its control-center menu')
     this.#menu()
     const shadow = this.#shadow
     assert.ok(shadow, 'control center did not mount')
+    return shadow
+  }
+  openOverview(): string {
+    const shadow = this.openCenter()
     const open = shadow
       .querySelectorAll('button')
       .find((node) => node.textContent === '查看詳細狀態')
@@ -293,6 +308,13 @@ export class ArtifactPage extends ComparisonPage {
     return this.openOverview()
   }
   override async fetch(input: string | URL | Request, init?: RequestInit): Promise<Response> {
+    // ComparisonPage classifies every non-website request as a CDN probe.
+    // Keep the exact, non-Range network lookup visible as a separate request.
+    if (input instanceof Request && !init && input.url === zoneUrl && !input.headers.has('range')) {
+      this.zoneRequests.push(input)
+      this.record('dispatch', 'zone', 'other', 'api.bilibili.com', 'platform')
+      return this.zoneHandler ? await this.zoneHandler(input) : new Response(null, { status: 503 })
+    }
     if (this.fetchHandler) return await this.fetchHandler(new Request(input, init))
     return await super.fetch(input, init)
   }

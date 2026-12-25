@@ -78,6 +78,32 @@ export class TransportAdapter {
     this.#hookState = 'installed'
     this.#hookReason = 'fetch-and-xhr-verified'
   }
+  captureSeekQuiet(): (() => boolean) | null {
+    const fetch = this.#fetch,
+      xhr = this.#xhr
+    if (!fetch || !xhr) return null
+    const { generation, epoch } = this.#context.session.get()
+    const quiet = this.#context.mediaActivity.capture(generation, epoch)
+    if (!quiet) return null
+    const current = () => {
+      try {
+        if (!fetch.isInstalled() || !xhr.isInstalled() || this.#context.settings.get().disabled)
+          return false
+        const state = this.#context.session.get()
+        return (
+          !state.disabled &&
+          state.generation === generation &&
+          state.epoch === epoch &&
+          fetch === this.#fetch &&
+          xhr === this.#xhr &&
+          quiet()
+        )
+      } catch {
+        return false
+      }
+    }
+    return current() ? current : null
+  }
   snapshot(): TransportSnapshot {
     let fetchInstalled = false,
       xhrInstalled = false

@@ -13,6 +13,7 @@ import { FakeClock } from '../../support/clock.ts'
 import { testScope } from '../../support/scope.ts'
 import { monitorRoutes, monitorMeasurement } from '../../support/controllers.ts'
 import { deferred } from '../../support/deferred.ts'
+import { readVideoSnapshot } from '../../../src-v2/adapters/player/player-media.ts'
 
 function fixture(t: TestContext) {
   const scope = testScope(t),
@@ -421,6 +422,79 @@ test('BR-01 a time jump without new frames is not playback evidence', (t) => {
   f.ticks(13)
   assert.equal(f.recovery.isRecovering(), false)
 })
+
+// Use the production interval reader, not a precomputed playableBufferSec fixture.
+function trimmedVideo(at: number, rate: number, ranges: [number, number][]) {
+  const video = {
+    currentTime: at,
+    duration: 360,
+    paused: false,
+    seeking: false,
+    ended: false,
+    readyState: ranges.length ? 4 : 2,
+    playbackRate: rate,
+    videoWidth: 1920,
+    videoHeight: 1080,
+    getVideoPlaybackQuality: () => ({ totalVideoFrames: Math.floor(at * 30) }),
+    buffered: {
+      length: ranges.length,
+      start: (i: number) => ranges[i]![0],
+      end: (i: number) => ranges[i]![1],
+    },
+  }
+  return readVideoSnapshot(video as unknown as HTMLVideoElement, null)
+}
+
+for (const rate of [1, 2]) {
+  test(`V240 trim ${rate}x: only the current range supplies playable time`, (t) => {
+    const f = fixture(t)
+    f.monitor.reset()
+    f.set(trimmedVideo(10 - rate, rate, [[0, 80]]))
+    f.ticks(1)
+    f.set(trimmedVideo(10, rate, [[0, 45]]))
+    f.ticks(1)
+    const snapshot = f.monitor.snapshot()
+    assert.equal(snapshot.video.bufferAheadSec, 35)
+    assert.equal(snapshot.video.playableBufferSec, 35 / rate)
+    assert.equal(snapshot.progressObservation, 'progress')
+    assert.notEqual(snapshot.watchdog, 'seek-grace')
+    for (const ranges of [
+      [[0, 12]],
+      [
+        [0, 12],
+        [45, 80],
+      ],
+    ] as [number, number][][]) {
+      f.set(trimmedVideo(10, rate, ranges))
+      f.monitor.tick()
+      assert.equal(f.monitor.snapshot().video.playableBufferSec, 2 / rate)
+    }
+    assert.deepEqual(f.effects, { fallbacks: 0, reloads: 0, seeks: [], rates: [], plays: 0 })
+  })
+
+  test(`V240 trim ${rate}x: empty ranges distinguish progress from a sustained stall`, (t) => {
+    const f = fixture(t)
+    f.monitor.reset()
+    f.set(trimmedVideo(10 - rate, rate, [[0, 80]]))
+    f.ticks(1)
+    for (let i = 0; i < 12; i++) {
+      f.set(trimmedVideo(10 + i * rate, rate, []))
+      f.ticks(1)
+      assert.equal(f.monitor.snapshot().video.playableBufferSec, 0)
+      assert.equal(f.monitor.snapshot().progressObservation, 'progress')
+      assert.equal(f.monitor.snapshot().stall, null)
+    }
+    assert.equal(f.effects.fallbacks, 0)
+    assert.equal(f.effects.reloads, 0)
+    f.ticks(3)
+    assert.equal(f.monitor.snapshot().progressObservation, 'stalled')
+    assert.ok(f.monitor.snapshot().stall)
+    f.controls({ seekRevision: 1, userRevision: 1, dragging: true })
+    f.ticks(1)
+    assert.equal(f.monitor.snapshot().stall, null)
+    assert.equal(f.monitor.snapshot().stableProgressTicks, 0)
+  })
+}
 
 test('BR-01 control: short seek preserves its target without reload', (t) => {
   const f = fixture(t)

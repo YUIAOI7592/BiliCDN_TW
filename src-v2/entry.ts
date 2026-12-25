@@ -1,5 +1,8 @@
 import { createControlReadModel } from './ui/control-read-model.ts'
 import { RangeProbeAdapter } from './adapters/transport/range-probe.ts'
+import { ZoneReader } from './adapters/network-zone.ts'
+import { NetworkStore } from './state/network-store.ts'
+import { DynamicBufferController } from './application/playback/dynamic-buffer-controller.ts'
 import { PlayurlController } from './application/playurl/playurl-controller.ts'
 import { RuntimeController } from './application/runtime-controller.ts'
 import { EarlyRetryController } from './application/routing/early-retry-controller.ts'
@@ -42,23 +45,29 @@ export const start = (): void => {
   const settings = new SettingsStore(storage, now)
   const restrictions = new RestrictionStore(storage, now)
   const ids = createRuntimeIds()
-  const evidence = new EvidenceStore(storage, now, ids)
+  const network = new NetworkStore(storage, now)
+  const evidence = new EvidenceStore(storage, now, ids, network)
   const session = new SessionStore()
   const vault = new SignedRouteVault()
   const routes = new RouteCoordinator(clock, session, settings, restrictions, evidence, vault, ids)
   const meta = new MeasurementMetaStore(storage, now, ids, (host, kind) =>
     evidence.readCurrentControl(host, kind),
   )
-  const content = new PlayurlController(session, vault, routes)
+  const content: PlayurlController = new PlayurlController(session, vault, routes, () =>
+    measurement.notePlaybackInfo(),
+  )
   const playurl = new PlayurlAdapter(content)
   const visibility = new VisibilityAdapter()
-  const player = new PlayerAdapter(playurl, {
+  const player: PlayerAdapter = new PlayerAdapter(playurl, {
     scheduler,
     now,
+    onSeekRelease: (intent) => recovery.offerSeekKick(intent),
+    captureSeekStart: () => recovery.captureSeekStart(),
     isActuallyVisible: () => visibility.isActuallyVisible(),
     subscribeControlLoss: (listener) => visibility.subscribeControlLoss(listener),
   })
-  const recovery = new RecoveryController(
+  const buffer = new DynamicBufferController(player, (facts) => routes.bufferSupply(facts))
+  const recovery: RecoveryController = new RecoveryController(
     player,
     now,
     () => !settings.get().disabled && visibility.isActuallyVisible(),
@@ -70,6 +79,15 @@ export const start = (): void => {
         routes.latestRequested('video')?.representation === request.representation
     },
     () => routes.networkProtected('video'),
+    {
+      scheduler,
+      monotonicNow,
+      captureQuiet: () => {
+        const revision = network.revision()
+        const quiet = transport.captureSeekQuiet()
+        return quiet ? () => quiet() && revision === network.revision() : null
+      },
+    },
   )
   const nativeFetch = unsafeWindow.fetch.bind(unsafeWindow)
   const measurement = new MeasurementController(
@@ -85,6 +103,11 @@ export const start = (): void => {
     ids,
     () => player.readStartupSeeking(),
     () => visibility.isActuallyVisible(),
+    {
+      reader: new ZoneReader(nativeFetch),
+      groups: network,
+      allowed: () => settings.networkQueryAllowed(),
+    },
   )
   const transport = new TransportAdapter(
     session,
@@ -130,6 +153,7 @@ export const start = (): void => {
     visibility,
     content,
     earlyRetry,
+    buffer,
   )
   let lifecycle: LifecycleController | null = null
   const pagePlayinfo = new PagePlayinfoAdapter(
@@ -150,13 +174,17 @@ export const start = (): void => {
     monotonicNow,
   )
   const webRtc = new WebRtcAdapter(settings)
-  const commands = new ControlCommands(settings, restrictions, evidence, meta, routes)
+  const commands = new ControlCommands(settings, restrictions, evidence, meta, routes, {
+    setEnabled: (enabled) => network.setEnabled(enabled),
+    hold: () => measurement.holdNetworkQuery(),
+  })
   const version = GM_info?.script?.version ?? '未知'
   const center = new ControlCenter({
     version,
     commands,
     now,
     model: createControlReadModel({
+      network,
       settings,
       restrictions,
       session,
@@ -170,11 +198,22 @@ export const start = (): void => {
   })
   const panel = new PlayerPanel(center, settings, session, monitor)
 
+  const noteConnectivity = (online: boolean): void => {
+    routes.noteConnectivity(online)
+    measurement.noteConnectivity(online)
+  }
   const connection = (event: Event): void => {
-    if (event.isTrusted) routes.noteConnectivity(event.type === 'online')
+    if (event.isTrusted) noteConnectivity(event.type === 'online')
   }
   try {
-    routes.noteConnectivity(typeof navigator === 'undefined' || navigator.onLine !== false)
+    network.subscribeRevision(() => {
+      routes.networkChanged()
+      measurement.networkChanged()
+      recovery.cancelSeekKick()
+      buffer.reset()
+    })
+    network.subscribe(() => measurement.networkPreferenceChanged())
+    noteConnectivity(typeof navigator === 'undefined' || navigator.onLine !== false)
     window.addEventListener('online', connection)
     window.addEventListener('offline', connection)
     transport.install()
@@ -196,6 +235,7 @@ export const start = (): void => {
       () => player.reset(),
       () => visibility.dispose(),
       () => evidence.dispose(),
+      () => network.dispose(),
       () => restrictions.dispose(),
       () => settings.dispose(),
     ]) {

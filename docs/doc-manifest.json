@@ -2957,9 +2957,9 @@
         "verification"
       ],
       "versions": [
-        "v2.3.4"
+        "v2.4.0"
       ],
-      "date": "2026-12-13",
+      "date": "2026-12-25",
       "requiredAnchors": [
         "驗收結論",
         "v2216-r1-載入身分與選路提交接線2026-11-09",
@@ -4539,7 +4539,7 @@
       "requiredAnchors": []
     },
     {
-      "path": "Release/v2.3.4/CHANGELOG_v2.3.4.md",
+      "path": "archive/retired/releases/Release/v2.3.4/CHANGELOG_v2.3.4.md",
       "kind": "immutable",
       "topics": [
         "history"
@@ -4551,7 +4551,7 @@
       "requiredAnchors": []
     },
     {
-      "path": "Release/v2.3.4/TEST_REPORT_v2.3.4.md",
+      "path": "archive/retired/releases/Release/v2.3.4/TEST_REPORT_v2.3.4.md",
       "kind": "immutable",
       "topics": [
         "history"
@@ -4560,6 +4560,30 @@
         "v2.3.4"
       ],
       "date": "2026-12-13",
+      "requiredAnchors": []
+    },
+    {
+      "path": "Release/v2.4.0/CHANGELOG_v2.4.0.md",
+      "kind": "immutable",
+      "topics": [
+        "history"
+      ],
+      "versions": [
+        "v2.4.0"
+      ],
+      "date": "2026-12-25",
+      "requiredAnchors": []
+    },
+    {
+      "path": "Release/v2.4.0/TEST_REPORT_v2.4.0.md",
+      "kind": "immutable",
+      "topics": [
+        "history"
+      ],
+      "versions": [
+        "v2.4.0"
+      ],
+      "date": "2026-12-25",
       "requiredAnchors": []
     }
   ],
@@ -9437,38 +9461,73 @@
       "mode": "exact"
     },
     {
-      "path": "Release/v2.3.4/BUILD_MANIFEST_v2.3.4.json",
+      "path": "archive/retired/releases/Release/v2.3.4/BUILD_MANIFEST_v2.3.4.json",
       "encoding": "raw",
       "bytes": 14771,
       "sha256": "cbece968b73a969dca0b702432628006884ef75c362e1c751b9845383d458dda",
       "mode": "exact"
     },
     {
-      "path": "Release/v2.3.4/BiliCDN_TW.user.js",
+      "path": "archive/retired/releases/Release/v2.3.4/BiliCDN_TW.user.js",
       "encoding": "raw",
       "bytes": 651635,
       "sha256": "40062cfb1629de6d8591894edc6ca9f64d88d3282cefef6a18ff8a4ebcacefec",
       "mode": "exact"
     },
     {
-      "path": "Release/v2.3.4/CHANGELOG_v2.3.4.md",
+      "path": "archive/retired/releases/Release/v2.3.4/CHANGELOG_v2.3.4.md",
       "encoding": "raw",
       "bytes": 84074,
       "sha256": "016a0c6ae0884ad2bd68b32d6be8e2449b5f082cd421f96242bc21c34243021a",
       "mode": "exact"
     },
     {
-      "path": "Release/v2.3.4/SHA256SUMS_v2.3.4.txt",
+      "path": "archive/retired/releases/Release/v2.3.4/SHA256SUMS_v2.3.4.txt",
       "encoding": "raw",
       "bytes": 412,
       "sha256": "79638ca4c675340396749296253ccaf9c4ecd736ae690077e3f07e6863e20dfa",
       "mode": "exact"
     },
     {
-      "path": "Release/v2.3.4/TEST_REPORT_v2.3.4.md",
+      "path": "archive/retired/releases/Release/v2.3.4/TEST_REPORT_v2.3.4.md",
       "encoding": "raw",
       "bytes": 19559,
       "sha256": "c0e1606be8a45e42c7a76a617a4c54a2060ccee442a834d97a128aba529f010d",
+      "mode": "exact"
+    },
+    {
+      "path": "Release/v2.4.0/BUILD_MANIFEST_v2.4.0.json",
+      "encoding": "raw",
+      "bytes": 15714,
+      "sha256": "e03c3ecad66a17b2ab78374310cc9d64f5d480d705d767976b82f845eb0f94ec",
+      "mode": "exact"
+    },
+    {
+      "path": "Release/v2.4.0/BiliCDN_TW.user.js",
+      "encoding": "raw",
+      "bytes": 699771,
+      "sha256": "ee51b4404ff8dfd48e0b084655b6c83c2337ceb0bfda0363919801c40e646a1a",
+      "mode": "exact"
+    },
+    {
+      "path": "Release/v2.4.0/CHANGELOG_v2.4.0.md",
+      "encoding": "raw",
+      "bytes": 84969,
+      "sha256": "6c26b6c9732f006de87a190ba32eaa232b505ab9de68e9d71d7799e3cdb65f65",
+      "mode": "exact"
+    },
+    {
+      "path": "Release/v2.4.0/SHA256SUMS_v2.4.0.txt",
+      "encoding": "raw",
+      "bytes": 412,
+      "sha256": "5c4b876d0dbbd2cd46ac353f4e9a4b24462476ba351d828568791ab14a188124",
+      "mode": "exact"
+    },
+    {
+      "path": "Release/v2.4.0/TEST_REPORT_v2.4.0.md",
+      "encoding": "raw",
+      "bytes": 19986,
+      "sha256": "061bf7283a9628d3e435ccf1e34cbb7e6c499915befce6ab20a46fa2427cc72c",
       "mode": "exact"
     }
   ],

@@ -13,6 +13,9 @@ import {
   type StallRecoveryIntent,
   type RecoverySnapshot,
   type RecoverySource,
+  type SeekKickIntent,
+  type SeekKickWindow,
+  type SeekKickEnvironment,
 } from './recovery-contracts.ts'
 import {
   advanceRestore,
@@ -59,6 +62,7 @@ interface RestoreProgressObservation {
 }
 
 export class RecoveryController implements RecoveryPort {
+  #kick: { cancel?: () => void } | null = null
   #pauseAt = 0
   #hadHealthy = false
   #lastHealthyTime = 0
@@ -87,7 +91,80 @@ export class RecoveryController implements RecoveryPort {
     private readonly isActive: () => boolean = () => true,
     private readonly captureEligibility: () => () => boolean = () => () => true,
     private readonly networkProtected: () => boolean = () => false,
+    private readonly seek?: SeekKickEnvironment,
   ) {}
+
+  cancelSeekKick(): void {
+    const pending = this.#kick
+    this.#kick = null
+    pending?.cancel?.()
+  }
+
+  captureSeekStart(): SeekKickWindow | null {
+    const seek = this.seek
+    if (!seek || this.#token) return null
+    try {
+      const at = seek.monotonicNow()
+      const quiet = seek.captureQuiet()
+      if (
+        at === null ||
+        !Number.isFinite(at) ||
+        at < 0 ||
+        !quiet ||
+        !this.isActive() ||
+        this.networkProtected() ||
+        this.#token
+      )
+        return null
+      return { at, quiet }
+    } catch {
+      return null
+    }
+  }
+
+  offerSeekKick(intent: SeekKickIntent | null): void {
+    this.cancelSeekKick()
+    const seek = this.seek
+    if (!intent || !seek || this.#token) return
+    const owner: { cancel?: () => void } = {}
+    this.#kick = owner
+    try {
+      const { at: start, quiet } = intent.window
+      const eligible = this.captureEligibility()
+      const active = () =>
+        this.#kick === owner &&
+        !this.#token &&
+        this.isActive() &&
+        !this.networkProtected() &&
+        eligible() &&
+        quiet() &&
+        this.#kick === owner &&
+        !this.#token
+      if (!active() || !intent.current() || !active()) return
+      const check = (): void => {
+        try {
+          // v1.5.1 uses observed segment activity after seeking, not a private SDK queue.
+          const permit = () => {
+            const now = seek.monotonicNow()
+            return now !== null && now - start >= 100 && now - start < 200 && active()
+          }
+          if (permit() && intent.current()) intent.wake(permit)
+        } catch {
+          // No fallback action on unknown ownership or an unavailable SDK.
+        } finally {
+          if (this.#kick === owner) this.#kick = null
+        }
+      }
+      const now = seek.monotonicNow()
+      if (now === null || !Number.isFinite(now) || now < start || now - start >= 100) return
+      owner.cancel = seek.scheduler.timeout(check, Math.ceil(100 - (now - start)))
+      if (this.#kick !== owner) owner.cancel()
+    } catch {
+      // The site owns normal seeking when a precondition cannot be read.
+    } finally {
+      if (this.#kick === owner && !owner.cancel) this.#kick = null
+    }
+  }
   snapshot(): RecoverySnapshot {
     const restoration = this.#restoration()
     const token = this.#token
@@ -149,6 +226,7 @@ export class RecoveryController implements RecoveryPort {
   }
 
   reset(): void {
+    this.cancelSeekKick()
     if (this.#token) this.#finish('failed', 'lifecycle-ended')
     this.#lifecycleSerial++
     this.#lastFrames = null
@@ -573,6 +651,7 @@ export class RecoveryController implements RecoveryPort {
     )
       return
     this.#failedRestore = null
+    this.cancelSeekKick()
     this.#token = {
       positionCapture,
       source,

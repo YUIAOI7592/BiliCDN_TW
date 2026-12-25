@@ -14,9 +14,9 @@ export class PlayerInputBindings {
   own(stop: () => void): void {
     this.#stops.push(stop)
   }
-  playback(video: HTMLVideoElement, invalidate: () => void): void {
-    for (const type of ['pause', 'play', 'ratechange', 'seeking', 'emptied', 'ended'])
-      this.listen(video, type, () => invalidate())
+  playback(video: HTMLVideoElement, invalidate: EventListener): void {
+    for (const type of ['pause', 'play', 'ratechange', 'emptied', 'ended'])
+      this.listen(video, type, invalidate)
   }
   pointerRelease(release: EventListener): void {
     for (const type of ['pointerup', 'pointercancel', 'lostpointercapture'])
@@ -50,12 +50,17 @@ export function isEditableTarget(target: EventTarget): boolean {
   )
 }
 
-export function progressPointerId(event: Event, region: Element | null): number | null {
+const progressSelector =
+  '.bpx-player-progress-wrap, .bpx-player-progress, .bilibili-player-video-progress'
+
+export function progressPointerId(
+  event: Event,
+  region: Element | null,
+  strict = false,
+): number | null {
   const hit =
     event.target instanceof Element
-      ? event.target.closest(
-          '.bpx-player-progress-wrap, .bpx-player-progress, .bilibili-player-video-progress, [role="slider"]',
-        )
+      ? event.target.closest(strict ? progressSelector : progressSelector + ', [role="slider"]')
       : null
   if (
     !hit ||

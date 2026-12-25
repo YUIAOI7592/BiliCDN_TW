@@ -10,6 +10,10 @@ SHA-256 清單為 [baseline/SHA256SUMS.txt](../baseline/SHA256SUMS.txt)，內容
 
 ## 與 v2 的關係
 
+### v1.5.1 與 v2.4.0
+
+v2.4.0 參考[原作者 v1.5.1 的拖曳機制](https://github.com/jiyunshi/Bilibili-CDN-TW/blob/de3362760c18353bae5ee8dd8ea366a5f1a28cbc/bilibili-cdn-tw.user.js#L879-L918)。從可信的原生尋位開始計時，經過 100 毫秒仍在尋位且未觀察到分段請求時，最多補發一次事件。v2 在既有播放器、恢復和傳輸模組內實作，另核對進度條放開、倍速、目標及 Fetch／XHR 狀態，詳見[架構指南](ARCHITECTURE.md)。既有上游原件保持不變。
+
 ### 後續上游保存
 
 [原作者 v1.4.1 原件](../baseline/BiliCDN_TW_1.4.1.original.user.js) 固定於提交 `b32f949d216dc92cd1efa0b0d023f650b126fcb8`，保存日期 2026-10-29。完整來源、下載核對與比較身分見 [provenance](../baseline/BiliCDN_TW_1.4.1.provenance.json)，原始位元組校驗見 [獨立 SHA-256 清單](../baseline/BiliCDN_TW_1.4.1.SHA256SUMS.txt)。它是後續調查原件，不替換 v1.3.4 來源歸屬基準，也不匯入正式建置／測試。

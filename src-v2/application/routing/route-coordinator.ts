@@ -1,4 +1,5 @@
 import { RetryEvidence } from './retry-evidence.ts'
+import type { BufferSupply } from '../../domain/dynamic-buffer.ts'
 import { ConnectionRecovery } from './connection-recovery.ts'
 import {
   correlatedFailure,
@@ -141,6 +142,7 @@ export class RouteCoordinator implements RouteCoordinatorPort {
   #routeSerial = 0
   #planRevisions = new Map<RepresentationId, number>()
   #measurementIds = new WeakMap<object, string>()
+  #networkWork: WeakSet<object> | null = null
   #serial = 0
   #recoverySerial = 0
   #decisionPolicies = new Map<DecisionId, number>()
@@ -187,10 +189,13 @@ export class RouteCoordinator implements RouteCoordinatorPort {
   >()
   #rangeParents = new WeakMap<RequestContext, RequestContext>()
   #slow = new SlowTransfers()
+  #supplyOwners = new WeakSet<RequestContext>()
+  #supply: { id: string; tick: number; mbps: number }[] = []
   #acceptedVideo: RequestContext | undefined
   #moves = new Map<DecisionId, CapacityProposal>()
 
   #resetCapacity(): void {
+    this.#resetSupply()
     this.#slow.reset()
     this.#moves.clear()
     this.#acceptedVideo = undefined
@@ -209,6 +214,20 @@ export class RouteCoordinator implements RouteCoordinatorPort {
   subscribe(listener: (event: DomainEvent) => void): () => void {
     this.#listeners.add(listener)
     return () => this.#listeners.delete(listener)
+  }
+
+  networkChanged(): void {
+    this.#networkWork = new WeakSet()
+    this.#challengeProposals = new WeakMap()
+    this.#slow.networkChanged()
+    this.#resetSupply()
+    this.#retryEvidence.reset()
+    this.#retryPermits.clear()
+    this.#lastVideoEvidence = null
+  }
+
+  #sameNetwork(work: object): boolean {
+    return !this.#networkWork || this.#networkWork.has(work)
   }
 
   resetEpoch(): void {
@@ -402,6 +421,7 @@ export class RouteCoordinator implements RouteCoordinatorPort {
       return
     const previous = this.#acceptedVideo
     this.#acceptedVideo = owner
+    this.#supplyOwners.add(owner)
     this.#mediaRanges.video.accepted(owner, identity, !!move && move.rangeReturn)
     this.#slow.started(owner, previous)
     if (
@@ -521,6 +541,16 @@ export class RouteCoordinator implements RouteCoordinatorPort {
       return
     const current = this.#requested.get(stamped.kind ?? 'unknown')
     if ((current?.dispatchSequence ?? -1) > stamped.dispatchSequence!) return
+    this.#networkWork?.add(stamped)
+    if (
+      stamped.kind &&
+      (!current ||
+        current.representation !== stamped.representation ||
+        current.authorityRevision !== stamped.authorityRevision ||
+        current.targetHost !== stamped.targetHost ||
+        current.timingBasis !== stamped.timingBasis)
+    )
+      this.#resetSupply()
     this.#ownership.started(stamped)
     if (request.kind && !this.#firstMediaAt) this.#firstMediaAt = request.startedAt
     if (request.kind === 'video' && !this.#firstVideoAt) this.#firstVideoAt = request.startedAt
@@ -666,6 +696,7 @@ export class RouteCoordinator implements RouteCoordinatorPort {
             owned.routeRevision === this.#planRevisions.get(request.representation!))))
     return (
       currentOwner &&
+      this.#sameNetwork(owned ?? request) &&
       !this.networkProtected('video') &&
       !settings.disabled &&
       !state.disabled &&
@@ -854,6 +885,7 @@ export class RouteCoordinator implements RouteCoordinatorPort {
         this.#planRevisions.get(request.representation!)!,
       )!
       this.#requested.set('video', committed)
+      if (this.#sameNetwork(accepted)) this.#networkWork?.add(committed)
       if (this.#acceptedVideo === accepted) {
         // Committing replaces the stamped owner of the same native send.
         this.#acceptedVideo = committed
@@ -886,6 +918,7 @@ export class RouteCoordinator implements RouteCoordinatorPort {
   observePlaybackRate(rate: number): void {
     const next = Number.isFinite(rate) && rate > 0 ? rate : 2
     if (next !== this.#effectiveRate) {
+      this.#resetSupply()
       this.#slow.invalidate()
       this.#circuits.invalidate('rate-changed')
     }
@@ -1027,6 +1060,7 @@ export class RouteCoordinator implements RouteCoordinatorPort {
     )
       this.#playbackRevision = revision
     if (!facts) {
+      this.#resetSupply()
       this.#slow.invalidate()
       this.#circuits.playbackActive(false)
       return
@@ -1082,6 +1116,7 @@ export class RouteCoordinator implements RouteCoordinatorPort {
       bufferAheadSec: facts.bufferAheadSec,
       playbackRevision: facts.playbackRevision,
     })
+    if (this.#playbackRevision !== facts.playbackRevision) this.#resetSupply()
     this.#playbackRevision = facts.playbackRevision
     this.#slow.playback(this.#playbackFacts)
   }
@@ -1218,6 +1253,7 @@ export class RouteCoordinator implements RouteCoordinatorPort {
       (!this.isCatalogOnly() || candidate.type === 'catalog-generated') &&
       !this.#hardRestriction(candidate.host, candidate.context.kind) &&
       !this.vault.isInvalid(candidate.context.representation, candidate.host) &&
+      this.#sameNetwork(candidate) &&
       this.#policyRevision === revision
     )
   }
@@ -1376,7 +1412,11 @@ export class RouteCoordinator implements RouteCoordinatorPort {
     if (this.isCatalogOnly() && candidate.type !== 'catalog-generated') return
     const context = candidate.context
     const valid = (): boolean =>
-      this.#measurementCurrent(context, workCurrent, () => candidate.type === 'catalog-generated')
+      this.#measurementCurrent(
+        context,
+        workCurrent,
+        () => candidate.type === 'catalog-generated',
+      ) && this.#sameNetwork(candidate)
     if (!valid()) return
     await this.evidence.record(
       candidate.host,
@@ -2311,7 +2351,7 @@ export class RouteCoordinator implements RouteCoordinatorPort {
       context,
       streamKey: proposal.streamKey,
       sourceHost: parseMediaUrl(proof.root)?.host ?? null,
-      isCurrent: () => this.#challengeCurrent(proposal, proof),
+      isCurrent: () => this.#challengeCurrent(proposal, proof) && this.#sameNetwork(applied),
     })
     this.#measurementId(applied, 'challenge')
     return applied.isCurrent() ? applied : null
@@ -2337,7 +2377,7 @@ export class RouteCoordinator implements RouteCoordinatorPort {
         context,
         workCurrent,
         () => applied.decision.routeType === 'catalog-generated',
-      )
+      ) && this.#sameNetwork(applied)
     if (!valid()) return false
     if (failureKind === 'native-invalid' && applied.decision.routeType === 'native-signed') {
       this.vault.invalidate(context.representation, applied.decision.host)
@@ -2367,7 +2407,7 @@ export class RouteCoordinator implements RouteCoordinatorPort {
       valid,
     )
     if (saved.status === 'unconfirmed') throw saved.error ?? Error('Evidence write unconfirmed')
-    if (saved.status !== 'committed') return false
+    if (saved.status !== 'committed' || !this.#sameNetwork(applied)) return false
     const started = measurement?.startedTick
     if (
       context.kind === 'video' &&
@@ -2662,13 +2702,15 @@ export class RouteCoordinator implements RouteCoordinatorPort {
     let confirmed = true
     try {
       const valid = (): boolean =>
+        this.#sameNetwork(receipt) &&
         observation.generation === this.session.get().generation &&
         observation.epoch === this.session.get().epoch &&
         !this.session.get().disabled &&
         (observation.request?.authorityRevision == null ||
           !observation.representation ||
           this.vault.identity(observation.representation)?.authorityRevision ===
-            observation.request.authorityRevision)
+            observation.request.authorityRevision) &&
+        this.#sameNetwork(receipt)
       const catalogObserved = (): boolean =>
         catalogObservationAllowed(this.isCatalogOnly(), observation)
       const controlsCurrent = (): boolean =>
@@ -3344,6 +3386,79 @@ export class RouteCoordinator implements RouteCoordinatorPort {
     })
   }
 
+  #resetSupply(): void {
+    this.#supplyOwners = new WeakSet()
+    this.#supply = []
+  }
+
+  bufferSupply(facts: RoutePlaybackFacts): BufferSupply | null {
+    const video = this.#requested.get('video'),
+      audio = this.#requested.get('audio')
+    const playback = this.#playbackFacts,
+      samples = this.#supply
+    if (
+      !video?.representation ||
+      !audio?.representation ||
+      !playback ||
+      samples.length < 3 ||
+      video.representation !== facts.representation ||
+      video.selectionRevision !== facts.selectionRevision ||
+      video.authorityRevision !== facts.authorityRevision ||
+      video.routePolicyRevision !== facts.routePolicyRevision ||
+      video.generation !== facts.generation ||
+      video.epoch !== facts.epoch ||
+      playback.sampledTick !== facts.sampledTick ||
+      playback.playbackRevision !== facts.playbackRevision ||
+      playback.playbackRate !== facts.playbackRate
+    )
+      return null
+    const rep = video.representation,
+      track = audio.representation
+    const videoBps = this.vault.groupSummary(rep)?.bandwidth
+    const audioBps = this.vault.groupSummary(track)?.bandwidth
+    if (
+      !videoBps ||
+      !audioBps ||
+      videoBps <= 0 ||
+      audioBps <= 0 ||
+      !Number.isFinite(videoBps + audioBps)
+    )
+      return null
+    const tick = this.#circuitTick()
+    if (tick === null) return null
+    const fresh = samples.filter((row) => row.tick <= tick && tick - row.tick <= 60_000)
+    if (fresh.length < 3) return null
+    const current = () => {
+      if (
+        !this.#slowOwnerCurrent(rep, video.targetHost, 'record') ||
+        !this.#circuitOwnerCurrent(audio) ||
+        this.networkProtected('audio') ||
+        this.vault.groupSummary(rep)?.bandwidth !== videoBps ||
+        this.vault.groupSummary(track)?.bandwidth !== audioBps
+      )
+        return false
+      const now = this.#circuitTick()
+      return (
+        now !== null &&
+        now >= tick &&
+        now - fresh[0]!.tick <= 60_000 &&
+        this.#sameNetwork(video) &&
+        this.#sameNetwork(audio) &&
+        this.#requested.get('video') === video &&
+        this.#requested.get('audio') === audio &&
+        this.#playbackFacts === playback &&
+        this.#supply === samples
+      )
+    }
+    return current()
+      ? Object.freeze({
+          bitrateBps: videoBps + audioBps,
+          samplesMbps: Object.freeze(fresh.map((row) => row.mbps)),
+          current,
+        })
+      : null
+  }
+
   #recordSlowTransfer(
     observation: TransportObservation,
     sample: EvidenceSample,
@@ -3367,8 +3482,27 @@ export class RouteCoordinator implements RouteCoordinatorPort {
     if (
       this.#acceptedVideo?.routeRevision === request.routeRevision &&
       this.#acceptedVideo?.decisionId === request.decisionId
-    )
+    ) {
       this.#slow.record(request, sample.throughputMbps / demand.requiredMbps, terminalTick)
+      if (
+        this.#supplyOwners.delete(request) &&
+        request.attributionStatus === 'matched' &&
+        observation.speedEligible === true &&
+        observation.timingBasis === request.timingBasis &&
+        (request.timingBasis === 'fetch-consumer' ||
+          (request.timingBasis === 'xhr-terminal' &&
+            observation.trustedTerminal &&
+            observation.circuitVerified)) &&
+        !this.#supply.some((row) => row.id === request.requestId)
+      ) {
+        this.#supply = [
+          ...this.#supply,
+          { id: request.requestId, tick: terminalTick, mbps: sample.throughputMbps },
+        ]
+          .sort((a, b) => a.tick - b.tick)
+          .slice(-6)
+      }
+    }
   }
 
   #slowOwnerCurrent(
@@ -4016,6 +4150,7 @@ export class RouteCoordinator implements RouteCoordinatorPort {
   #measurementId(work: object, kind: 'startup' | 'challenge'): string {
     let id = this.#measurementIds.get(work)
     if (!id) {
+      this.#networkWork?.add(work)
       id = this.ids.next(kind)
       this.#measurementIds.set(work, id)
     }

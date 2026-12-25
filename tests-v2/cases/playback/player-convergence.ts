@@ -409,7 +409,6 @@ test('player convergence: bindings, SDK reads, exact results and reverse cleanup
     'add:video:pause',
     'add:video:play',
     'add:video:ratechange',
-    'add:video:seeking',
     'add:video:emptied',
     'add:video:ended',
     'add:document:pointerdown',
@@ -420,6 +419,7 @@ test('player convergence: bindings, SDK reads, exact results and reverse cleanup
     'subscribe:loss',
     'add:document:keydown',
     'add:document:keyup',
+    // The media handler now invalidates playback and records the same native seek.
     'add:video:seeking',
     'add:video:seeked',
     'read:seek',
@@ -458,7 +458,6 @@ test('player convergence: bindings, SDK reads, exact results and reverse cleanup
     'remove:document:pointerdown',
     'remove:video:ended',
     'remove:video:emptied',
-    'remove:video:seeking',
     'remove:video:ratechange',
     'remove:video:play',
     'remove:video:pause',

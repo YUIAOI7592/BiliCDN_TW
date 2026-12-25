@@ -1,4 +1,5 @@
 import { storedHost } from './stored-host.ts'
+import { networkHost, type NetworkStore } from './network-store.ts'
 import { lastNetworkFailure } from '../domain/connection-policy.ts'
 import {
   addEvidenceSample,
@@ -141,6 +142,7 @@ export class EvidenceStore implements EvidencePort, CurrentCircuitControlReader 
     private readonly storage: StoragePort,
     private readonly now: () => number,
     private readonly ids?: RuntimeIdPort,
+    private readonly network?: NetworkStore,
   ) {
     this.#payload = parsePayload(null, now())
     this.#refresh()
@@ -174,7 +176,7 @@ export class EvidenceStore implements EvidencePort, CurrentCircuitControlReader 
   }
 
   control(host: string, kind: MediaKind) {
-    const row = this.get(host, kind),
+    const row = this.#payload.records[recordKey(host, kind)],
       control = row?.circuitControl
     return {
       level: row?.circuitLevel ?? 0,
@@ -255,11 +257,14 @@ export class EvidenceStore implements EvidencePort, CurrentCircuitControlReader 
   }
 
   get(host: string, kind: MediaKind): RouteEvidence | null {
-    return this.#payload.records[recordKey(host, kind)] ?? null
+    const row = this.#payload.records[recordKey(host, kind)]
+    return row ? (this.network?.project(row) ?? row) : null
   }
   list(kind?: MediaKind): readonly RouteEvidence[] {
     return Object.freeze(
-      Object.values(this.#payload.records).filter((row) => !kind || row.kind === kind),
+      Object.values(this.#payload.records)
+        .filter((row) => !kind || row.kind === kind)
+        .map((row) => this.network?.project(row) ?? row),
     )
   }
 
@@ -291,19 +296,37 @@ export class EvidenceStore implements EvidencePort, CurrentCircuitControlReader 
     }
     if (operations.size >= MAX_VIDEO_HOSTS + MAX_AUDIO_HOSTS)
       return this.#result('invalid', host, kind)
+    const network = this.network,
+      revision = network?.revision()
+    const current = () =>
+      valid() && (sample.outcome === 'failure' || network?.revision() === revision)
     // Register before invoking storage: native callbacks/storage doubles can synchronously reenter.
     const pending = Promise.resolve()
       .then(() =>
-        this.storage.withLock('routeEvidence', () => {
+        this.storage.withLock('routeEvidence', (lock) => {
           const latest = this.#refresh()
           if (!latest) return this.#result('unconfirmed', host, kind)
-          if (!valid()) return this.#result('invalid', host, kind)
+          const grouped = network && network.grouped()
+          if (grouped && !networkHost(host)) return this.#result('invalid', host, kind)
+          if (
+            grouped &&
+            sample.outcome === 'success' &&
+            (network.readEnabled() !== true || !lock?.exclusive)
+          )
+            return this.#result('invalid', host, kind)
+          if (!current()) return this.#result('invalid', host, kind)
           const prior = latest.records[recordKey(host, kind)] ?? emptyEvidence(host, kind)
           const deduped = {
             ...prior,
             samples: prior.samples.filter((row) => row.requestId !== sample.requestId),
           }
-          let updated = addEvidenceSample(deduped, sample, this.now())
+          const shared =
+            grouped && sample.outcome === 'failure' ? { ...sample, ttfbMs: null } : sample
+          let updated = addEvidenceSample(deduped, shared, this.now())
+          // The shared record still owns circuit state and the six-hour challenge gate.
+          // Never persist grouped speeds in the legacy key or evict its ungrouped history.
+          if (grouped && sample.outcome === 'success')
+            updated = { ...updated, samples: prior.samples }
           if (this.ids) {
             const old = prior.circuitControl
             const rotate = !old || old.revision === Number.MAX_SAFE_INTEGER
@@ -319,8 +342,16 @@ export class EvidenceStore implements EvidencePort, CurrentCircuitControlReader 
               }),
             }
           }
-          if (!valid()) return this.#result('invalid', host, kind)
+          if (!current()) return this.#result('invalid', host, kind)
           const saved = this.#save(this.#updatedPayload(latest, updated))
+          if (grouped && sample.outcome === 'success' && saved.confirmed) {
+            if (!current()) return this.#result('invalid', host, kind)
+            if (
+              (sample.throughputMbps !== null || sample.ttfbMs !== null) &&
+              !network.recordLocked(updated, sample, revision!)
+            )
+              return this.#result('unconfirmed', host, kind)
+          }
           return {
             ...this.#result(saved.confirmed ? 'committed' : 'unconfirmed', host, kind),
             ...(saved.error !== undefined ? { error: saved.error } : {}),
@@ -369,7 +400,7 @@ export class EvidenceStore implements EvidencePort, CurrentCircuitControlReader 
         if (!latest) return this.#result('unconfirmed', host, kind)
         if (!sameCircuitStamp(stamp, this.control(host, kind).stamp))
           return this.#result('stale', host, kind)
-        const prior = this.get(host, kind)!
+        const prior = latest.records[recordKey(host, kind)]!
         const reconnect = operation === 'reconnect',
           now = this.now()
         if (
@@ -408,6 +439,8 @@ export class EvidenceStore implements EvidencePort, CurrentCircuitControlReader 
 
   async clear(): Promise<void> {
     await this.storage.withLock('routeEvidence', () => {
+      if (this.network && !this.network.clearLocked())
+        throw Error('Network learning clear unconfirmed')
       const empty: EvidencePayload = {
         schema: 2,
         records: Object.freeze({}),

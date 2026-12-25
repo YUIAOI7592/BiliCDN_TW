@@ -1,0 +1,382 @@
+import assert from 'node:assert/strict'
+import { createHash } from 'node:crypto'
+import {
+  ArtifactPage,
+  PageEvent,
+  PageNode,
+  type ArtifactCase,
+  type Artifact,
+  zoneUrl,
+} from './fixture.mts'
+import { api, evidence } from './transport-page.mts'
+
+const network = 'bilicdn.v2.network'
+
+async function onPage(check: (page: ArtifactPage) => Promise<void>) {
+  const page = new ArtifactPage()
+  try {
+    await check(page)
+  } finally {
+    await page.close()
+  }
+}
+
+function click(center: PageNode, text: string) {
+  const button = center.querySelectorAll('button').find((node) => node.textContent === text)
+  assert.ok(button, 'control center is missing ' + text)
+  button.dispatchEvent(new PageEvent('click', { trusted: true }))
+}
+
+function grouping(center: PageNode) {
+  click(center, 'CDN')
+  const input = center
+    .querySelectorAll('input')
+    .find((node) => node.getAttribute('aria-label') === '依網路環境分組學習')
+  assert.ok(input && 'checked' in input)
+  return input
+}
+
+async function websiteRead(page: ArtifactPage, url: string) {
+  const body = websiteRequest(page, url)
+  await page.clock.advance(100)
+  assert.ok((await body).byteLength)
+}
+
+function websiteRequest(page: ArtifactPage, url: string) {
+  const fetch = page.window.fetch as typeof globalThis.fetch
+  return fetch(url, { headers: { 'x-comparison-role': 'website' } }).then((response) =>
+    response.arrayBuffer(),
+  )
+}
+
+async function loadManifest(page: ArtifactPage, artifact: Artifact, expected: 0 | 1) {
+  // Keep the monitor fallback inactive while testing the playurl path.
+  page.video.seeking = true
+  page.start(artifact)
+  await page.clock.advance(0)
+  assert.equal(page.zoneRequests.length, 0, 'installation alone must not start a lookup')
+  await websiteRead(page, api)
+  assert.equal(page.zoneRequests.length, expected, 'check the decision before media progress')
+}
+
+async function play(page: ArtifactPage) {
+  await websiteRead(page, page.mediaUrl('video'))
+  await websiteRead(page, page.mediaUrl('video'))
+  page.video.seeking = false
+  for (let tick = 0; tick < 3; tick++) {
+    page.video.currentTime += page.video.playbackRate
+    page.video.frames += 30 * page.video.playbackRate
+    await page.clock.advance(1000)
+  }
+  assert.equal(
+    page.observations.filter(
+      (row) => row.kind === 'dispatch' && row.value === 'probe' && row.host === 'api.bilibili.com',
+    ).length,
+    0,
+  )
+}
+
+async function preference(artifact: Artifact) {
+  const saved = new Map<string, unknown>()
+  await onPage(async (page) => {
+    page.start(artifact)
+    const center = page.openCenter()
+    const input = grouping(center)
+    assert.equal(input.checked, true)
+    input.checked = false
+    input.dispatchEvent(new PageEvent('change'))
+    await page.clock.advance(0)
+    assert.equal(input.checked, true, 'an untrusted change must roll back')
+    assert.equal(page.memory.has(network), false)
+    input.checked = false
+    input.dispatchEvent(new PageEvent('change', { trusted: true }))
+    await page.clock.advance(0)
+    assert.equal(input.checked, false)
+    assert.equal((page.memory.get(network) as { enabled: boolean }).enabled, false)
+    for (const [key, value] of page.memory) saved.set(key, structuredClone(value))
+  })
+  await onPage(async (page) => {
+    for (const [key, value] of saved) page.memory.set(key, value)
+    await loadManifest(page, artifact, 0)
+    await play(page)
+    assert.equal(page.zoneRequests.length, 0)
+    const center = page.openCenter()
+    assert.equal(grouping(center).checked, false)
+    for (const [tool, expected] of [
+      ['清除紀錄', false],
+      ['還原預設', true],
+    ] as const) {
+      click(center, '維護工具')
+      click(center, tool)
+      click(center, '確認執行')
+      await page.clock.advance(0)
+      assert.match(center.querySelector('.tool-status')?.textContent ?? '', /^已/)
+      assert.equal(grouping(center).checked, expected)
+      assert.equal((page.memory.get(network) as { enabled: boolean }).enabled, expected)
+    }
+  })
+}
+
+async function lookup(artifact: Artifact, valid: boolean) {
+  await onPage(async (page) => {
+    // Use the real hash with deterministic completion under the virtual page clock.
+    const digests: string[] = []
+    Object.assign(page.window.crypto as object, {
+      subtle: {
+        digest: async (algorithm: string, bytes: Uint8Array) => {
+          digests.push(algorithm + ' ' + new TextDecoder().decode(bytes))
+          return Uint8Array.from(createHash(algorithm).update(bytes).digest()).buffer
+        },
+      },
+    })
+    page.zoneHandler = async (request) =>
+      Object.defineProperty(
+        Response.json({
+          code: 0,
+          data: {
+            country_code: 'TW',
+            province: 'TestRegion',
+            isp: valid ? 'TestISP' : '',
+            ip: '192.0.2.16',
+          },
+        }),
+        'url',
+        { value: request.url },
+      )
+    await loadManifest(page, artifact, 1)
+    await play(page)
+    assert.equal(page.zoneRequests.length, 1)
+    const request = page.zoneRequests[0]!
+    assert.equal(request.url, zoneUrl)
+    assert.equal(request.method, 'GET')
+    assert.equal(request.credentials, 'omit')
+    assert.equal(request.redirect, 'error')
+    assert.equal(request.cache, 'no-store')
+    assert.equal(request.referrerPolicy, 'no-referrer')
+    assert.equal(request.body, null)
+    assert.deepEqual([...request.headers], [])
+    const saved = page.memory.get(network) as
+      { groups: { id: string; rows: { kind: string; samples: unknown[] }[] }[] } | undefined
+    assert.doesNotMatch(JSON.stringify([...page.memory]), /testisp|testregion|192\.0\.2\.16/i)
+    assert.ok(page.memory.has(evidence))
+    if (valid) {
+      const labels = '["tw","testregion","testisp"]'
+      assert.deepEqual(digests, ['SHA-256 ' + labels])
+      assert.equal(saved?.groups.length, 1)
+      const group = saved.groups[0]!
+      assert.equal(group.id, createHash('sha256').update(labels).digest('hex'))
+      assert.equal(group.rows[0]?.kind, 'video')
+      assert.equal(group.rows[0]?.samples.length, 2)
+    } else {
+      assert.deepEqual(digests, [])
+      assert.equal(saved?.groups.length ?? 0, 0)
+    }
+  })
+}
+
+async function cancelLookup(artifact: Artifact) {
+  await onPage(async (page) => {
+    page.zoneHandler = async (request) =>
+      new Promise<Response>((_, reject) => {
+        request.signal.addEventListener('abort', () => reject(request.signal.reason), {
+          once: true,
+        })
+      })
+    await loadManifest(page, artifact, 1)
+    const signal = page.zoneRequests[0]!.signal
+    assert.equal(signal.aborted, false)
+    const input = grouping(page.openCenter())
+    input.checked = false
+    input.dispatchEvent(new PageEvent('change', { trusted: true }))
+    assert.equal(signal.aborted, true)
+    await page.clock.advance(4000)
+    assert.equal(page.zoneRequests.length, 1)
+    assert.equal((page.memory.get(network) as { enabled: boolean }).enabled, false)
+  })
+}
+
+async function initializationFailure(artifact: Artifact) {
+  await onPage(async (page) => {
+    const initial = page.counts()
+    const history = page.window.history as { pushState: unknown; replaceState: unknown }
+    const { pushState, replaceState } = history
+    const { fetch } = page.window
+    const { open, send, abort } = page.xhr()
+    let installed = false
+    Object.defineProperty(history, 'replaceState', {
+      get: () => replaceState,
+      set() {
+        installed =
+          page.window.fetch !== fetch &&
+          page.xhr().open !== open &&
+          history.pushState !== pushState &&
+          page.subscriptions.size > 0 &&
+          !!page.window.bindings.get('online')?.length
+        throw Error('site refused navigation hook')
+      },
+    })
+    page.start(artifact)
+    assert.equal(installed, true, 'the failure occurred after transport and network setup')
+    await page.clock.advance(10000)
+    assert.equal(history.pushState, pushState)
+    assert.equal(history.replaceState, replaceState)
+    assert.equal(page.window.fetch, fetch)
+    assert.equal(page.xhr().open, open)
+    assert.equal(page.xhr().send, send)
+    assert.equal(page.xhr().abort, abort)
+    assert.deepEqual(page.counts(), initial, 'cleanup must precede page destruction')
+    assert.equal(page.zoneRequests.length, 0)
+    assert.equal(page.memory.size, 0)
+  })
+}
+
+const dragConditions = [
+  ['held', 'wakes once after 100 ms when seeking before release'],
+  ['release', 'wakes once after 100 ms when seeking on release'],
+  ['late', 'never wakes while dragging or on a release past the deadline'],
+  ['untrusted', 'rejects an untrusted seeking event'],
+  ['buffered', 'skips a buffered target'],
+  ['xhr', 'skips an in-flight XHR'],
+  ['fetch', 'skips even a Fetch that finishes before 100 ms'],
+] as const
+type DragCondition = (typeof dragConditions)[number][0]
+
+async function seekKick(artifact: Artifact, rate: number, condition: DragCondition) {
+  await onPage(async (page) => {
+    const { video, clock } = page
+    const progress = new PageNode('DIV', page.nodes)
+    progress.className = 'bpx-player-progress'
+    page.region.append(progress)
+    const pointer = (type: string) =>
+      progress.dispatchEvent(
+        Object.assign(new PageEvent(type, { trusted: true }), {
+          pointerType: 'mouse',
+          pointerId: 7,
+          isPrimary: true,
+        }),
+      )
+    video.playbackRate = rate
+    await loadManifest(page, artifact, 1)
+    await play(page)
+    assert.equal(page.requests.size, 0)
+    const baseline = page.observations.length
+    const events: { trusted: boolean; at: number }[] = []
+    video.addEventListener('seeking', (event) => {
+      events.push({ trusted: event.isTrusted, at: clock.relative() })
+    })
+    pointer('pointerdown')
+    const onRelease = condition === 'release'
+    const trusted = condition !== 'untrusted'
+    const original = { trusted, at: clock.relative() + (onRelease ? 25 : 0) }
+    const seek = () => {
+      video.buffered.length = condition === 'buffered' ? 1 : 0
+      video.currentTime = 240
+      video.readyState = 1
+      video.seeking = true
+      video.dispatchEvent(new PageEvent('seeking', { trusted }))
+    }
+    // A site may commit its target in the control's own pointerup listener,
+    // after document capture has already observed the release.
+    if (onRelease) progress.addEventListener('pointerup', seek, { once: true })
+    else seek()
+    const xhr = condition === 'xhr' ? page.xhr() : null
+    if (xhr) {
+      page.manualXhr = true
+      xhr.open('GET', page.mediaUrl('video'))
+      xhr.send()
+    }
+    // A trusted release authorizes the wake. Native seeking starts the 100 ms window.
+    await clock.advance(condition === 'late' ? 125 : 25)
+    assert.deepEqual(events, onRelease ? [] : [original])
+    if (xhr) assert.equal(page.wire.length, 1)
+    pointer('pointerup')
+    const shortFetch = condition === 'fetch'
+    if (condition !== 'late') {
+      assert.equal(original.at + 100 - clock.relative(), onRelease ? 100 : 75)
+      if (shortFetch) await clock.advance(40)
+      const response = shortFetch ? websiteRequest(page, page.mediaUrl('video')) : null
+      await clock.advance(original.at + 99 - clock.relative())
+      if (response) assert.ok((await response).byteLength)
+      assert.deepEqual(events, [original])
+      await clock.advance(1)
+    }
+    const wake = condition === 'held' || onRelease
+    const expected = wake ? [original, { trusted: false, at: original.at + 100 }] : [original]
+    assert.deepEqual(events, expected)
+    pointer('pointerup')
+    if (xhr) {
+      assert.equal(xhr.readyState, 1)
+      xhr.complete('video')
+      assert.equal(xhr.status, 206)
+    }
+    await clock.advance(1000)
+    assert.deepEqual(events, expected)
+    assert.equal(video.currentTime, 240)
+    assert.equal(video.playbackRate, rate)
+    assert.equal(page.wire.length, xhr ? 1 : 0)
+    assert.deepEqual(
+      page.observations
+        .slice(baseline)
+        .filter((row) =>
+          ['seek', 'reload', 'pause', 'play', 'setRate', 'dispatch', 'abort'].includes(row.kind),
+        )
+        .map((row) => [row.kind, row.value]),
+      shortFetch ? [['dispatch', 'website']] : [],
+    )
+  })
+}
+
+export const v240Cases: readonly ArtifactCase[] = [
+  ...[1, 2].flatMap((rate) =>
+    dragConditions.map(([condition, description]) => ({
+      name: 'V240 SeekKick at ' + rate + 'x ' + description,
+      run: (artifact: Artifact) => seekKick(artifact, rate, condition),
+    })),
+  ),
+  {
+    name: 'V240 grouping defaults on, persists opt-out through reload and clear, and resets explicitly',
+    run: preference,
+  },
+  {
+    name: 'V240 playback lookup saves only grouped performance under an opaque key',
+    run: (artifact) => lookup(artifact, true),
+  },
+  {
+    name: 'V240 incomplete zone data keeps playback ungrouped',
+    run: (artifact) => lookup(artifact, false),
+  },
+  { name: 'V240 grouping opt-out aborts the pending lookup immediately', run: cancelLookup },
+  {
+    name: 'V240 rejected playurl does not trigger a lookup or consume the next valid opportunity',
+    run: (artifact) =>
+      onPage(async (page) => {
+        page.fetchHandler = async () => Response.json({ code: -1, data: null })
+        await loadManifest(page, artifact, 0)
+        page.fetchHandler = null
+        await websiteRead(page, api)
+        assert.equal(page.zoneRequests.length, 1)
+      }),
+  },
+  ...(['script disabled', 'invalid preference', 'missing lock', 'offline'] as const).map(
+    (reason) => ({
+      name: 'V240 playback skips zone lookup with ' + reason,
+      run: (artifact: Artifact) =>
+        onPage(async (page) => {
+          if (reason === 'script disabled') page.remoteSettings({ disabled: true })
+          if (reason === 'invalid preference')
+            page.memory.set(network, { schema: 1, enabled: true, generation: -1, groups: [] })
+          if (reason === 'missing lock')
+            Reflect.deleteProperty(page.window.navigator as object, 'locks')
+          if (reason === 'offline')
+            Object.assign(page.window.navigator as object, { onLine: false })
+          await loadManifest(page, artifact, 0)
+          await play(page)
+          assert.equal(page.zoneRequests.length, 0)
+        }),
+    }),
+  ),
+  {
+    name: 'V240 failed lifecycle startup withdraws hooks, timers and subscriptions',
+    run: initializationFailure,
+  },
+]

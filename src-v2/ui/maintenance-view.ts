@@ -19,7 +19,7 @@ export function renderMaintenance(
     for (const button of buttons) button.setAttribute('aria-disabled', String(busy))
   }
   const resetDetail =
-    '啟用腳本，恢復自動選路、允許原生來源並啟用全部內建 CDN。測速紀錄、黑名單與故障標記將保留。'
+    '啟用腳本，恢復自動選路、允許原生來源並啟用全部內建 CDN。測速紀錄、黑名單與故障標記將保留。網路環境分組也會恢復啟用。'
   const tools = [
     {
       title: '清除測速紀錄、黑名單與故障標記',

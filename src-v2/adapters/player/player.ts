@@ -4,6 +4,8 @@ import {
   type VideoSnapshot,
 } from '../../application/playback/player-contracts.ts'
 import { PlayerControlObserver, type PlayerControlEnvironment } from './player-controls.ts'
+import { type BufferTarget } from '../../domain/dynamic-buffer.ts'
+import { PlayerBufferSettings } from './player-buffer.ts'
 import { PlayerMediaReader, readVideoSnapshot, clonePlayerManifest } from './player-media.ts'
 import { isRecord, safeCall, safeNumber, type UnknownRecord } from './player-sdk.ts'
 import {
@@ -17,12 +19,18 @@ import {
 export class PlayerAdapter {
   readonly #media = new PlayerMediaReader()
   readonly #controls: PlayerControlObserver
+  readonly #buffers: PlayerBufferSettings
   #manifestFingerprint = ''
 
   constructor(
     private readonly playurl: LifecyclePlayurlPort,
     environment: PlayerControlEnvironment,
   ) {
+    this.#buffers = new PlayerBufferSettings(
+      () => this.player(),
+      () => this.video(),
+      () => environment.isActuallyVisible(),
+    )
     this.#controls = new PlayerControlObserver(
       {
         video: () => this.video(),
@@ -155,7 +163,14 @@ export class PlayerAdapter {
   play(canCommit?: () => boolean): unknown {
     return this.#controls.play(canCommit)
   }
+  adjustBuffer(target: BufferTarget, rate: number, current: () => boolean): void {
+    this.#buffers.adjust(target, rate, current)
+  }
+  resetBuffer(): void {
+    this.#buffers.reset()
+  }
   reset(): void {
+    this.resetBuffer()
     this.#controls.reset()
     this.#media.reset()
     this.#manifestFingerprint = ''

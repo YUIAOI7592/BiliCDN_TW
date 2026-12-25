@@ -6,6 +6,19 @@ import { type RepresentationId } from '../../domain/model.ts'
 import { type RouteCoordinatorPort } from '../routing/route-contracts.ts'
 import { type MeasurementMetaPort } from '../../state/measurement-meta-ports.ts'
 import { type SignedRouteVaultPort } from '../../state/vault-contracts.ts'
+export interface NetworkZonePort {
+  lookup(signal: AbortSignal): Promise<string | null>
+}
+export interface NetworkDetectionPorts {
+  readonly reader: NetworkZonePort
+  readonly allowed: () => boolean
+  readonly groups: {
+    available(): boolean
+    readEnabled(): boolean | null
+    revision(): number
+    select(key: string | null): boolean
+  }
+}
 export interface MeasurementStatus {
   readonly generationActive: boolean
   readonly representation: RepresentationId | null

@@ -3,6 +3,7 @@ import { sameMeasurementSettings, sameRouteSettings } from '../state/settings-po
 import { type DomainEvent, type RouteCoordinatorPort } from './routing/route-contracts.ts'
 import { type EarlyRetryPort } from './routing/early-retry-contracts.ts'
 import { type PlayerPort } from './playback/player-contracts.ts'
+import type { DynamicBufferPort } from './playback/dynamic-buffer-contracts.ts'
 import { type MeasurementPort } from './measurement/measurement-contracts.ts'
 import { type RecoveryPort } from './playback/recovery-contracts.ts'
 import { type MonitorPort } from './playback/monitor-contracts.ts'
@@ -20,21 +21,25 @@ export class RuntimeController implements RuntimePort {
     private readonly visibility: { setEnabled(enabled: boolean): void },
     private readonly content: RuntimeContentPort,
     private readonly earlyRetry?: EarlyRetryPort,
+    private readonly buffer?: DynamicBufferPort,
   ) {}
   install(): void {
     if (this.#stops.length) return
     if (this.player.observePlaybackInvalidation)
       this.#stops.push(
-        this.player.observePlaybackInvalidation((revision) =>
-          this.routes.observePlaybackFacts(null, revision),
-        ),
+        this.player.observePlaybackInvalidation((revision) => {
+          this.routes.observePlaybackFacts(null, revision)
+          this.buffer?.reset()
+        }),
       )
     this.#stops.push(this.content.subscribeEpoch(() => this.reset()))
     this.#stops.push(this.routes.subscribe((event) => this.handleRouteEvent(event)))
     this.#stops.push(
       this.monitor.subscribe((snapshot) => {
-        if (this.#stops.length && this.#running)
-          this.routes.observePlaybackFacts(snapshot.routingPlayback ?? null)
+        if (!this.#stops.length || !this.#running) return
+        this.routes.observePlaybackFacts(snapshot.routingPlayback ?? null)
+        if (this.#stops.length && this.#running && !this.settings.get().disabled)
+          this.buffer?.tick(snapshot)
       }),
     )
     this.visibility.setEnabled(!this.settings.get().disabled)
@@ -51,8 +56,10 @@ export class RuntimeController implements RuntimePort {
           this.earlyRetry?.cancel('route-policy')
           this.routes.invalidateForUserSetting()
         }
-        if (disabling || routeChanged)
+        if (disabling || routeChanged) {
+          this.buffer?.reset()
           this.measurement.reset(disabling ? 'disabled' : 'route-policy-changed')
+        }
         if (routeChanged) this.recovery.reset()
       }),
     )
@@ -81,10 +88,12 @@ export class RuntimeController implements RuntimePort {
   }
   stop(): void {
     this.#running = false
+    this.buffer?.reset()
     this.routes.observePlaybackFacts(null)
     this.monitor.stop()
   }
   reset(): void {
+    this.buffer?.reset()
     this.routes.observePlaybackFacts(null)
     this.monitor.reset()
     this.measurement.reset()
@@ -95,6 +104,7 @@ export class RuntimeController implements RuntimePort {
     this.#running = false
     for (const stop of [
       ...this.#stops.splice(0).reverse(),
+      () => this.buffer?.reset(),
       () => this.routes.observePlaybackFacts(null),
       () => this.earlyRetry?.dispose(),
     ]) {

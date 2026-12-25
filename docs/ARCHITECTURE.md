@@ -228,7 +228,7 @@ domain 的 startup-policy、playback-progress 與 restore-policy 分別保存起
 
 有效速度依時間及請求 ID 穩定排序、去重重建快慢 EWMA；半衰長度二筆及五筆，第一筆初始化，後續 α=1−2^(-1/H)，保守速度為快線、慢線、最新值的最小值，只有一筆再乘 0.7。閒置不虛構測量時間；新低值立即限制，回升受慢線約束。跨片合法學習可用作歷史估計，不取得當前內容或提前重試授權。
 
-成功樣本可增加可選 bytes／elapsedMs／timingBasis，沿用 ttfbMs；bytes 須正安全整數、耗時有限正數、回應等待須小於總耗時。timingBasis 分為 Fetch 消費串流交付（fetch-consumer）、XHR 原生終止（xhr-terminal）、探測讀取器交付（probe-reader）；ttfbMs 是 API 可觀察回應等待，不是精確 RTT。非法新欄位丟棄而保留有效舊欄位；舊資料仍可計整體吞吐，缺少計時不推算本文速度。schema 2、四鍵、不強制寫入及既有解析上限保持。
+成功樣本可增加可選 bytes／elapsedMs／timingBasis，沿用 ttfbMs；bytes 須正安全整數、耗時有限正數、回應等待須小於總耗時。timingBasis 分為 Fetch 消費串流交付（fetch-consumer）、XHR 原生終止（xhr-terminal）、探測讀取器交付（probe-reader）；ttfbMs 是 API 可觀察回應等待，不是精確 RTT。非法新欄位丟棄而保留有效舊欄位；舊資料仍可計整體吞吐，缺少計時不推算本文速度。既有四鍵的 schema 2 與解析上限保持。分組另見[狀態層](#狀態層)。
 
 入口注入單調時鐘，真正派送前起算傳輸；起播等待不計入速度。終止／EOF／探測達上限先凍結，再解除訂閱或等待 reader.cancel；清理延遲不進入分母。牆鐘只負責持久樣本、TTL 及跨分頁冷卻。零起點有效，缺時鐘、倒退、零耗時、回應晚於終止、可見長度／範圍矛盾或超額 chunk 不取得速度資格，不虛構一毫秒，也不將合法可達性成功記為網路失敗。實收 bytes 與配額計入量分開；64 KiB 速度門檻、既有配額及無範圍證明接納限制保持。
 
@@ -321,7 +321,7 @@ Catalog-only 健康輪次有目前來源 handle 的可靠總大小時，使用�
 
 Catalog 的 14 個主機全部預設可用，`DEFAULT_UNAVAILABLE_HOSTS` 為空。三台 HK 預設可用並保留 hk-eq-01 家族，既有 catalogOverrides 仍優先。自動選路備援最多五個，先採近期有效成功速度證據且達 1 倍需求，再在其中分散已知家族；未知或不足的異家族不超越合格同家族。家族不保證物理機房獨立。嚴格固定不提供其他主機的備援。
 
-schema 2 與四個儲存鍵保持。SettingsStore 只接納整體停用、固定主機、原生來源、逐站覆寫及版本與時間欄位。讀取及跨分頁同步忽略 `earlyRetryEnabled`、`blockWebRtc`、`blockHttpDns` 和其他退役欄位，讀取不寫回，下一次正常保存才淘汰。
+原四鍵沿用 schema 2。SettingsStore 只接納整體停用、固定主機、原生來源、逐站覆寫及版本與時間欄位。讀取及跨分頁同步忽略 `earlyRetryEnabled`、`blockWebRtc`、`blockHttpDns` 和其他退役欄位，讀取不寫回，下一次正常保存才淘汰。
 
 腳本啟用時固定執行 WebRTC 封鎖及提前重試資格判斷。網站 HTTPDNS 查詢走一般傳輸，查詢結果不參與授權或證據學習。起播提前放行、健康中段探測與備援家族分散仍受足速、可靠大小及合格備援資格約束，沒有可靠大小時使用首段。
 
@@ -369,6 +369,14 @@ Runtime 擁有提前重試的生命週期重設及卸載；控制器僅保留當
 除等待合法路線恢復的網路保護外，沒有合法路線或必要身分時明確退出，不繞過限制，不建立虛假健康樣本。額度與期限依上表。原死核心、可信長暫停播放意圖及一次性冷起播保留自己的觸發規則，不因本方案重開 gate 預算。
 
 首次採樣、seek 跳躍、保留尺寸或緩衝增加不是播放進度。合格採樣須非 seeking／paused／ended／mediaError，影片時間前進超過 0.05 秒；有影格計數時也須新增影格。Monitor 每次 tick 凍結一次注入單調時間：正常進度在大於零且不超過兩秒的間隔接納一次觀察及實際有效時間，999 ms 不清空穩定度；進度跨越更長缺口只確認目前有前進並重建信用，不建立假停滯。沒有進度且比較間隔不足一秒時保留基準，至少一秒才確認停滯，新段從當次牆鐘時刻起算。相同時間不更新基準或信用；不可用、非有限、負數或倒退清除信用並重建，不退回牆鐘。所有權變更先於時間去重；未確認區間不補算時間或觀察次數。
+
+**智慧動態緩衝目標。** Runtime 先交付播放事實，再由 [DynamicBufferController](../src-v2/application/playback/dynamic-buffer-controller.ts) 核對可見、健康、連續進度至少十次及十秒、可播時間至少十秒。前方緩衝達目前目標八成，近 60 秒內有三至六筆同網路、同影片主機與影音軌、同倍速及計時方式的普通影片實傳，最低速不高於最高速的 75%，且最近兩筆足以支應需求時，每步最多增加 15 秒。不以探測或過去網路的成功樣本替代。缺少已確認的影音合計碼率時維持原值。
+
+[預算公式](../src-v2/domain/dynamic-buffer.ts) 以十進位 MB、每秒位元數和影片秒數計算。取 180 秒、剩餘片長、總預算換算的秒數（240 MB 除以 1.2 並扣後方 20 秒）、原值加額外 60 MB 換算秒數的最小值，向下取至五秒倍數，保留較高的網站原值。倍速只影響需求及實際可播時間。三個 SDK 欄位分別保存及讀回，站方覆寫、換核心、容量事件或寫入失敗時停止調高，只還原同核心仍由腳本持有的值。
+
+**拖曳資格。** 在 1× 或 2× 的可信進度條操作中，以原生 `seeking` 為起點。若放開事件先到，只接受其後未滿 100 毫秒、同一次操作的原生尋位。若尋位先到，須在起點後未滿 100 毫秒放開。Fetch 與 XHR 共用當代待送、傳輸及修訂計數，短暫請求完成後也會留下修訂變更。任一攔截失效、新請求、操作、核心或分組異動均使舊資格失效。
+
+RecoveryController 在起點後 100 毫秒重驗可見性、倍速、目標、影格、緩衝和傳輸狀態，達 200 毫秒放棄。若仍缺資料且正在尋位，由播放器適配器向同一影片補發一次合成 `seeking`，排除自身事件的重入。沿用[上游的觀察方式](UPSTREAM_MANIFEST.md#v151-與-v240)，無須探查網站內部排程。尚未派送到攔截器的排程無法由此得知。
 
 停滯段依序為停滯、確認前進、穩定但保留額度、結束。至少十次連續有效進度且累積十秒後，緩衝不足十秒仍可解除提前重試的段落抑制，但保留原 ID、起點、備援／重載期限及額度；再次確認無進度沿用原段。穩定且可播放緩衝至少十秒才結束段落。Recovery 自己的兩筆進度確認及還原檢查保持；重載首次進度及其後確認各有絕對十五秒期限，未知採樣不授予新恢復動作，也不延長既有動作。
 
@@ -433,9 +441,14 @@ Recovery 透過必要的 captureResumePosition／validateResumePosition 內部�
 | SettingsStore | bilicdn.v2.settings | schema 2 設定、鎖內更新／重設及遠端通知 |
 | RestrictionStore | bilicdn.v2.restrictions | 有界、到期的 black／dead；依主機與媒體種類隔離 |
 | EvidenceStore | bilicdn.v2.routeEvidence | 有界 video／audio 主機證據；成功寫入才發布記憶體樣本 |
+| NetworkStore | bilicdn.v2.network | 獨立 schema 1，含開關、設定及清除世代、最多四組效能紀錄 |
 | MeasurementMetaStore | bilicdn.v2.meta | 按需讀游標／冷卻及到期版本認領，不快取資料、不訂閱；提供 measurement 鎖 |
 | SessionStore | 記憶體 | 不可變世代、epoch、表示、親和；親和只由 Routes 寫入或生命週期重設 |
 | SignedRouteVault | 記憶體 | 唯一 Native 精確 URL、handle、授權及有界輸出對照 |
+
+**分組學習。** 可信 API 接納影片表示後以 microtask 通知量測控制器。播放監測確認新表示前進時也可觸發，進行中的查詢合併，後續至少間隔五分鐘，無輪詢。可信離線事件使目前分組失效，重連後若已接收播放資訊則重新辨識。首次結果到達前與無法辨識時走未分組紀錄，起播不等查詢。關閉偏好或停用整體的命令在等待儲存鎖前即撤銷查詢。查詢內容與資料限制見[安全邊界](../SECURITY.md#網路權限)。
+
+[NetworkStore](../src-v2/state/network-store.ts) 用分組代號比對，按最近保存順序保留四組。每組最多 64 個影片與 32 個音訊主機，每列最多 12 筆成功樣本，沿用 24 小時有效期及 5 分鐘近期判定。舊樣本維持未分組。分組只提供速度及回應等待時間，仍核對共用主機紀錄識別碼。分組與共用證據同取 routeEvidence 鎖，逐鍵讀回，第二鍵失敗不給予分組成功信用，第一鍵可能已更新。切組撤銷過時的測速、傳輸信用、緩衝樣本及拖曳資格，不重置共用故障、冷卻、禁止或額度。
 
 [量測中繼資料](../src-v2/state/measurement-meta-store.ts) 只接納非陣列物件的 schema 2 自有資料欄位，不呼叫 accessor 或數值轉換。游標須為非負安全整數；冷卻時間須為非負有限數值，且不晚於本次注入時鐘。無效欄位各自回到零，不接受其他 schema。`get()` 讀取不寫入；`update()` 以最新合法值合併 schema、catalogCursor、lastChallengeAt、updatedAt，並保留已驗證的可選 coordinationProtocol／coordinationGeneration／revalidationClaims，未知欄位不延續。非法更新欄位保留當前合法值，真正零可明確寫入；非法時鐘按零處理，時鐘倒退造成的未來時間視為無效，沒有新增跨分頁單調時鐘協調。
 
@@ -443,7 +456,7 @@ Recovery 透過必要的 captureResumePosition／validateResumePosition 內部�
 
 `MeasurementController` 仍唯一啟動探測，Routes 保有候選提案及提交所有權。proposeChallenge／commitChallenge 是量測端必要的兩階段能力；提案不接收未使用的 demand，產品不再提供舊 challenge 包裝。共同鎖不可用、認領失敗及協定退回時仍保留一般健康探索退路，慢速額外測速則須確認共同鎖。起播選擇維持原同步快照與三秒共用期限；延後取得 `measurement` 鎖後重新讀游標，再檢查生命週期標記才遞增，不以等待前的值覆蓋其他分頁。游標到最大安全整數時回到零，同輪候選也使用相同安全遞增。健康量測的提案、認領、嘗試與十分鐘冷卻在鎖內協調。`get()`、`update()` 不自行取鎖；`clear()` 自行取得 measurement 鎖，確認空游標／冷卻及新協調世代已保存，不能巢狀持有同一鎖。平台沒有 Web Locks 時不能保證跨分頁序列化，也不發放優先再驗證認領。
 
-RestrictionStore 的遠端通知只提示重讀目前持久值，不直接接納通知 payload，也不以 updatedAt 決定新舊。add／remove／clear 在 restrictions 鎖內先確認讀取，再保存及讀回核對；只有確認後才發布本頁狀態。讀失敗保留最近已確認的快取，不能當空資料覆寫；寫入拋錯仍以讀回判斷是否已保存，結果不符或未知則回報失敗。clear 寫入確認的 schema 2 空 records，不依賴可能吞掉例外的刪除 API。這些操作不保證四個儲存鍵的共同交易或舊版分頁不寫回舊資料。
+RestrictionStore 的遠端通知只提示重讀目前持久值，不直接接納通知 payload，也不以 updatedAt 決定新舊。add／remove／clear 在 restrictions 鎖內先確認讀取，再保存及讀回核對；只有確認後才發布本頁狀態。讀失敗保留最近已確認的快取，不能當空資料覆寫；寫入拋錯仍以讀回判斷是否已保存，結果不符或未知則回報失敗。clear 寫入確認的 schema 2 空 records，不依賴可能吞掉例外的刪除 API。這些操作不保證各儲存鍵的共同交易或舊版分頁不寫回舊資料。
 
 [TampermonkeyStorage](../src-v2/platform/storage.ts) 在可用時以 `bilicdn.v2.` 名稱前綴使用 `navigator.locks`，否則直接執行回呼函式。跨分頁序列化取決於 Web Locks 是否可用。簽名路線與工作階段狀態僅保存在記憶體。
 
@@ -510,7 +523,7 @@ Vault 的輸出對照及來源大小只附著於既有 handle 與 RouteIdentity�
 
 ### 控制中心資料流
 
-ControlCenter 只提供總覽、CDN、維護工具三頁，經 ControlReadModelPort 訂閱並取得當次快照。每次建構／刷新共用單份模型，CDN 開關不各自取快照；snapshot() 沒有詳細證據參數。
+ControlCenter 只提供總覽、CDN、維護工具三頁，經 ControlReadModelPort 訂閱並取得當次快照。每次建構／刷新共用單份模型，CDN 開關不各自取快照；snapshot() 沒有詳細證據參數。CDN 頁顯示「依網路環境分組學習」，預設開啟，讀取失敗時不查詢。清除紀錄保留關閉偏好，還原預設會重新開啟。
 
 總覽和詳細狀態從同一份標籤表取得相同的提前重試用語，顯示當前執行狀態與本分頁嘗試次數。
 

@@ -1,4 +1,5 @@
 import { playurlRequestContext } from '../../domain/playurl-content.ts'
+import { MediaActivity } from './media-activity.ts'
 import {
   type PlayurlRequestContext,
   type PlayurlEndpointKind,
@@ -105,6 +106,7 @@ export const copyResponseSurface = (target: Response, source: Response): Respons
 }
 
 export class TransportContext {
+  readonly mediaActivity = new MediaActivity()
   #requestSerial = 0
   #apiDispatchSerial = 0
   #stats = {
