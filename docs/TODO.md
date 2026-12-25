@@ -6,7 +6,7 @@
 
 ## 目前狀態
 
-**v2.4.1 已正式發布。** [公開交付核對](TEST_REPORT.md#v241-公開交付核對2026-12-25)完成，已通知更新。依[核准計畫](https://chatgpt.com/space/page_6751d43f7a1481918d90590d2b9418e3)，待 Codex 內建瀏覽器確認新版安裝身分與掛鉤後，以同一樣片及 Auto 畫質分測 1×、2× 順播及緩衝內外拖曳。
+**v2.4.1 已正式發布，等待 Tampermonkey 更新。** [公開交付核對](TEST_REPORT.md#v241-公開交付核對2026-12-25)通過。[首次查證](TEST_REPORT.md#v241-install-check)在影片頁讀到 v2.4.0，兩種入口都停在安裝中繼頁。更新後依[核准計畫](https://chatgpt.com/space/page_6751d43f7a1481918d90590d2b9418e3)直接在新文件核對完整本體與掛鉤，以同一樣片及 Auto 畫質分測 1×、2× 順播及緩衝內外拖曳。
 
 **2× 非手動跳位暫緩修復。** [前版 R1](../archive/retired/docs/TEST_REPORT_HISTORY.md#v240-iab-r1) 的失敗保留，[後續調查](TEST_REPORT.md#v241-investigation)已定位站方沿用舊音訊起點。尚無法在寫入前單獨辨識並撤銷這項校正。未來須先找出能保留正常續播、手動與章節跳轉、重載和半秒救援的專屬入口。
 
