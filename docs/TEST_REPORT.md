@@ -30,7 +30,13 @@
 
 ## 封存與公開交付
 
-前版五項原件共 770,451 bytes，已比對 v2.3.4 標籤、校驗清單及獨立還原結果。公開封存的 22 包、632 個內容檔及 446 列校驗通過核對。公開下載結果於發布後記入[儲存庫報告](https://github.com/YUIAOI7592/BiliCDN_TW/blob/main/docs/TEST_REPORT.md)。
+前版五項原件共 770,451 bytes，已比對 v2.3.4 標籤、校驗清單及獨立還原結果。公開封存的 22 包、632 個內容檔及 446 列校驗通過核對。
+
+### v2.4.0 公開交付核對（2026-12-25）
+
+[正式 Release](https://github.com/YUIAOI7592/BiliCDN_TW/releases/tag/v2.4.0) 已設為 latest，沒有草稿或預發行標記。交付時遠端 main 與 v2.4.0 標籤同指向 [f5e60ba](https://github.com/YUIAOI7592/BiliCDN_TW/commit/f5e60ba69725bed6d27757f763ee0e2f03a67840)。唯一附件為 `BiliCDN_TW.user.js`。未登入的[公開更新入口](https://github.com/YUIAOI7592/BiliCDN_TW/releases/latest/download/BiliCDN_TW.user.js)實際下載標頭為 `2.4.0`，699,771 bytes，SHA-256 為 `ee51b4404ff8dfd48e0b084655b6c83c2337ceb0bfda0363919801c40e646a1a`。與 GitHub 附件摘要、正式封裝及兩次驗證建置一致。
+
+正式封裝前及五項原件登記後的 `npm run verify` 均退出 0。兩次的 2,676 個正式案例和 102 個成品案例名稱、順序、結果相同，157 條業務契約均有通過的案例。正式檔另經雜湊指定的 102 案全數通過，136 個建置輸入與四列封裝校驗均一致。`git diff --check` 及暫存區差異檢查通過。文件檢查保留七個不可改寫的歷史壞連結，716 個舊址引用已封存，未查 18 項私有證據，未連網檢查 1,127 個外部連結。
 
 ## 來源隔離與實際安裝
 
