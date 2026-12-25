@@ -92,7 +92,14 @@ export const evidenceMetrics = (
   evidence: RouteEvidence | null,
   now: number,
   basis?: TimingBasis,
-): EvidenceMetrics => {
+): EvidenceMetrics => evidenceWithPayload(evidence, now, basis).metrics
+
+/** Timing rows and aggregate estimates must use exactly the same bounded, unique samples. */
+export function evidenceWithPayload(
+  evidence: RouteEvidence | null,
+  now: number,
+  basis?: TimingBasis,
+) {
   const unique = new Map<string, EvidenceSample>()
   for (const sample of pruneSamples(evidence?.samples ?? [], now))
     unique.set(sample.requestId || `${sample.at}:${sample.source}:${sample.outcome}`, sample)
@@ -113,7 +120,7 @@ export const evidenceMetrics = (
     const timing = sampleTiming(sample.bytes, sample.elapsedMs, sample.ttfbMs)
     if (!timing || sample.ttfbMs === null) return []
     const rate = speed((timing.bytes * 8) / (timing.elapsedMs - sample.ttfbMs) / 1000)
-    return rate === null ? [] : [{ rate, ttfb: sample.ttfbMs }]
+    return rate === null ? [] : [{ rate, bytes: timing.bytes, ttfb: sample.ttfbMs }]
   })
   const revalidationRequired = !!evidence?.circuitUntil && evidence.circuitUntil <= now
   const recentFailure = failures.some((sample) => now - sample.at < PROVEN_FAILURE_QUIET_MS)
@@ -136,7 +143,7 @@ export const evidenceMetrics = (
         : throughput.length
           ? 'historical'
           : 'missing'
-  return {
+  const metrics: EvidenceMetrics = {
     state,
     capacityConfidence,
     revalidationRequired,
@@ -150,4 +157,5 @@ export const evidenceMetrics = (
     safePayloadMbps: conservativeEwma(payload.map((row) => row.rate)),
     predictionTtfbMs: payload.length ? Math.max(...payload.map((row) => row.ttfb)) : null,
   }
+  return { metrics, payload }
 }

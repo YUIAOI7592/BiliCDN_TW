@@ -22,7 +22,9 @@ async function scene(
   options: {
     source?: 'player-mpd' | 'page-hint'
     secondary?: number
+    primaryMbps?: number
     backup?: boolean
+    separateSignature?: boolean
     hinted?: string
     height?: number
     codecs?: string
@@ -36,7 +38,8 @@ async function scene(
   const audio = media('241/001', 'audio.m4s')
   const info = dash(url)
   const next = TRUSTED_CATALOG[2]
-  const backup = url.replace(new URL(url).hostname, next)
+  const backup =
+    url.replace(new URL(url).hostname, next) + (options.separateSignature ? '-other' : '')
   if (native) await f.settings.update({ considerNativeSources: true })
   if (native || options.backup) info.data.dash.video[0]!.backup_url.push(backup)
   if (options.hinted) f.adapter.transform(dash(options.hinted), 'page-hint')
@@ -77,7 +80,7 @@ async function scene(
       timingBasis,
     })
   }
-  for (const _ of [1, 2]) await sample(old.host, 3)
+  for (const _ of [1, 2]) await sample(old.host, options.primaryMbps ?? 3)
   for (let n = 0; n < (options.secondary ?? 2); n++) await sample(next, 20)
   f.routes.observePlaybackFacts(null)
   const offer = (current = () => true, actualRate = rate) =>
@@ -433,6 +436,113 @@ test('V241 seek route: a new gesture during storage cannot inherit an earlier de
 
 const mpd = { source: 'player-mpd' } as const
 
+async function lockedOrigin(t: TestContext) {
+  const f = await scene(t, basisFetch, 1, true, true, { ...mpd, separateSignature: true })
+  const catalog = f.routes
+    .startupOptions(f.url)
+    ?.candidates.find((row) => row.type === 'catalog-generated' && row.host !== f.next)
+  assert.ok(catalog)
+  assert.ok(f.routes.commitStartupChoice(f.url, catalog, 'test-preflight'))
+  const rejected = f.dispatch()
+  assert.equal(rejected.request.targetHost, catalog.host)
+  await f.response(rejected, { status: 403, outcome: 'failure', bytes: 0 })
+  const plan = f.routes.snapshot().activePlan
+  assert.ok(plan)
+  assert.equal(plan.reason, 'startup-stall-fallback')
+  assert.equal(plan.host, f.old.host)
+  return { f, plan }
+}
+
+test('V243 I1: a locked pass keeps the accepted plan for a different exact MPD resource', async (t) => {
+  const { f, plan } = await lockedOrigin(t)
+  const initial = start(f, f.backup, 101, 'video', basisFetch, bytes, true)
+  assert.equal(initial.request.decisionId, plan.id)
+  assert.equal(initial.applied.url, f.url)
+  await f.response(initial, { status: 200, outcome: 'abort', bytes: 0 })
+  const retry = f.dispatch()
+  assert.equal(retry.applied.decision.reason, 'host-locked')
+  assert.notEqual(retry.request.decisionId, plan.id)
+  assert.equal(retry.request.targetHost, plan.host)
+  await f.response(retry, { elapsedMs: 1500 })
+  assert.equal(f.routes.latestRequested('video')?.requestId, retry.request.requestId)
+  assert.deepEqual(f.routes.snapshot().activePlan, plan)
+  assert.equal(f.session.get().affinity?.decisionId, f.old.decisionId)
+
+  f.offer()
+  const locked = f.dispatch()
+  assert.equal(locked.applied.decision.reason, 'host-locked')
+  assert.equal(locked.applied.url, f.url)
+  await f.response(locked, { elapsedMs: 1500 })
+  f.offer()
+  const trial = start(f, f.backup, 102, 'video', basisFetch, bytes, true)
+  assert.equal(trial.applied.decision.reason, 'seek-trial')
+  assert.equal(trial.applied.url, f.backup)
+  assert.deepEqual(f.routes.snapshot().activePlan, plan)
+  await f.response(trial)
+  assert.equal(f.session.get().affinity?.host, f.next)
+  assert.equal(f.dispatch().applied.decision.reason, 'host-locked')
+})
+
+test('V243 I1: a same-host pass cannot stand in for an unaccepted replacement plan', async (t) => {
+  const { f, plan } = await lockedOrigin(t)
+  const locked = f.dispatch()
+  assert.equal(locked.applied.decision.reason, 'host-locked')
+  assert.equal(locked.request.targetHost, plan.host)
+  assert.notEqual(locked.request.decisionId, plan.id)
+  await f.response(locked, { elapsedMs: 1500 })
+  f.offer()
+  const next = start(f, f.backup, 101, 'video', basisFetch, bytes, true)
+  assert.equal(next.request.decisionId, plan.id)
+  assert.equal(next.request.targetHost, plan.host)
+})
+
+test('V243 I2: an unlisted signature on the same path cannot authorize a video trial', async (t) => {
+  const f = await scene(t, basisFetch, 1, true, true, mpd)
+  f.offer()
+  const other = media('241/001', 'video.m4s', 'unlisted')
+  const weak = f.routes.apply(other, null, undefined, false, bytes, basisFetch, {
+    start: 0,
+    end: bytes - 1,
+    length: bytes,
+  })
+  assert.equal(weak.attributionSource, 'path-hint')
+  assert.equal(weak.attributionStatus, 'weak')
+  assert.equal(weak.context, null)
+  assert.equal(weak.decision.reason, 'unattributed-original-no-preflight')
+  assert.equal(weak.url, other)
+  assert.equal(weak.mediaRangeEligible, undefined)
+  assert.equal(weak.mpdRange, undefined)
+  f.retained()
+  assert.equal(f.dispatch().applied.decision.reason, 'seek-trial')
+})
+
+test('V243 I3: cancelled 200 and 403 leave the same website Range available for a later 206', async (t) => {
+  const f = await scene(t, basisFetch, 1, true, false, mpd)
+  const before = f.evidence.get(f.old.host, 'video')?.samples
+  const ids = new Set<string>()
+  for (const status of [200, 403]) {
+    const attempt = f.dispatch()
+    ids.add(attempt.request.requestId)
+    assert.equal(attempt.request.routeType, 'catalog-generated')
+    assert.equal(attempt.request.decisionId, f.old.decisionId)
+    await f.response(attempt, { status, outcome: 'abort', bytes: 0 })
+    assert.deepEqual(f.evidence.get(f.old.host, 'video')?.samples, before)
+    f.retained()
+  }
+  const retry = f.dispatch()
+  ids.add(retry.request.requestId)
+  assert.equal(ids.size, 3)
+  assert.equal(retry.request.decisionId, f.old.decisionId)
+  assert.equal(retry.request.expectedBytes, bytes)
+  await f.response(retry)
+  const saved = f.evidence.get(f.old.host, 'video')?.samples.filter((s) => ids.has(s.requestId))
+  assert.deepEqual(
+    saved?.map((s) => s.requestId),
+    [retry.request.requestId],
+  )
+  f.retained()
+})
+
 test('V242 MPD: a backup without its primary cannot acquire a trial or renew an old grant', async (t) => {
   const f = await scene(t, basisFetch, 2, true, true, mpd)
   const before = f.vault.match(f.url).context
@@ -709,7 +819,7 @@ for (const mode of [
   'disabled',
   'fixed',
   'network unavailable',
-  'adequate',
+  'adequate without stable playback',
   'short',
   'preview',
 ] as const)
@@ -721,7 +831,8 @@ for (const mode of [
     })
     if (mode === 'disabled') await f.settings.update({ catalogOverrides: { [f.next]: false } })
     if (mode === 'fixed') await f.settings.update({ fixedHost: f.old.host })
-    if (mode === 'adequate') for (const _ of [1, 2]) await f.sample(f.old.host, 120)
+    if (mode === 'adequate without stable playback')
+      for (const _ of [1, 2]) await f.sample(f.old.host, 120)
     const size = mode === 'short' ? 1024 : bytes
     const result =
       mode === 'preview'
@@ -806,3 +917,161 @@ for (const collision of ['input', 'target'] as const)
       }
       f.retained()
     })
+
+async function steadyScene(t: TestContext, rate = 2, secondary = 0, basis: Basis = basisFetch) {
+  const f = await scene(t, basis, rate, true, false, {
+    ...mpd,
+    primaryMbps: 12,
+    backup: true,
+    secondary,
+  })
+  const refresh = (seconds = 12, stablePlayback = true, playbackRate = rate) => {
+    const r = f.routes.latestRequested('video')!
+    const facts = {
+      ...r,
+      sampledAt: f.clock.now(),
+      sampledTick: f.clock.monotonicNow(),
+      playbackRate,
+      bufferAheadSec: seconds * playbackRate,
+      playbackRevision: 0,
+      playableBufferSec: seconds,
+      stablePlayback,
+    }
+    f.routes.observePlaybackFacts(facts)
+  }
+  refresh()
+  const send = (n: number) => start(f, f.backup, n, 'video', basis, bytes, true)
+  return { ...f, refresh, send }
+}
+
+for (const rate of [1, 2])
+  for (const basis of [basisFetch, basisXhr] as const)
+    for (const count of [0, 1, 2])
+      test(`V243 B3: ${basis} ${rate}x admits ${2 - count} missing backups at twelve seconds`, async (t) => {
+        const f = await steadyScene(t, rate, count, basis)
+        for (let n = count; n < 2; n++) {
+          f.refresh()
+          const work = f.send(201 + n)
+          assert.equal(work.applied.decision.reason, 'mpd-backup')
+          assert.equal(work.applied.url, f.backup)
+          assert.equal(f.send(301 + n).request.targetHost, f.old.host)
+          f.refresh(5)
+          await f.response(work)
+          f.retained()
+        }
+        f.refresh()
+        assert.equal(f.send(401).request.targetHost, f.old.host)
+        f.offer()
+        const trial = f.dispatch()
+        assert.equal(trial.request.targetHost, f.next)
+        f.retained()
+        await f.response(trial)
+        assert.equal(f.dispatch().request.targetHost, f.next)
+      })
+
+for (const reason of ['aged', 'expired', 'unstable', 'rate', 'missing', 'buffer', 'group'] as const)
+  test(`V243 B1: ${reason} playback cannot admit an adequate backup`, async (t) => {
+    const f = await steadyScene(t)
+    if (reason === 'aged') f.clock.advance(500)
+    if (reason === 'expired') {
+      f.refresh(30)
+      f.clock.advance(2001)
+    }
+    if (reason === 'unstable') f.refresh(30, false)
+    if (reason === 'rate') f.refresh(30, true, 1)
+    if (reason === 'missing') f.routes.observePlaybackFacts(null)
+    if (reason === 'buffer') f.refresh(11.999)
+    if (reason === 'group') assert.ok(f.network.select(b))
+    assert.notEqual(f.send(301).applied.decision.reason, 'mpd-backup')
+  })
+
+test('V243 B4: expired sampling cannot block the legal website request at dispatch', async (t) => {
+  const f = await steadyScene(t)
+  const work = prepare(f, f.backup, 501, 'video', basisFetch, bytes, true)
+  assert.equal(work.applied.decision.reason, 'mpd-backup')
+  assert.ok(f.routes.fixedDispatchCurrent(work.request, work.applied))
+  f.clock.advance(500)
+  assert.ok(f.routes.fixedDispatchCurrent(work.request, work.applied))
+  assert.equal(work.applied.url, f.backup)
+  f.routes.dispatchAccepted(work.request)
+  await f.response(work)
+  assert.equal(f.evidence.get(f.next, 'video')?.samples.length ?? 0, 0)
+  f.retained()
+})
+
+test('V243 B4: an aborted sampling attempt cannot be renewed by changing rate', async (t) => {
+  const f = await steadyScene(t)
+  const work = f.send(501)
+  assert.equal(work.applied.decision.reason, 'mpd-backup')
+  await f.response(work, { outcome: 'abort', bytes: 0 })
+  f.routes.observePlaybackRate(1)
+  f.refresh(30, true, 1)
+  assert.equal(f.send(502).request.targetHost, f.old.host)
+  f.retained()
+})
+
+for (const tied of [false, true])
+  test(`V243 R3: fastest eligible alternative with tied=${tied} preserves parallel routing`, async (t) => {
+    const f = await steadyScene(t, 2, 2)
+    const third = TRUSTED_CATALOG[3]
+    for (const _ of [1, 2]) await f.sample(third, tied ? 20 : 40)
+    f.offer()
+    const work = f.dispatch()
+    const winner = tied ? f.next : third
+    assert.equal(work.request.targetHost, winner)
+    assert.equal(f.dispatch().request.targetHost, f.old.host)
+    await f.response(work)
+    assert.equal(f.dispatch().request.targetHost, winner)
+  })
+
+test('V243 R5: a complete but slow trial loses its advantage over an adequate origin', async (t) => {
+  const f = await steadyScene(t, 2, 2)
+  f.offer()
+  const trial = f.dispatch()
+  assert.equal(trial.request.targetHost, f.next)
+  await f.response(trial, { elapsedMs: 2000 })
+  f.retained()
+  assert.equal(f.dispatch().request.targetHost, f.old.host)
+})
+
+for (const kind of ['same', 'smaller', 'pending'] as const)
+  test(`V243 H1/H2: ${kind} website range cannot claim a second trial`, async (t) => {
+    const f = await scene(t, basisFetch, 2, true, false, mpd)
+    f.offer()
+    const work = f.dispatch()
+    assert.equal(work.request.targetHost, f.next)
+    const terminate = () => f.response(work, { outcome: 'abort', bytes: 1024 })
+    if (kind !== 'pending') await terminate()
+    const size = kind === 'smaller' ? bytes / 2 : bytes
+    const retry = start(f, f.url, 708, 'video', basisFetch, size, true)
+    assert.equal(retry.request.targetHost, f.old.host)
+    assert.equal(retry.request.expectedBytes, size)
+    if (kind === 'pending') await terminate()
+    await f.response(retry, { bytes: size })
+    f.retained()
+  })
+
+test('V243 B4: restoring the former rate needs a new playback observation', async (t) => {
+  const f = await steadyScene(t)
+  f.routes.observePlaybackRate(1)
+  f.routes.observePlaybackRate(2)
+  assert.equal(f.send(511).request.targetHost, f.old.host)
+  f.refresh()
+  assert.equal(f.send(512).applied.decision.reason, 'mpd-backup')
+})
+
+test('V243 H1: fresh evidence after an unchanged full range cannot rearm a finished request', async (t) => {
+  const f = await steadyScene(t, 2, 0)
+  f.offer()
+  const first = f.dispatch()
+  assert.equal(first.request.targetHost, f.old.host)
+  await f.response(first, { outcome: 'abort', bytes: 131072 })
+  for (const _ of [1, 2]) await f.sample(f.next, 50)
+  const retry = f.dispatch()
+  assert.equal(retry.request.targetHost, f.old.host)
+  assert.equal(retry.request.expectedBytes, first.request.expectedBytes)
+  await f.response(retry)
+  f.retained()
+  f.offer()
+  assert.equal(f.dispatch().request.targetHost, f.next, 'a new gesture can use the new evidence')
+})

@@ -284,9 +284,34 @@ test('V241 seek route ignores mixed history but honors a recent slow transfer', 
   assert.equal(compare({ ...slow, at: now - 1 }), null, 'recovery follows the slower EWMA')
 })
 
-test('V241 seek route requires inadequate supply and both improvement thresholds', () => {
+test('V243 seek route compares adequate hosts at both improvement boundaries', () => {
+  const base = seekFacts()
+  const speed = (row: RouteEvidence, mbps: number, wait: number) => ({
+    ...row,
+    samples: row.samples.map((sample) => ({
+      ...sample,
+      bytes: 40_000_000,
+      elapsedMs: 320_000 / mbps,
+      ttfbMs: wait,
+      throughputMbps: mbps,
+    })),
+  })
+  const facts = {
+    ...base,
+    requiredMbps: 29.11,
+    requestBytes: 20_000_000,
+    current: speed(base.current, 40, 0),
+  }
+  const compare = (mbps: number, wait: number) =>
+    seekRouteCompletion({ ...facts, candidate: speed(base.candidate, mbps, wait) })
+  assert.equal(compare(50, 0), 3200)
+  assert.equal(compare(49.99, 0), null)
+  assert.equal(compare(50, 2), null, '3201 ms misses the time threshold')
+})
+
+test('V243 seek route requires adequate candidate supply and both improvement thresholds', () => {
   const input = seekFacts()
-  assert.equal(seekRouteCompletion({ ...input, requiredMbps: 10 }), null)
+  assert.equal(seekRouteCompletion({ ...input, requiredMbps: 10 }), 400)
   assert.equal(seekRouteCompletion({ ...input, requiredMbps: 20.01 }), null)
   assert.equal(seekRouteCompletion({ ...input, requestBytes: 65_536 }), null, 'high response wait')
   const change = (row: RouteEvidence, elapsedMs: number, ttfbMs: number) => ({

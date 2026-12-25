@@ -51,6 +51,7 @@ export interface RoutePlaybackFacts extends Pick<
   readonly sampledTick: number
   readonly playbackRate: number
   readonly bufferAheadSec: number
+  readonly stablePlayback?: boolean
   readonly playbackRevision: number
   readonly sampledAt: number
   readonly playableBufferSec: number

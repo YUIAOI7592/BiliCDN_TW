@@ -1,5 +1,5 @@
 {
-  "version": "2.4.2",
+  "version": "2.4.3",
   "tools": {
     "node": "24.24.0",
     "typescript": "7.0.2",
@@ -22,9 +22,9 @@
     "write": false
   },
   "sources": {
-    "package-lock.json": "1e6079e2d9137f6a82d31e900d0760e7e32189fbff5c92dc31f5c7998b945d6c",
-    "package.json": "687c4700292034d92bbddd77f050aeb1a02c792d4e07a6e5b45b9d88e7db06f7",
-    "release.json": "298cd17024536121eab25c312b0519d9951494306aa9dae7de03b064998f6ab5",
+    "package-lock.json": "f5f6989e7c033ecf17a7808ee6dbceca888f15e2810615aa88633f55643731b2",
+    "package.json": "d14631c3012f70e87ad450c313dfa3fe06543bdfb9ee9d1dca28e440180bff84",
+    "release.json": "5f72c93b830800d7c183390ec0a3266e81c73bd66c48ab04198411f1b7b1d4cb",
     "scripts/build.mts": "b974e64c63064eb07f097fedc386bd6d51b8d40c2e57110073fc6af15c772955",
     "scripts/lib/lib.mts": "56b4ffef7073a9ee64a619ac5c8c11cdf02422065c3ea3b3e4b02dbde743c345",
     "scripts/lib/toolchain.mts": "bc3d9e6848356cebec1344b708c1b998cec00776414361ac7ebc8765c8325ff7",
@@ -68,7 +68,7 @@
     "src-v2/application/playback/dynamic-buffer-controller.ts": "4393f0cacca3cddb5c321f189cf93bfb209b0cafb517e39e63a0e421e30d5242",
     "src-v2/application/playback/monitor-contracts.ts": "2e6543e78f40fc33680d91a2fd414d5a77709388d7dd33601dad2599ca5f4c1b",
     "src-v2/application/playback/player-contracts.ts": "2cf4113ad76bfc0bb56d43f9003e9c93992852fb351fa8e3cc8454139ea46d69",
-    "src-v2/application/playback/player-monitor.ts": "f1caff5875192c1c509f617d6cef4ee666a72c267b5dd21da1fb4339bab81f1b",
+    "src-v2/application/playback/player-monitor.ts": "28432d5f476dc5480defae9f04767389645b5400f4d22fdbb28e49d07473c662",
     "src-v2/application/playback/recovery-contracts.ts": "a7df78846501350e1ade37023eefa8967d1f0cc0f91488c18e96f70363c96c53",
     "src-v2/application/playback/recovery-controller.ts": "8a11c799a0e04065124f5c141f5fe5f32a9d668e7ce1d68950d4cb8eba561d42",
     "src-v2/application/playback/recovery-restore.ts": "e8d4a40b7a6f06bef8e255fb3f75067259ea1beb1bea2cbea1febf71cea0061a",
@@ -87,7 +87,7 @@
     "src-v2/application/routing/retry-evidence.ts": "a3a95c1bd9aed6aef47984101881eed5153da9331300e85ff9e5ee24fa096844",
     "src-v2/application/routing/retry-permit-state.ts": "9f14bb38c4d01d5e9f13c7f78ed4be0910c39c8ef488f2e11bfad5238a357e5d",
     "src-v2/application/routing/route-contracts.ts": "0eb92e9e9cb5fbd4f6d53ac654b6a5d953e396820235287af6cbbc7f1de14c8a",
-    "src-v2/application/routing/route-coordinator.ts": "4a6817bd27123d924ffa2af10142ee55d51120e5d3968fb105011ed9fbcdfd77",
+    "src-v2/application/routing/route-coordinator.ts": "18522b1780c79dfdca2b262b0837d338e04a2b471e230aa862ead587e5b42f6f",
     "src-v2/application/routing/route-projection.ts": "079b70785d54c4af3d0b78796ed55bcf5417314c3e99c263f84172f3c3071cd2",
     "src-v2/application/routing/route-restrictions.ts": "717090750b3b6cd208bccc71e988e6b6fa33d241f7b2fe71ea114c287aa25e29",
     "src-v2/application/routing/routing-ports.ts": "e946adf9927e792a10c472ab1167052c89f97d9f07738c84c417cc458a047aba",
@@ -101,12 +101,12 @@
     "src-v2/domain/dynamic-buffer.ts": "4006b22a14c1eb6c30be69f5f263bf2156a2cf1bd95a04d0c05ad87312a10590",
     "src-v2/domain/early-retry.ts": "58a31bc057ea90729cda65425156802f8b7dc8a72f2aeb21a73b89ace80499e5",
     "src-v2/domain/evidence-model.ts": "a3737cb10cb153834b75978e930c1f76f07769a5a53cfa36d2ddd550bb8ec6c9",
-    "src-v2/domain/evidence.ts": "67449bb6fecde5fe8ad87e9885c50d46860d564973a7c8fb7c1f7c573d60dafd",
+    "src-v2/domain/evidence.ts": "021d400987e207f472dd91d0528f0e659bbafc5e983d949233305f50bbaf22fb",
     "src-v2/domain/frame-rate.ts": "d312f1f650914a05733467e3e1160127f602a2606730d8ce28f5ec8a4836ad1e",
     "src-v2/domain/measurement-time.ts": "a6872bf59c0f8184955447696e0d9e89d69ccdf58da7822becfdce414dcf48aa",
     "src-v2/domain/media-range.ts": "2aa0c25f3e749831ade5bf829cd2ebb44ecef3585c905cb63844610c2e6da4a4",
     "src-v2/domain/model.ts": "59eb0580a1f973c054439849d6aa9fac2d61b37db1705d800629deffdb6fb689",
-    "src-v2/domain/playback-demand.ts": "c664159a8b5f309bebeb05a8f8b2d42de0f4f413014dabeb21e3258a450540d2",
+    "src-v2/domain/playback-demand.ts": "9d591a1345a535f91aa7d64e17f117ed231c08671e88d41ef560df9707fdbcd6",
     "src-v2/domain/playback-progress.ts": "92aa591de41d07cd1230b8c7bed1a824473c57296dcfa34b035b033a1482ad3d",
     "src-v2/domain/player-output-plan.ts": "196c2f2da7e2341501f8a247ab55bbe94e5f8761feaf4efd926077e61cf9254a",
     "src-v2/domain/playurl-content.ts": "78d297bec1e302fe7af305e02c78f9b8b085368b00a99424da806484942fe8ab",
@@ -118,7 +118,7 @@
     "src-v2/domain/route-model.ts": "c1129ac0f79ef895dda1c1c0f6299ad016471577e19d8d369dd59b94770a3f13",
     "src-v2/domain/route-policy.ts": "487221d18169182679ffcfa6c23da2117730a3288bc168cf575eac92f11bcfc3",
     "src-v2/domain/routing.ts": "e4c55f33b50c08dd8179419ebbe51ebfb1c89e844479e73638a22a969158cb06",
-    "src-v2/domain/seek-route.ts": "f6d71c1f49b630b3514c992e355ef774d5f242420c0cc2917823e9c1a2b53ae6",
+    "src-v2/domain/seek-route.ts": "8a037361630c43d7cae292a2373115a29ddc7dfff5185a681ef66cc7676cac98",
     "src-v2/domain/source-admission.ts": "f225be7fb1e1c2d2c7d2a27f8adb65614418dd4f976b0851886a75740e867d4a",
     "src-v2/domain/startup-policy.ts": "fe2bbb05c956aa64ee640882c5d2b54265aeb3065320428158d3ecc356b52061",
     "src-v2/domain/transport-model.ts": "f631096e1cf668d306bd3daef9ba700a9712225a24e3b516b559cd84a2fc540b",
@@ -160,5 +160,5 @@
     "src-v2/ui/styles.ts": "45e327003ba26345cd4635dd7309f32a1437ce9a0818e805befe2680be8b08c1",
     "tsconfig.json": "c1df0987ac0ad4dba6796254807f1a464fe7dee6a8a54e6b8533ecb92bc76938"
   },
-  "userscriptSha256": "c44514635e7f9f4b3826c07569325730755a06abe3c313043b7c3fe1ee96ad43"
+  "userscriptSha256": "0297978b713e30aee08bace834260fafd9fbbf91564124b961c0a690c6e29700"
 }

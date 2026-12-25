@@ -1,5 +1,5 @@
 import {
-  evidenceMetrics,
+  evidenceWithPayload,
   FRESH_EVIDENCE_MS,
   MIN_THROUGHPUT_BYTES,
   sampleTiming,
@@ -19,6 +19,36 @@ interface SeekRouteInput {
   readonly candidate: RouteEvidence | null
 }
 
+/** Only completed XHR bodies expose a terminal time independent of Fetch consumer pauses. */
+function seekPayload(
+  bodies: readonly { bytes: number; rate: number }[],
+  requestBytes: number,
+  baseline: number,
+): number {
+  if (bodies.length < 3) return baseline
+  const rates = bodies.map((body) => body.rate)
+  if (Math.min(...rates) * 1.25 > Math.max(...rates)) return baseline
+
+  // Extrapolating past the largest body? Prefer requests at least half as large.
+  // Otherwise keep the newest observations so a recovery is not hidden.
+  const comparable = bodies.every((body) => body.bytes < requestBytes)
+    ? bodies.filter((body) => body.bytes >= requestBytes / 2)
+    : bodies
+  const recent = (comparable.length >= 3 ? comparable : bodies).slice(-4)
+  const lower = recent.map((body) => body.rate).sort((a, b) => a - b)[1]!
+  const latest = rates.at(-1)!,
+    previous = rates.at(-2)!,
+    earlier = rates.at(-3)!
+  // Project one step only after two consecutive drops. Limit that step to 25%.
+  const trend =
+    latest < previous && previous < earlier && latest * 1.25 <= earlier
+      ? latest * Math.max(0.75, latest / previous, previous / earlier)
+      : latest
+  // Two faster comparable transfers signal recovery. A burst of tiny ones does not.
+  const recovered = recent.slice(-2).every((body) => body.rate >= 1.25 * lower)
+  return recovered ? Math.min(baseline, trend) : Math.min(baseline, lower, trend)
+}
+
 function transferMetrics(evidence: RouteEvidence | null, input: SeekRouteInput) {
   if (evidence?.kind !== 'video') return null
   // Narrow both the throughput and body estimates before counting distinct transfers.
@@ -32,7 +62,17 @@ function transferMetrics(evidence: RouteEvidence | null, input: SeekRouteInput) 
       Number.isFinite(sample.ttfbMs) &&
       sampleTiming(sample.bytes, sample.elapsedMs, sample.ttfbMs),
   )
-  return evidenceMetrics({ ...evidence, samples }, input.now, input.timingBasis)
+  const { metrics, payload } = evidenceWithPayload(
+    { ...evidence, samples },
+    input.now,
+    input.timingBasis,
+  )
+  if (input.timingBasis !== 'xhr-terminal' || !input.requestBytes || !metrics.safePayloadMbps)
+    return metrics
+  return {
+    ...metrics,
+    safePayloadMbps: seekPayload(payload, input.requestBytes, metrics.safePayloadMbps),
+  }
 }
 
 function seekCapacity(evidence: RouteEvidence | null, input: SeekRouteInput) {
@@ -58,7 +98,7 @@ function seekCapacity(evidence: RouteEvidence | null, input: SeekRouteInput) {
   }
 }
 
-function slowOrigin(input: SeekRouteInput) {
+function comparableOrigin(input: SeekRouteInput) {
   if (
     !input.grouped ||
     (input.requestBytes ?? 0) < MIN_THROUGHPUT_BYTES ||
@@ -68,13 +108,13 @@ function slowOrigin(input: SeekRouteInput) {
     input.current?.host === input.candidate?.host
   )
     return null
-  const current = seekCapacity(input.current, input)
-  return current && !adequateCapacity(current) ? current : null
+  return seekCapacity(input.current, input)
 }
 
 /** A player-selected backup can supply missing observations but never a comparison by itself. */
-export function missingBackupTransfers(input: SeekRouteInput): number {
-  if (!slowOrigin(input)) return 0
+export function missingBackupTransfers(input: SeekRouteInput, stableBuffer = false): number {
+  const current = comparableOrigin(input)
+  if (!current || (adequateCapacity(current) && !stableBuffer)) return 0
   const metrics = transferMetrics(input.candidate, input)
   if (metrics?.state === 'circuit-open' || metrics?.revalidationRequired) return 0
   return Math.max(0, 2 - (metrics?.freshSpeedCount ?? 0))
@@ -82,7 +122,7 @@ export function missingBackupTransfers(input: SeekRouteInput): number {
 
 /** The caller supplies both hosts from the same active network group and owns route eligibility. */
 export function seekRouteCompletion(input: SeekRouteInput): number | null {
-  const current = slowOrigin(input)
+  const current = comparableOrigin(input)
   if (!current) return null
   const next = seekCapacity(input.candidate, input)
   return next && adequateCapacity(next) && improvesSlowRoute(current, next)

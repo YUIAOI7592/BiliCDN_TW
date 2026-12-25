@@ -323,6 +323,11 @@ export class PlayerMonitor implements MonitorPort {
             sampledTick,
             playbackRate: video.playbackRate,
             bufferAheadSec: video.bufferAheadSec,
+            stablePlayback:
+              active &&
+              watchdog === 'healthy' &&
+              !this.recovery.isRecovering() &&
+              stableProgress(this.#progress.ticks, this.#progress.elapsedMs, 10),
             playbackRevision,
             playableBufferSec: video.playableBufferSec,
           }

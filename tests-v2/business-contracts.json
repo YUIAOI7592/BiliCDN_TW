@@ -1,6 +1,55 @@
 {
   "v2.4 播放與網路整合": [
     {
+      "id": "v243-seek-prediction",
+      "rule": "首段估時使用相同計時方式的成功實傳，等待只計一次。僅在 XHR 交付紀錄足夠時依降速或相近大小調整，Fetch 不推論下游停讀的成因。",
+      "tests": [
+        ["domain", "V243 prediction P1 reproduces all four historical windows without using the interrupted request"],
+        ["domain", "V243 prediction P2 leaves large steady bodies unchanged and bounds a sustained XHR decline"],
+        ["domain", "V243 prediction P2 prefers repeated slow comparable bodies over a burst of small transfers"],
+        ["domain", "V243 prediction P3 counts response waiting once and ignores Fetch consumer pressure"],
+        ["domain", "V243 prediction P4 counts only independent successful completed transfers"]
+      ]
+    },
+    {
+      "id": "v243-steady-backup",
+      "rule": "原站足速時只在穩定順播及剩餘可播至少十二秒時保留網站指定的合格備站請求。派送前重查，換倍速不重領額度。",
+      "tests": [
+        ["application", "V243 B1: aged playback cannot admit an adequate backup"],
+        ["application", "V243 B1: unstable playback cannot admit an adequate backup"],
+        ["application", "V243 B3: fetch-consumer 1x admits 2 missing backups at twelve seconds"],
+        ["application", "V243 B3: xhr-terminal 2x admits 1 missing backups at twelve seconds"],
+        ["application", "V243 B3: fetch-consumer 2x admits 0 missing backups at twelve seconds"],
+        ["application", "V243 B4: expired sampling cannot block the legal website request at dispatch"],
+        ["application", "V243 B4: an aborted sampling attempt cannot be renewed by changing rate"],
+        ["application", "V243 B4: restoring the former rate needs a new playback observation"]
+      ]
+    },
+    {
+      "id": "v243-seek-choice",
+      "rule": "拖曳首段即使原站足速仍比較兩項優勢，優先試用預估完成時間最短的合法站，完整交付重算仍達標才沿用。",
+      "tests": [
+        ["domain", "V243 seek route compares adequate hosts at both improvement boundaries"],
+        ["application", "V243 R3: fastest eligible alternative with tied=false preserves parallel routing"],
+        ["application", "V243 R3: fastest eligible alternative with tied=true preserves parallel routing"],
+        ["application", "V243 R5: a complete but slow trial loses its advantage over an adequate origin"]
+      ]
+    },
+    {
+      "id": "v243-seek-ownership",
+      "rule": "同站單次放行不取代已接受的主方案，不能替代精確授權。保留網站自行重試的區間，同一拖曳不再試用一次。",
+      "tests": [
+        ["application", "V243 I1: a locked pass keeps the accepted plan for a different exact MPD resource"],
+        ["application", "V243 I1: a same-host pass cannot stand in for an unaccepted replacement plan"],
+        ["application", "V243 I2: an unlisted signature on the same path cannot authorize a video trial"],
+        ["application", "V243 I3: cancelled 200 and 403 leave the same website Range available for a later 206"],
+        ["application", "V243 H1/H2: same website range cannot claim a second trial"],
+        ["application", "V243 H1/H2: smaller website range cannot claim a second trial"],
+        ["application", "V243 H1: fresh evidence after an unchanged full range cannot rearm a finished request"],
+        ["application", "V243 H1/H2: pending website range cannot claim a second trial"]
+      ]
+    },
+    {
       "id": "v242-mpd-source",
       "rule": "只接受當前播放器清單的精確影片來源。頁面提示不取代清單，換簽、移除備站及更換核心撤銷舊授權。",
       "tests": [
@@ -16,7 +65,7 @@
     },
     {
       "id": "v242-mpd-backup",
-      "rule": "在原站供片不足時，僅按缺額保留網站已向明列備站要求的影片區間。每次限一筆，未經交付確認不再補樣本，取樣不改親和。",
+      "rule": "原站供片不足或符合穩定順播條件時，僅按缺額保留網站已向明列備站要求的影片區間。每次限一筆，未經交付確認不再補樣本，取樣不改親和。",
       "tests": [
         ["application", "V242 MPD: only the website can choose to supply a missing backup transfer"],
         ["application", "V242 MPD: fetch-consumer preserves website backup ranges for 2 missing samples only"],
@@ -24,7 +73,7 @@
         ["application", "V242 MPD: fetch-consumer preserves website backup ranges for 0 missing samples only"],
         ["application", "V242 MPD: backup abort cannot change route or supply evidence"],
         ["application", "V242 MPD: fixed cannot start website backup sampling"],
-        ["application", "V242 MPD: adequate cannot start website backup sampling"]
+        ["application", "V242 MPD: adequate without stable playback cannot start website backup sampling"]
       ]
     },
     {
@@ -72,7 +121,7 @@
         ["application", "V241 seek route: a short range keeps the original route and reserves the first measurable video transfer"],
         ["domain", "V241 seek route requires two recent real transfers per video host"],
         ["domain", "V241 seek route compares only grouped video transfers with the same timing basis"],
-        ["domain", "V241 seek route requires inadequate supply and both improvement thresholds"]
+        ["domain", "V243 seek route requires adequate candidate supply and both improvement thresholds"]
       ]
     },
     {

@@ -141,6 +141,7 @@ interface SeekTrial {
   readonly revision: number
   request?: RequestContext
   accepted?: true
+  samplingExpired?: true
 }
 
 interface SeekOpportunity {
@@ -259,6 +260,7 @@ export class RouteCoordinator implements RouteCoordinatorPort {
 
   networkChanged(): void {
     this.#seek = null
+    this.#playbackFacts = null
     this.#backupBudget = null
     this.#networkWork = new WeakSet()
     this.#challengeProposals = new WeakMap()
@@ -342,10 +344,15 @@ export class RouteCoordinator implements RouteCoordinatorPort {
     if (decision.reason === 'seek-trial' || decision.reason === 'mpd-backup') {
       const seek = this.#seek
       const owner = this.#ownership.owner(request)
+      if (!owner || seek?.identity !== context || seek.trial?.decision !== decision) return false
+      // Expiry revokes learning only. A still-authorized, unmodified website backup
+      // must not fail its native send because time passed during request preparation.
+      if (
+        !seek.intent &&
+        !this.#backupAllowance(seek, owner.targetHost, owner.expectedBytes, owner.timingBasis)
+      )
+        seek.trial.samplingExpired = true
       return (
-        !!owner &&
-        seek?.identity === context &&
-        seek.trial?.decision === decision &&
         !seek.trial.accepted &&
         this.#trialCurrent(seek, owner) &&
         this.#requested.get('video') === owner
@@ -449,6 +456,7 @@ export class RouteCoordinator implements RouteCoordinatorPort {
     if (seek?.trial?.request === owner) {
       if (
         !seek.trial.accepted &&
+        !seek.trial.samplingExpired &&
         this.#trialCurrent(seek, owner) &&
         this.#requested.get('video') === owner
       )
@@ -489,7 +497,18 @@ export class RouteCoordinator implements RouteCoordinatorPort {
     )
       return
     const previous = this.#acceptedVideo
-    this.#acceptedVideo = owner
+    // A one-off original (e.g. a host lock) is still the latest request. It cannot
+    // replace the accepted owner of the unchanged plan or stand in for a new plan.
+    const temporaryOriginal =
+      owner.routeType === 'root-original' &&
+      owner.attributionStatus === 'matched' &&
+      previous?.targetHost === owner.targetHost &&
+      previous.selectionRevision === owner.selectionRevision &&
+      previous.routeRevision === owner.routeRevision &&
+      previous.decisionId !== owner.decisionId &&
+      previous.decisionId === this.#plans.get(owner.representation)?.id &&
+      this.#sameNetwork(previous)
+    if (!temporaryOriginal) this.#acceptedVideo = owner
     this.#supplyOwners.add(owner)
     this.#mediaRanges.video.accepted(owner, identity, !!move && move.rangeReturn)
     this.#slow.started(owner, previous)
@@ -1012,6 +1031,7 @@ export class RouteCoordinator implements RouteCoordinatorPort {
     const next = Number.isFinite(rate) && rate > 0 ? rate : 2
     if (this.#seek && (this.#seek.intent?.rate ?? this.#effectiveRate) !== next) this.#seek = null
     if (next !== this.#effectiveRate) {
+      this.#playbackFacts = null
       this.#resetSupply()
       this.#slow.invalidate()
       this.#circuits.invalidate('rate-changed')
@@ -1208,6 +1228,7 @@ export class RouteCoordinator implements RouteCoordinatorPort {
       sampledTick: facts.sampledTick,
       playbackRate: facts.playbackRate,
       bufferAheadSec: facts.bufferAheadSec,
+      stablePlayback: facts.stablePlayback === true,
       playbackRevision: facts.playbackRevision,
     })
     if (this.#playbackRevision !== facts.playbackRevision) this.#resetSupply()
@@ -4186,6 +4207,25 @@ export class RouteCoordinator implements RouteCoordinatorPort {
     return !!exact && !!this.vault.mpdEntry(context, exact)
   }
 
+  #backupAllowance(
+    seek: SeekOpportunity,
+    host: string,
+    requestBytes: number | null | undefined,
+    basis: TimingBasis | undefined,
+  ): number {
+    const comparison = this.#seekComparison(seek, requestBytes, basis)
+    if (!comparison || (this.#effectiveRate !== 1 && this.#effectiveRate !== 2)) return 0
+    const facts = this.#playbackFacts
+    const budget = this.completionBudget(seek.identity.representation, requestBytes ?? null, basis)
+    return missingBackupTransfers(
+      { ...comparison, candidate: this.#capacityEvidence(host, 'video') },
+      facts?.stablePlayback === true &&
+        this.#playbackFacts === facts &&
+        facts.playbackRate === this.#effectiveRate &&
+        (budget?.playableBufferSec ?? 0) >= 12,
+    )
+  }
+
   #playerBackup(
     identity: RouteIdentity,
     source: string,
@@ -4227,12 +4267,7 @@ export class RouteCoordinator implements RouteCoordinatorPort {
 
     const prior = this.#seek
     const seek = { intent: null, mpdRevision, identity, previous, origin }
-    const comparison = this.#seekComparison(seek, input.completionBudget?.requestBytes, basis)
-    if (!comparison) return null
-    const missing = missingBackupTransfers({
-      ...comparison,
-      candidate: this.#capacityEvidence(host, 'video'),
-    })
+    const missing = this.#backupAllowance(seek, host, input.completionBudget?.requestBytes, basis)
     if (!missing) return null
     // Preserve only a backup URL that the player explicitly requested.
     const choices = ranking.filter(

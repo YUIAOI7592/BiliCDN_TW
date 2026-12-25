@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Bilibili CDN 台灣優化
 // @namespace    BiliCDN_TW
-// @version      2.4.2
+// @version      2.4.3
 // @description  台灣 CDN 與播放整合：自動選路、香港節點、起播與健康量測、慢請求重試及三頁控制中心
 // @author       jiyunshi <chocosensei214@gmail.com>
 // @license      MIT
@@ -710,7 +710,8 @@
     return speed(Math.min(fast, slow, values.at(-1)) * (values.length === 1 ? 0.7 : 1));
   }
   __name(conservativeEwma, "conservativeEwma");
-  var evidenceMetrics = /* @__PURE__ */ __name((evidence, now, basis) => {
+  var evidenceMetrics = /* @__PURE__ */ __name((evidence, now, basis) => evidenceWithPayload(evidence, now, basis).metrics, "evidenceMetrics");
+  function evidenceWithPayload(evidence, now, basis) {
     const unique = /* @__PURE__ */ new Map();
     for (const sample of pruneSamples(evidence?.samples ?? [], now))
       unique.set(sample.requestId || `${sample.at}:${sample.source}:${sample.outcome}`, sample);
@@ -728,13 +729,13 @@
       const timing = sampleTiming(sample.bytes, sample.elapsedMs, sample.ttfbMs);
       if (!timing || sample.ttfbMs === null) return [];
       const rate = speed(timing.bytes * 8 / (timing.elapsedMs - sample.ttfbMs) / 1e3);
-      return rate === null ? [] : [{ rate, ttfb: sample.ttfbMs }];
+      return rate === null ? [] : [{ rate, bytes: timing.bytes, ttfb: sample.ttfbMs }];
     });
     const revalidationRequired = !!evidence?.circuitUntil && evidence.circuitUntil <= now;
     const recentFailure = failures.some((sample) => now - sample.at < PROVEN_FAILURE_QUIET_MS);
     const state = evidence && evidence.circuitUntil > now ? "circuit-open" : successes.length >= 2 && !recentFailure ? "proven" : successes.length ? "usable" : failures.length ? "degraded" : "unknown";
     const capacityConfidence = revalidationRequired ? "revalidation" : freshCount >= 2 ? "sufficient" : freshCount === 1 ? "provisional" : throughput.length ? "historical" : "missing";
-    return {
+    const metrics = {
       state,
       capacityConfidence,
       revalidationRequired,
@@ -748,7 +749,9 @@
       safePayloadMbps: conservativeEwma(payload.map((row) => row.rate)),
       predictionTtfbMs: payload.length ? Math.max(...payload.map((row) => row.ttfb)) : null
     };
-  }, "evidenceMetrics");
+    return { metrics, payload };
+  }
+  __name(evidenceWithPayload, "evidenceWithPayload");
 
   // src-v2/state/network-store.ts
   var NETWORK_KEY = "bilicdn.v2.network";
@@ -3622,12 +3625,35 @@
   };
 
   // src-v2/domain/seek-route.ts
+  function seekPayload(bodies, requestBytes, baseline) {
+    if (bodies.length < 3) return baseline;
+    const rates = bodies.map((body) => body.rate);
+    if (Math.min(...rates) * 1.25 > Math.max(...rates)) return baseline;
+    const comparable = bodies.every((body) => body.bytes < requestBytes) ? bodies.filter((body) => body.bytes >= requestBytes / 2) : bodies;
+    const recent = (comparable.length >= 3 ? comparable : bodies).slice(-4);
+    const lower = recent.map((body) => body.rate).sort((a, b) => a - b)[1];
+    const latest = rates.at(-1), previous = rates.at(-2), earlier = rates.at(-3);
+    const trend = latest < previous && previous < earlier && latest * 1.25 <= earlier ? latest * Math.max(0.75, latest / previous, previous / earlier) : latest;
+    const recovered = recent.slice(-2).every((body) => body.rate >= 1.25 * lower);
+    return recovered ? Math.min(baseline, trend) : Math.min(baseline, lower, trend);
+  }
+  __name(seekPayload, "seekPayload");
   function transferMetrics(evidence, input) {
     if (evidence?.kind !== "video") return null;
     const samples = evidence.samples.filter(
       (sample) => sample.requestId && sample.source === "transport" && sample.outcome === "success" && sample.timingBasis === input.timingBasis && input.now - sample.at <= FRESH_EVIDENCE_MS && Number.isFinite(sample.ttfbMs) && sampleTiming(sample.bytes, sample.elapsedMs, sample.ttfbMs)
     );
-    return evidenceMetrics({ ...evidence, samples }, input.now, input.timingBasis);
+    const { metrics, payload } = evidenceWithPayload(
+      { ...evidence, samples },
+      input.now,
+      input.timingBasis
+    );
+    if (input.timingBasis !== "xhr-terminal" || !input.requestBytes || !metrics.safePayloadMbps)
+      return metrics;
+    return {
+      ...metrics,
+      safePayloadMbps: seekPayload(payload, input.requestBytes, metrics.safePayloadMbps)
+    };
   }
   __name(transferMetrics, "transferMetrics");
   function seekCapacity(evidence, input) {
@@ -3648,22 +3674,22 @@
     };
   }
   __name(seekCapacity, "seekCapacity");
-  function slowOrigin(input) {
+  function comparableOrigin(input) {
     if (!input.grouped || (input.requestBytes ?? 0) < MIN_THROUGHPUT_BYTES || input.timingBasis !== "fetch-consumer" && input.timingBasis !== "xhr-terminal" || !Number.isFinite(input.requiredMbps) || input.requiredMbps <= 0 || input.current?.host === input.candidate?.host)
       return null;
-    const current = seekCapacity(input.current, input);
-    return current && !adequateCapacity(current) ? current : null;
+    return seekCapacity(input.current, input);
   }
-  __name(slowOrigin, "slowOrigin");
-  function missingBackupTransfers(input) {
-    if (!slowOrigin(input)) return 0;
+  __name(comparableOrigin, "comparableOrigin");
+  function missingBackupTransfers(input, stableBuffer = false) {
+    const current = comparableOrigin(input);
+    if (!current || adequateCapacity(current) && !stableBuffer) return 0;
     const metrics = transferMetrics(input.candidate, input);
     if (metrics?.state === "circuit-open" || metrics?.revalidationRequired) return 0;
     return Math.max(0, 2 - (metrics?.freshSpeedCount ?? 0));
   }
   __name(missingBackupTransfers, "missingBackupTransfers");
   function seekRouteCompletion(input) {
-    const current = slowOrigin(input);
+    const current = comparableOrigin(input);
     if (!current) return null;
     const next = seekCapacity(input.candidate, input);
     return next && adequateCapacity(next) && improvesSlowRoute(current, next) ? next.estimatedCompletionMs : null;
@@ -5060,6 +5086,7 @@
     }
     networkChanged() {
       this.#seek = null;
+      this.#playbackFacts = null;
       this.#backupBudget = null;
       this.#networkWork = /* @__PURE__ */ new WeakSet();
       this.#challengeProposals = /* @__PURE__ */ new WeakMap();
@@ -5139,7 +5166,10 @@
       if (decision.reason === "seek-trial" || decision.reason === "mpd-backup") {
         const seek = this.#seek;
         const owner = this.#ownership.owner(request);
-        return !!owner && seek?.identity === context && seek.trial?.decision === decision && !seek.trial.accepted && this.#trialCurrent(seek, owner) && this.#requested.get("video") === owner;
+        if (!owner || seek?.identity !== context || seek.trial?.decision !== decision) return false;
+        if (!seek.intent && !this.#backupAllowance(seek, owner.targetHost, owner.expectedBytes, owner.timingBasis))
+          seek.trial.samplingExpired = true;
+        return !seek.trial.accepted && this.#trialCurrent(seek, owner) && this.#requested.get("video") === owner;
       }
       if (decision.reason === "range-alternative") {
         const owner = this.#ownership.owner(request);
@@ -5179,7 +5209,7 @@
         return;
       const seek = this.#seek;
       if (seek?.trial?.request === owner) {
-        if (!seek.trial.accepted && this.#trialCurrent(seek, owner) && this.#requested.get("video") === owner)
+        if (!seek.trial.accepted && !seek.trial.samplingExpired && this.#trialCurrent(seek, owner) && this.#requested.get("video") === owner)
           seek.trial.accepted = true;
         return;
       }
@@ -5204,7 +5234,8 @@
       if (owner.routePolicyRevision !== this.#policyRevision || owner.authorityRevision !== this.vault.identity(owner.representation)?.authorityRevision || this.#requested.get("video") !== owner || this.#acceptedVideo === owner || this.#planRevisions.get(owner.representation) !== owner.routeRevision)
         return;
       const previous = this.#acceptedVideo;
-      this.#acceptedVideo = owner;
+      const temporaryOriginal = owner.routeType === "root-original" && owner.attributionStatus === "matched" && previous?.targetHost === owner.targetHost && previous.selectionRevision === owner.selectionRevision && previous.routeRevision === owner.routeRevision && previous.decisionId !== owner.decisionId && previous.decisionId === this.#plans.get(owner.representation)?.id && this.#sameNetwork(previous);
+      if (!temporaryOriginal) this.#acceptedVideo = owner;
       this.#supplyOwners.add(owner);
       this.#mediaRanges.video.accepted(owner, identity, !!move && move.rangeReturn);
       this.#slow.started(owner, previous);
@@ -5511,6 +5542,7 @@
       const next = Number.isFinite(rate) && rate > 0 ? rate : 2;
       if (this.#seek && (this.#seek.intent?.rate ?? this.#effectiveRate) !== next) this.#seek = null;
       if (next !== this.#effectiveRate) {
+        this.#playbackFacts = null;
         this.#resetSupply();
         this.#slow.invalidate();
         this.#circuits.invalidate("rate-changed");
@@ -5637,6 +5669,7 @@
         sampledTick: facts.sampledTick,
         playbackRate: facts.playbackRate,
         bufferAheadSec: facts.bufferAheadSec,
+        stablePlayback: facts.stablePlayback === true,
         playbackRevision: facts.playbackRevision
       });
       if (this.#playbackRevision !== facts.playbackRevision) this.#resetSupply();
@@ -7446,6 +7479,16 @@
       const exact = candidate.handle && this.vault.resolve(candidate.handle, context);
       return !!exact && !!this.vault.mpdEntry(context, exact);
     }
+    #backupAllowance(seek, host, requestBytes, basis) {
+      const comparison = this.#seekComparison(seek, requestBytes, basis);
+      if (!comparison || this.#effectiveRate !== 1 && this.#effectiveRate !== 2) return 0;
+      const facts = this.#playbackFacts;
+      const budget = this.completionBudget(seek.identity.representation, requestBytes ?? null, basis);
+      return missingBackupTransfers(
+        { ...comparison, candidate: this.#capacityEvidence(host, "video") },
+        facts?.stablePlayback === true && this.#playbackFacts === facts && facts.playbackRate === this.#effectiveRate && (budget?.playableBufferSec ?? 0) >= 12
+      );
+    }
     #playerBackup(identity, source, mpdRevision, input, ranking, avoided, previous, origin, tick) {
       const parsed = parseMediaUrl(source);
       const basis = input.completionBudget?.timingBasis;
@@ -7459,12 +7502,7 @@
         return null;
       const prior = this.#seek;
       const seek = { intent: null, mpdRevision, identity, previous, origin };
-      const comparison = this.#seekComparison(seek, input.completionBudget?.requestBytes, basis);
-      if (!comparison) return null;
-      const missing = missingBackupTransfers({
-        ...comparison,
-        candidate: this.#capacityEvidence(host, "video")
-      });
+      const missing = this.#backupAllowance(seek, host, input.completionBudget?.requestBytes, basis);
       if (!missing) return null;
       const choices = ranking.filter(
         ({ candidate, eligible }) => eligible && candidate.host === host && this.#mpdCandidate(identity, candidate, source) && (candidate.type === "catalog-generated" || candidate.handle && this.vault.resolve(candidate.handle, identity) === parsed.url.href)
@@ -9877,6 +9915,7 @@
         sampledTick,
         playbackRate: video.playbackRate,
         bufferAheadSec: video.bufferAheadSec,
+        stablePlayback: active && watchdog === "healthy" && !this.recovery.isRecovering() && stableProgress(this.#progress.ticks, this.#progress.elapsedMs, 10),
         playbackRevision,
         playableBufferSec: video.playableBufferSec
       } : null;

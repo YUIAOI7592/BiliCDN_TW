@@ -7769,6 +7769,56 @@
       "sha256": "928e9eb3b5655639e38382f6739d99dd8f886efc8cdc5e4b212c5f397cd6c0f1",
       "archivedBytes": 22120,
       "archivedSha256": "928e9eb3b5655639e38382f6739d99dd8f886efc8cdc5e4b212c5f397cd6c0f1"
+    },
+    {
+      "originalPath": "Release/v2.4.2/BUILD_MANIFEST_v2.4.2.json",
+      "archivedPath": "archive/retired/releases/Release/v2.4.2/BUILD_MANIFEST_v2.4.2.json",
+      "kind": "release",
+      "encoding": "raw",
+      "bytes": 15817,
+      "sha256": "bb57b7c3eec56cf09ffba1f18568221df60d9ae3f4222701a41152bc9dfe160b",
+      "archivedBytes": 15817,
+      "archivedSha256": "bb57b7c3eec56cf09ffba1f18568221df60d9ae3f4222701a41152bc9dfe160b"
+    },
+    {
+      "originalPath": "Release/v2.4.2/BiliCDN_TW.user.js",
+      "archivedPath": "archive/retired/releases/Release/v2.4.2/BiliCDN_TW.user.js",
+      "kind": "release",
+      "encoding": "raw",
+      "bytes": 727870,
+      "sha256": "c44514635e7f9f4b3826c07569325730755a06abe3c313043b7c3fe1ee96ad43",
+      "archivedBytes": 727870,
+      "archivedSha256": "c44514635e7f9f4b3826c07569325730755a06abe3c313043b7c3fe1ee96ad43"
+    },
+    {
+      "originalPath": "Release/v2.4.2/CHANGELOG_v2.4.2.md",
+      "archivedPath": "archive/retired/releases/Release/v2.4.2/CHANGELOG_v2.4.2.md",
+      "kind": "release",
+      "encoding": "raw",
+      "bytes": 86841,
+      "sha256": "f5df60c7709dfb5ade5df290c2ed18b1db1866528e35c44e8c89289e608c69d1",
+      "archivedBytes": 86841,
+      "archivedSha256": "f5df60c7709dfb5ade5df290c2ed18b1db1866528e35c44e8c89289e608c69d1"
+    },
+    {
+      "originalPath": "Release/v2.4.2/SHA256SUMS_v2.4.2.txt",
+      "archivedPath": "archive/retired/releases/Release/v2.4.2/SHA256SUMS_v2.4.2.txt",
+      "kind": "release",
+      "encoding": "raw",
+      "bytes": 412,
+      "sha256": "b9b2c46135c2727acb06dcae704c806d63506ba17d83f52d4cd356e9105a9b2e",
+      "archivedBytes": 412,
+      "archivedSha256": "b9b2c46135c2727acb06dcae704c806d63506ba17d83f52d4cd356e9105a9b2e"
+    },
+    {
+      "originalPath": "Release/v2.4.2/TEST_REPORT_v2.4.2.md",
+      "archivedPath": "archive/retired/releases/Release/v2.4.2/TEST_REPORT_v2.4.2.md",
+      "kind": "release",
+      "encoding": "raw",
+      "bytes": 22782,
+      "sha256": "b73bca17d86b18e95b300d3e6eb3fbe4618780c376538d1fe29f58bea6c886ae",
+      "archivedBytes": 22782,
+      "archivedSha256": "b73bca17d86b18e95b300d3e6eb3fbe4618780c376538d1fe29f58bea6c886ae"
     }
   ],
   "removedPaths": [
@@ -9206,34 +9256,64 @@
       "sha256": "928e9eb3b5655639e38382f6739d99dd8f886efc8cdc5e4b212c5f397cd6c0f1"
     },
     {
-      "path": "Release/v2.4.2/BUILD_MANIFEST_v2.4.2.json",
+      "path": "archive/retired/releases/Release/v2.4.2/BUILD_MANIFEST_v2.4.2.json",
       "encoding": "raw",
       "bytes": 15817,
       "sha256": "bb57b7c3eec56cf09ffba1f18568221df60d9ae3f4222701a41152bc9dfe160b"
     },
     {
-      "path": "Release/v2.4.2/BiliCDN_TW.user.js",
+      "path": "archive/retired/releases/Release/v2.4.2/BiliCDN_TW.user.js",
       "encoding": "raw",
       "bytes": 727870,
       "sha256": "c44514635e7f9f4b3826c07569325730755a06abe3c313043b7c3fe1ee96ad43"
     },
     {
-      "path": "Release/v2.4.2/CHANGELOG_v2.4.2.md",
+      "path": "archive/retired/releases/Release/v2.4.2/CHANGELOG_v2.4.2.md",
       "encoding": "raw",
       "bytes": 86841,
       "sha256": "f5df60c7709dfb5ade5df290c2ed18b1db1866528e35c44e8c89289e608c69d1"
     },
     {
-      "path": "Release/v2.4.2/SHA256SUMS_v2.4.2.txt",
+      "path": "archive/retired/releases/Release/v2.4.2/SHA256SUMS_v2.4.2.txt",
       "encoding": "raw",
       "bytes": 412,
       "sha256": "b9b2c46135c2727acb06dcae704c806d63506ba17d83f52d4cd356e9105a9b2e"
     },
     {
-      "path": "Release/v2.4.2/TEST_REPORT_v2.4.2.md",
+      "path": "archive/retired/releases/Release/v2.4.2/TEST_REPORT_v2.4.2.md",
       "encoding": "raw",
       "bytes": 22782,
       "sha256": "b73bca17d86b18e95b300d3e6eb3fbe4618780c376538d1fe29f58bea6c886ae"
+    },
+    {
+      "path": "Release/v2.4.3/BUILD_MANIFEST_v2.4.3.json",
+      "encoding": "raw",
+      "bytes": 15817,
+      "sha256": "0e0686940695f2181240aea9525c815b7d55167cf847b4b1d3c5f0324d5c7f8b"
+    },
+    {
+      "path": "Release/v2.4.3/BiliCDN_TW.user.js",
+      "encoding": "raw",
+      "bytes": 730826,
+      "sha256": "0297978b713e30aee08bace834260fafd9fbbf91564124b961c0a690c6e29700"
+    },
+    {
+      "path": "Release/v2.4.3/CHANGELOG_v2.4.3.md",
+      "encoding": "raw",
+      "bytes": 87949,
+      "sha256": "e0b3a3985cd9c402b60cc0a10f1e5f5e9021e600bce673340b3ba0d3ee29922d"
+    },
+    {
+      "path": "Release/v2.4.3/SHA256SUMS_v2.4.3.txt",
+      "encoding": "raw",
+      "bytes": 412,
+      "sha256": "cf3dc38a61d93722325a702f0f839ff3b24990f8a652f39c11474a0b814fda25"
+    },
+    {
+      "path": "Release/v2.4.3/TEST_REPORT_v2.4.3.md",
+      "encoding": "raw",
+      "bytes": 27758,
+      "sha256": "2d8f340efb628c2961b419583de651fba0904cbb05386e795c6d4253060e3657"
     }
   ],
   "localManifest": "archive/retired/local/2026-11-09-compaction/private-manifest.json",
@@ -19295,6 +19375,44 @@
           "path": "archive/retired/releases/Release/v2.4.1/TEST_REPORT_v2.4.1.md",
           "bytes": 22120,
           "sha256": "928e9eb3b5655639e38382f6739d99dd8f886efc8cdc5e4b212c5f397cd6c0f1"
+        }
+      ]
+    },
+    {
+      "path": "archive/retired/bundles/public-release-v2.4.2-2026-12-25.tar.gz",
+      "bytes": 199618,
+      "sha256": "4caa1824078d0cfc79e4a323bf32c2dfd08cdacd9e11a5175f9659598f20ca64",
+      "tarBytes": 860160,
+      "inventory": {
+        "path": "_archive-manifests/public-release-v2.4.2-2026-12-25.json",
+        "bytes": 1026,
+        "sha256": "a53ffacdd13f4c8079d4a9bbe7bf5dae47013cd83df8522c8b4e3d30dab85d40"
+      },
+      "files": [
+        {
+          "path": "archive/retired/releases/Release/v2.4.2/BUILD_MANIFEST_v2.4.2.json",
+          "bytes": 15817,
+          "sha256": "bb57b7c3eec56cf09ffba1f18568221df60d9ae3f4222701a41152bc9dfe160b"
+        },
+        {
+          "path": "archive/retired/releases/Release/v2.4.2/BiliCDN_TW.user.js",
+          "bytes": 727870,
+          "sha256": "c44514635e7f9f4b3826c07569325730755a06abe3c313043b7c3fe1ee96ad43"
+        },
+        {
+          "path": "archive/retired/releases/Release/v2.4.2/CHANGELOG_v2.4.2.md",
+          "bytes": 86841,
+          "sha256": "f5df60c7709dfb5ade5df290c2ed18b1db1866528e35c44e8c89289e608c69d1"
+        },
+        {
+          "path": "archive/retired/releases/Release/v2.4.2/SHA256SUMS_v2.4.2.txt",
+          "bytes": 412,
+          "sha256": "b9b2c46135c2727acb06dcae704c806d63506ba17d83f52d4cd356e9105a9b2e"
+        },
+        {
+          "path": "archive/retired/releases/Release/v2.4.2/TEST_REPORT_v2.4.2.md",
+          "bytes": 22782,
+          "sha256": "b73bca17d86b18e95b300d3e6eb3fbe4618780c376538d1fe29f58bea6c886ae"
         }
       ]
     }
