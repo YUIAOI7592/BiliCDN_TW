@@ -10,7 +10,7 @@
 
 ## 版本
 
-- [v2.4.0 網路分組、智慧緩衝與拖曳加速（2026-12-25）](TEST_REPORT.md#驗收結論)及[公開交付核對](TEST_REPORT.md#v240-公開交付核對2026-12-25)。
+- [v2.4.0 網路分組、智慧緩衝與拖曳加速（2026-12-25）](TEST_REPORT.md#驗收結論)、[公開交付核對](TEST_REPORT.md#v240-公開交付核對2026-12-25)及[更新後實機驗收](TEST_REPORT.md#v240-iab-r1)。
 - [v2.3.4 內建節點預設、控制中心簡化與公開交付核對（2026-12-13）](../archive/retired/docs/TEST_REPORT_HISTORY.md#v234-完整正文保存2026-12-25)。
 - [v2.3.3 影音分段傳輸可靠性改善與公開交付核對（2026-12-13）](../archive/retired/docs/TEST_REPORT_HISTORY.md#v233-完整正文保存2026-12-13)。
 - [v2.3.2 自動選路穩定性與防震盪（2026-12-13）](../archive/retired/docs/TEST_REPORT_HISTORY.md#v232-完整正文保存2026-12-13)。
@@ -391,6 +391,8 @@
 
 ### 版本安裝紀錄
 
+- [v2.4.0 正式腳本核身、分組、4K 雙倍速播放與拖曳](TEST_REPORT.md#v240-iab-r1)。
+
 - [v2.2.17 R1 採樣、尋位後解除抑制與未出現分支](../archive/retired/docs/TEST_REPORT_HISTORY.md#v2217-r1-採樣與抑制專項2026-11-11)。
 
 - [v2.2.6 R1：基本播放、數值、三頁、Native 保存與清理](../archive/retired/docs/TEST_REPORT_HISTORY.md#v226-r1-安裝驗收2026-11-02)
@@ -458,7 +460,7 @@
 
 ## 日期
 
-- 2026-12-25 的 [v2.4.0 播放與網路整合](TEST_REPORT.md#驗收結論)。
+- 2026-12-25 的 [v2.4.0 播放與網路整合](TEST_REPORT.md#驗收結論)及[實機播放結果](TEST_REPORT.md#v240-iab-r1)。
 - 2026-12-13 的 [v2.3.4 預設節點與維護工具](../archive/retired/docs/TEST_REPORT_HISTORY.md#v234-完整正文保存2026-12-25)。
 - 2026-12-13 的 [v2.3.3 影音分段傳輸可靠性改善](../archive/retired/docs/TEST_REPORT_HISTORY.md#v233-完整正文保存2026-12-13)。
 - 2026-12-13 的 [v2.3.2 自動選路穩定性與防震盪](../archive/retired/docs/TEST_REPORT_HISTORY.md#v232-完整正文保存2026-12-13)。
