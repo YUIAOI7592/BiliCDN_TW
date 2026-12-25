@@ -1,6 +1,10 @@
 import { RetryEvidence } from './retry-evidence.ts'
 import { type SeekRouteIntent } from '../playback/recovery-contracts.ts'
-import { missingBackupTransfers, seekRouteCompletion } from '../../domain/seek-route.ts'
+import {
+  missingBackupTransfers,
+  prepareSeekComparison,
+  seekRouteCompletion,
+} from '../../domain/seek-route.ts'
 import type { BufferSupply } from '../../domain/dynamic-buffer.ts'
 import { ConnectionRecovery } from './connection-recovery.ts'
 import {
@@ -29,6 +33,7 @@ import { type SettingsReader } from '../../state/settings-contracts.ts'
 import { appliedRoute, classifyRequestSource, catalogRequestEligible } from './request-policy.ts'
 import {
   catalogRestrictions,
+  temporaryRoute,
   catalogCandidates,
   type HardRestriction,
 } from '../../domain/route-policy.ts'
@@ -186,6 +191,7 @@ export class RouteCoordinator implements RouteCoordinatorPort {
   #unlockedNative = new Map<RepresentationId, Set<string>>()
   #listeners = new Set<(event: DomainEvent) => void>()
   #hostLockedStreams = new Set<string>()
+  #acceptedLocked = new WeakSet<object>()
   #startupIncompatible = new Map<string, Set<string>>()
   #streamPlans = new Map<string, RouteDecision>()
   #latest = new Map<string, RouteTransferSnapshot>()
@@ -264,6 +270,7 @@ export class RouteCoordinator implements RouteCoordinatorPort {
     this.#backupBudget = null
     this.#networkWork = new WeakSet()
     this.#challengeProposals = new WeakMap()
+    this.#connection.networkChanged(this.clock.now())
     this.#slow.networkChanged()
     this.#resetSupply()
     this.#retryEvidence.reset()
@@ -341,6 +348,16 @@ export class RouteCoordinator implements RouteCoordinatorPort {
   fixedDispatchCurrent(request: RequestContext, applied: AppliedRouteDecision): boolean {
     const { context, decision } = applied
     if (!this.#decisionAllowed(decision, context, request.kind)) return false
+    if (applied.lockedEntry) {
+      const owner = this.#ownership.owner(request)
+      return (
+        !!owner?.kind &&
+        this.#requested.get(owner.kind) === owner &&
+        owner.decisionId === decision.id &&
+        owner.lockedEntry === applied.lockedEntry &&
+        this.#lockedCurrent(owner)
+      )
+    }
     if (decision.reason === 'seek-trial' || decision.reason === 'mpd-backup') {
       const seek = this.#seek
       const owner = this.#ownership.owner(request)
@@ -452,6 +469,11 @@ export class RouteCoordinator implements RouteCoordinatorPort {
         identity.authorityRevision !== owner.authorityRevision)
     )
       return
+    if (owner.lockedEntry) {
+      if (!this.#lockedCurrent(owner)) return
+      this.#acceptedLocked.add(owner)
+      if (owner.lockedEntry.role === 'backup') return
+    }
     const seek = this.#seek
     if (seek?.trial?.request === owner) {
       if (
@@ -1844,7 +1866,9 @@ export class RouteCoordinator implements RouteCoordinatorPort {
         : this.vault.mpdEntry(result.context, target.url.href))
     ) {
       const temporary =
-        result.decision.reason === 'seek-trial' || result.decision.reason === 'mpd-backup'
+        result.decision.reason === 'seek-trial' ||
+        result.decision.reason === 'mpd-backup' ||
+        result.lockedEntry?.role === 'backup'
       return { ...result, mpdRange: Object.freeze({ revision: mpdRevision, temporary }) }
     }
     return eligible && this.#isTrustedMediaResource(target, result.context)
@@ -1905,7 +1929,7 @@ export class RouteCoordinator implements RouteCoordinatorPort {
     const context = match.status === 'matched' ? match.context : null
     const kind = context?.kind ?? kindHint ?? null
     if (streamKey && this.#hostLockedStreams.has(streamKey))
-      return this.#applyHostLocked(url, parsed, context, streamKey, kind, demand)
+      return this.#applyHostLocked(url, parsed, context, streamKey, kind, ranges)
     const playbackDemand =
       demand ?? this.#demandFor(context?.representation ?? null, kind ?? 'video')
     let decision = context
@@ -2025,34 +2049,99 @@ export class RouteCoordinator implements RouteCoordinatorPort {
     return this.#mediaRangeResult(result, !!ranges.mediaRange, ranges.mpdRevision)
   }
 
+  #lockedCurrent(request: RequestContext): boolean {
+    const { representation, lockedEntry, targetHost, kind } = request
+    const identity = representation && this.vault.identity(representation)
+    const state = this.session.get()
+    if (
+      !identity ||
+      !lockedEntry ||
+      !kind ||
+      identity.kind !== kind ||
+      request.generation !== state.generation ||
+      request.epoch !== state.epoch ||
+      request.attributionSource !== 'exact' ||
+      request.attributionStatus !== 'matched' ||
+      !this.#sameNetwork(request) ||
+      request.authorityRevision !== identity.authorityRevision ||
+      request.routePolicyRevision !== this.#policyRevision ||
+      this.isCatalogOnly() ||
+      this.settings.get().disabled ||
+      this.session.get().disabled ||
+      this.#hardRestriction(targetHost, kind) ||
+      this.vault.isInvalid(identity.representation, targetHost)
+    )
+      return false
+    const url = this.vault.resolve(lockedEntry.handle, identity)
+    const entry = url && this.vault.exactEntry(identity, url)
+    if (
+      !url ||
+      !entry ||
+      entry.role !== lockedEntry.role ||
+      entry.handle !== lockedEntry.handle ||
+      parseMediaUrl(url)?.host !== targetHost ||
+      this.#incompatible(url, targetHost) ||
+      !this.#hostLockedStreams.has(mediaIdentity(url) ?? '')
+    )
+      return false
+    return (
+      request.routeRevision === (this.#planRevisions.get(identity.representation) ?? 0) &&
+      (kind !== 'video' || this.#ownership.selection?.revision === request.selectionRevision) &&
+      (entry.role === 'backup' ||
+        this.#plans.get(identity.representation)?.id === request.decisionId)
+    )
+  }
+
   #applyHostLocked(
     url: string,
     parsed: NonNullable<ReturnType<typeof parseMediaUrl>>,
     context: RouteIdentity | null,
     streamKey: string,
     kind: MediaKind | null,
-    demand?: PlaybackDemand,
+    ranges: RequestRanges,
   ): AppliedRouteDecision {
     const original = context ? (this.vault.rootUrl(context.representation) ?? url) : url
     const originalHost = parseMediaUrl(original)?.host ?? parsed.host
-    const hard = this.#hardRestriction(originalHost, kind)
-    if (hard && context) {
-      const fallback = this.#choose(
-        context,
-        demand ?? this.#demandFor(context.representation, context.kind),
-        'watchdog',
-        originalHost,
-      )
-      const safe = this.#materialize(original, fallback, context)
-      const target = safe ? parseMediaUrl(safe)?.host : null
-      if (
-        safe &&
-        target &&
-        target !== originalHost &&
-        !this.#hardRestriction(target, context.kind)
-      ) {
-        this.#savePlan(context.representation, fallback)
-        return { decision: fallback, url: safe, context, streamKey, sourceHost: originalHost }
+    const hard =
+      this.#hardRestriction(originalHost, kind) ??
+      (this.#incompatible(original, originalHost) ||
+      (context && this.vault.isInvalid(context.representation, originalHost))
+        ? 'host-lock'
+        : null)
+    // The lock forbids another generated target. An exact website request can
+    // still deliver its own selected original or independently listed backup.
+    if (
+      context &&
+      !this.#incompatible(url, parsed.host) &&
+      !this.vault.isInvalid(context.representation, parsed.host) &&
+      !this.#hardRestriction(parsed.host, kind)
+    ) {
+      const entry = this.vault.exactEntry(context, parsed.url.href)
+      const plan = this.#currentPlan(context.representation)
+      const primary =
+        entry?.role === 'primary' &&
+        plan?.action === 'pass' &&
+        plan.target.type === 'selected-original' &&
+        plan.target.candidate.handle === entry.handle &&
+        plan.host === parsed.host &&
+        this.#decisionAllowed(plan, context, kind)
+      if (entry && (primary || (entry.role === 'backup' && parsed.host !== originalHost))) {
+        const decision = primary ? plan : this.#pass('locked-backup', parsed.host, context.kind)
+        this.#remember(decision.id)
+        return this.#mediaRangeResult(
+          {
+            decision,
+            url,
+            context,
+            streamKey,
+            sourceHost: parsed.host,
+            lockedEntry: entry,
+            attributionStatus: 'matched',
+            attributionSource: 'exact',
+          },
+          !!ranges.mediaRange,
+          ranges.mpdRevision,
+        )
       }
     }
     const decision = hard
@@ -2370,6 +2459,27 @@ export class RouteCoordinator implements RouteCoordinatorPort {
         return !evidence || !evidence.updatedAt || now - evidence.updatedAt >= 6 * 60 * 60 * 1000
       })
     if (!selected) return null
+    // Claims take precedence. A previous probe in this round cannot be probed
+    // again, but its newly saved capacity can already satisfy the standby need.
+    if (!prioritized && context.kind === 'video') {
+      const plan =
+        this.#planIdentities.get(representation) === context
+          ? this.#plans.get(representation)
+          : null
+      const primary = plan && plan.action !== 'block' ? plan.host : currentHost
+      if (
+        primary &&
+        this.#healthRanking(context).some(
+          (row) =>
+            row.eligible &&
+            row.candidate.host !== primary &&
+            row.candidate.host !== currentHost &&
+            !avoided?.has(row.candidate.host) &&
+            adequateCapacity(row),
+        )
+      )
+        return null
+    }
     const url =
       selected.type === 'catalog-generated'
         ? replaceUrlHost(root, selected.host)
@@ -2864,6 +2974,49 @@ export class RouteCoordinator implements RouteCoordinatorPort {
           this.vault.identity(observation.representation)?.authorityRevision ===
             observation.request.authorityRevision) &&
         this.#sameNetwork(receipt)
+      if (observation.request?.lockedEntry) {
+        const owner = this.#ownership.owner(observation.request)
+        if (
+          !owner?.lockedEntry ||
+          !this.#acceptedLocked.has(owner) ||
+          !valid() ||
+          !this.#lockedCurrent(owner)
+        )
+          return
+        if (owner.lockedEntry.role === 'backup') {
+          // Independent website delivery grants a speed sample only. No failure,
+          // recovery, circuit credit, retry, selection or affinity effects.
+          if (
+            (!owner.mediaRangeEligible && !owner.mpdRange?.temporary) ||
+            !seekTrialMatches(owner, observation) ||
+            !seekTrialDelivered(owner, observation)
+          )
+            return
+          const result = classifyTransportResult(observation)
+          if (
+            result.type !== 'success' ||
+            result.sample.ttfbMs === null ||
+            !circuitCreditEligible(observation, result.sample)
+          )
+            return
+          // A website-selected backup cannot clear a due revalidation.
+          const canLearn = () =>
+            valid() &&
+            this.#lockedCurrent(owner) &&
+            !this.evidence.get(result.host, result.kind)?.circuitUntil
+          if (!canLearn()) return
+          const saved = await this.evidence.commit(
+            result.host,
+            result.kind,
+            result.sample,
+            receipt,
+            canLearn,
+          )
+          if (saved.status === 'unconfirmed')
+            throw saved.error ?? Error('Evidence write unconfirmed')
+          return
+        }
+      }
       const catalogObserved = (): boolean =>
         catalogObservationAllowed(this.isCatalogOnly(), observation)
       const controlsCurrent = (): boolean =>
@@ -3755,19 +3908,7 @@ export class RouteCoordinator implements RouteCoordinatorPort {
       !this.#slowOwnerCurrent(representation, plan.host, 'challenge')
     )
       return false
-    const input = this.#selectionPool(context, this.settings.get().catalogOverrides)
-    if (!input) return false
-    const ranking = rankRoutes(
-      {
-        ...input,
-        demand: this.#demandFor(representation, 'video'),
-        fixedHost: null,
-        current: null,
-        boundary: 'request',
-        failedHost: null,
-      },
-      this.clock.now(),
-    )
+    const ranking = this.#healthRanking(context)
     return (
       ranking.some(
         (row) => row.eligible && row.candidate.host === plan.host && recentCapacity(row),
@@ -3775,6 +3916,22 @@ export class RouteCoordinator implements RouteCoordinatorPort {
       !ranking.some((row) => row.eligible && adequateCapacity(row)) &&
       this.#plans.get(representation) === plan &&
       this.#slowOwnerCurrent(representation, plan.host, 'challenge')
+    )
+  }
+
+  #healthRanking(context: RouteIdentity): readonly RouteRankingEntry[] {
+    const input = this.#selectionPool(context, this.settings.get().catalogOverrides)
+    if (!input) return []
+    return rankRoutes(
+      {
+        ...input,
+        demand: this.#demandFor(context.representation, 'video'),
+        fixedHost: null,
+        current: null,
+        boundary: 'request',
+        failedHost: null,
+      },
+      this.clock.now(),
     )
   }
 
@@ -4044,7 +4201,7 @@ export class RouteCoordinator implements RouteCoordinatorPort {
       this.#ownership.selection?.phase !== 'confirmed' ||
       this.#ownership.selection.revision !== origin.selectionRevision ||
       this.session.get().representation !== origin.representation ||
-      !this.evidence.grouped?.()
+      !this.#sameNetwork(origin)
     )
       return
     const mpdRevision = this.vault.mpdRevision(identity)
@@ -4069,7 +4226,7 @@ export class RouteCoordinator implements RouteCoordinatorPort {
         !this.networkProtected('video') &&
         !this.settings.get().fixedHost &&
         this.recoveryEligible(origin) &&
-        this.evidence.grouped?.() === true &&
+        this.#sameNetwork(origin) &&
         this.session.get().representation === identity.representation &&
         this.vault.identity(identity.representation) === identity &&
         (seek.mpdRevision === null || this.vault.mpdRevision(identity) === seek.mpdRevision) &&
@@ -4165,7 +4322,6 @@ export class RouteCoordinator implements RouteCoordinatorPort {
     return (
       demand && {
         now: this.clock.now(),
-        grouped: this.evidence.grouped?.() === true,
         requestBytes: requestBytes ?? null,
         timingBasis,
         requiredMbps: demand.requiredMbps,
@@ -4327,7 +4483,8 @@ export class RouteCoordinator implements RouteCoordinatorPort {
       input.completionBudget?.requestBytes,
       input.completionBudget?.timingBasis,
     )
-    if (!comparison) return null
+    const compare = comparison && prepareSeekComparison(comparison)
+    if (!compare) return null
     const choices = ranking.flatMap((row) => {
       const host = row.candidate.host
       if (
@@ -4338,10 +4495,7 @@ export class RouteCoordinator implements RouteCoordinatorPort {
         this.#slow.returning(host, tick)
       )
         return []
-      const ms = seekRouteCompletion({
-        ...comparison,
-        candidate: this.#capacityEvidence(host, 'video'),
-      })
+      const ms = compare(this.#capacityEvidence(host, 'video'))
       return ms === null || (entry && !this.#mpdCandidate(context, row.candidate, source))
         ? []
         : [{ row, ms }]
@@ -4671,13 +4825,7 @@ export class RouteCoordinator implements RouteCoordinatorPort {
   ): void {
     this.#remember(decision.id)
     // Only requestStarted can reserve a capacity proposal. A callback may already have superseded it.
-    if (
-      decision.reason === 'slow-alternative' ||
-      decision.reason === 'range-alternative' ||
-      decision.reason === 'seek-trial' ||
-      decision.reason === 'mpd-backup'
-    )
-      return
+    if (temporaryRoute(decision.reason)) return
     if (context) {
       this.#savePlan(context.representation, decision)
       this.#requestedRepresentations.add(context.representation)

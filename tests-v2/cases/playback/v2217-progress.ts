@@ -412,7 +412,8 @@ test('V2217 health: actual Measurement waits for twenty observations and twenty 
           probes++
           return {
             bytes: 262144,
-            elapsedMs: 100,
+            // The full three-probe round requires an unmet standby demand.
+            elapsedMs: 1000,
             ttfbMs: 5,
             status: 206,
             directRange: true,

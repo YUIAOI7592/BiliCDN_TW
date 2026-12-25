@@ -219,11 +219,10 @@ class ControlElement extends PageNode {
   }
   focus() {}
 }
-export const zoneUrl = 'https://api.bilibili.com/x/web-interface/zone'
+const zoneUrl = 'https://api.bilibili.com/x/web-interface/zone'
 export class ArtifactPage extends ComparisonPage {
   fetchHandler: ((request: Request) => Promise<Response>) | null = null
   readonly zoneRequests: Request[] = []
-  zoneHandler: ((request: Request) => Promise<Response>) | null = null
   readonly wire: WireSend[] = []
   manualXhr = false
   nextSendError: Error | null = null
@@ -309,11 +308,12 @@ export class ArtifactPage extends ComparisonPage {
   }
   override async fetch(input: string | URL | Request, init?: RequestInit): Promise<Response> {
     // ComparisonPage classifies every non-website request as a CDN probe.
-    // Keep the exact, non-Range network lookup visible as a separate request.
-    if (input instanceof Request && !init && input.url === zoneUrl && !input.headers.has('range')) {
-      this.zoneRequests.push(input)
+    // Count every attempt to use the retired endpoint, regardless of Request construction.
+    const url = input instanceof Request ? input.url : String(input)
+    if (url.split(/[?#]/, 1)[0] === zoneUrl) {
+      this.zoneRequests.push(new Request(input, init))
       this.record('dispatch', 'zone', 'other', 'api.bilibili.com', 'platform')
-      return this.zoneHandler ? await this.zoneHandler(input) : new Response(null, { status: 503 })
+      return new Response(null, { status: 503 })
     }
     if (this.fetchHandler) return await this.fetchHandler(new Request(input, init))
     return await super.fetch(input, init)

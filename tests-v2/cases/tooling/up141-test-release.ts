@@ -70,9 +70,10 @@ async function validation(t: TestContext, storage = new FakeStorage()) {
   const calls: RangeProbeInput[] = []
   const pending: ReturnType<typeof deferred<RangeProbeResult>>[] = []
   let hold = false
-  const result = (): RangeProbeResult => ({
+  const result = (startup = false): RangeProbeResult => ({
     bytes: 384 * 1024,
-    elapsedMs: 100,
+    // Health work needs a complete, sub-demand sample to exercise the full round.
+    elapsedMs: startup ? 100 : 1000,
     ttfbMs: 10,
     status: 206,
     directRange: true,
@@ -86,7 +87,7 @@ async function validation(t: TestContext, storage = new FakeStorage()) {
       {
         read: async (input) => {
           calls.push(input)
-          if (!hold) return result()
+          if (!hold) return result(input.completionReason === 'startup-sample-complete')
           const item = deferred<RangeProbeResult>()
           pending.push(item)
           return await item.promise
@@ -289,7 +290,7 @@ for (const kind of ['health', 'startup'] as const)
     notify()
     assert.ok(v.calls.every((row) => !row.signal.aborted))
     for (let i = 0; i < 3; i++) {
-      v.pending[i]?.resolve(v.result())
+      v.pending[i]?.resolve(v.result(kind === 'startup'))
       await nextTurn()
     }
     await gate

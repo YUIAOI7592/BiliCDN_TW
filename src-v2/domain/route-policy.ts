@@ -1,6 +1,13 @@
 import { DEFAULT_UNAVAILABLE_HOSTS, TRUSTED_CATALOG } from './catalog.ts'
 import { type CatalogCandidate } from './route-model.ts'
 import { type MediaKind } from './model.ts'
+/** A temporary target needs a dispatch recheck and cannot replace the current plan on prepare. */
+export const temporaryRoute = (reason: string): boolean =>
+  reason === 'slow-alternative' ||
+  reason === 'range-alternative' ||
+  reason === 'seek-trial' ||
+  reason === 'mpd-backup'
+
 export interface RestrictionFacts {
   readonly black: boolean
   readonly dead: boolean

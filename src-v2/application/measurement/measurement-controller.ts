@@ -1,6 +1,4 @@
 import { stableProgress } from '../../domain/playback-progress.ts'
-import { NetworkDetection } from './network-detection.ts'
-import type { NetworkDetectionPorts } from './measurement-contracts.ts'
 import {
   probeResultUsable,
   evaluatedProbeResult,
@@ -115,9 +113,6 @@ export class MeasurementController implements MeasurementPort {
     host: null,
   })
 
-  readonly #detection?: NetworkDetection
-  #detectedFor: MeasurementStatus['representation'] = null
-
   constructor(
     private readonly routes: MeasurementRoutes,
     private readonly meta: MeasurementMetadataPort,
@@ -131,35 +126,7 @@ export class MeasurementController implements MeasurementPort {
     private readonly ids?: RuntimeIdPort,
     private readonly readStartupSeeking?: () => boolean | null,
     private readonly isActuallyVisible: () => boolean = () => true,
-    network?: NetworkDetectionPorts,
-  ) {
-    if (network) this.#detection = new NetworkDetection(network, scheduler, monotonicNow)
-  }
-
-  notePlaybackInfo(): void {
-    if (this.#disposed || !this.#detection) return
-    const owner = this.#marker
-    this.scheduler.microtask(() => {
-      if (!this.#disposed && owner === this.#marker) this.#detection?.playback()
-    })
-  }
-
-  noteConnectivity(online: boolean): void {
-    this.#detection?.connectivity(online)
-  }
-
-  holdNetworkQuery(): () => void {
-    const release = this.#detection?.hold()
-    return () => {
-      release?.()
-      this.#detectedFor = null
-    }
-  }
-
-  networkPreferenceChanged(): void {
-    this.#detectedFor = null
-    this.#detection?.reset()
-  }
+  ) {}
 
   #networkRevision = 0
   networkChanged(): void {
@@ -186,9 +153,6 @@ export class MeasurementController implements MeasurementPort {
     })
   }
   reset(reason: 'generation' | 'disabled' | 'route-policy-changed' = 'generation'): void {
-    this.#detectedFor = null
-    if (reason === 'disabled') this.#detection?.reset()
-    else this.#detection?.endPlayback()
     this.cancel(reason)
     this.#closeStartup(reason)
     this.#startupQualifiedHosts = []
@@ -203,7 +167,6 @@ export class MeasurementController implements MeasurementPort {
   }
   dispose(): void {
     this.#disposed = true
-    this.#detection?.dispose()
     this.reset()
   }
   #closeStartup(reason: string): void {
@@ -489,7 +452,7 @@ export class MeasurementController implements MeasurementPort {
       networkRevision !== this.#networkRevision ||
       controller.signal.reason === 'network-changed'
     ) {
-      // A first lookup may settle while startup is pending. Release this waiter using
+      // Connectivity may change while startup is pending. Release this waiter using
       // the current legal pool without re-probing or reporting network exhaustion.
       const revision = this.#networkRevision
       const fallback = this.routes.startupFallback(url, new Set())
@@ -763,19 +726,6 @@ export class MeasurementController implements MeasurementPort {
   tick(status: MeasurementStatus): void {
     if (this.#disposed) return
     this.#lastStatus = status
-    if (
-      this.#detection &&
-      status.generationActive &&
-      !status.disabled &&
-      !status.seeking &&
-      status.progressObservation === 'progress' &&
-      status.representation &&
-      status.representation !== this.#detectedFor
-    ) {
-      this.#detectedFor = status.representation
-      this.#detection.playback()
-      if (this.#disposed || this.#lastStatus !== status) return
-    }
     if (this.#networkProtected()) {
       if (this.#running || this.#planning) this.cancel('network-protected')
       if (this.#startupLease.phase === 'reserved' || this.#startupLease.phase === 'probing')

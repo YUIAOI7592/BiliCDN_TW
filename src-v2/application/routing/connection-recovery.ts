@@ -40,6 +40,11 @@ export class ConnectionRecovery {
   capacityCutoff(kind: MediaKind) {
     return this.#since.get(kind)
   }
+  networkChanged(now: number): void {
+    // Retire pre-transition capacity without rewriting history or resetting outage budgets.
+    this.#since.set('video', now)
+    this.#since.set('audio', now)
+  }
   restored(kind: MediaKind) {
     return this.#restored.get(kind)
   }

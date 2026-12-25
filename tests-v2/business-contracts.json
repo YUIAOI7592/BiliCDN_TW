@@ -91,12 +91,12 @@
     },
     {
       "id": "v242-mpd-lifetime",
-      "rule": "送出前與保存時核對同一清單、影音歸屬、網路分組及操作，重讀相同清單保留冷卻。",
+      "rule": "送出前與保存時核對同一清單、影音歸屬、連線狀態及操作，重讀相同清單保留冷卻。",
       "tests": [
         ["application", "V242 MPD: input shared with another quality before completion cannot change affinity"],
         ["application", "V242 MPD: target shared with another quality before dispatch cannot change affinity"],
         ["application", "V242 MPD: list invalidates a trial while saving evidence"],
-        ["application", "V242 MPD: group invalidates a trial while saving evidence"],
+        ["application", "V242 MPD: reconnect invalidates a trial while saving evidence"],
         ["application", "V242 MPD: goal invalidates a trial while saving evidence"],
         ["application", "V242 MPD: trial ownership expires before dispatch even if the replacement list has the same URL"],
         ["application", "V242 MPD: rechecking the same video list retains the active identity and switch cooldown"]
@@ -114,13 +114,13 @@
     },
     {
       "id": "v241-seek-eligibility",
-      "rule": "可信尋位可在舊請求尚忙時選路，僅比較同組同計時方式的近期實傳。小於 64 KiB 的片段保留機會。",
+      "rule": "可信尋位可在舊請求尚忙時選路，僅比較相同計時方式的近期實傳。小於 64 KiB 的片段保留機會。",
       "tests": [
         ["application", "V241 SeekRoute busy release admits one early request without a wake at 1x"],
         ["application", "V241 SeekRoute busy release admits one early request without a wake at 2x"],
         ["application", "V241 seek route: a short range keeps the original route and reserves the first measurable video transfer"],
         ["domain", "V241 seek route requires two recent real transfers per video host"],
-        ["domain", "V241 seek route compares only grouped video transfers with the same timing basis"],
+        ["domain", "V244 seek route compares shared video transfers with the same timing basis"],
         ["domain", "V243 seek route requires adequate candidate supply and both improvement thresholds"]
       ]
     },
@@ -143,7 +143,7 @@
       "tests": [
         ["application", "V241 SeekRoute buffered data while saving ends eligibility but preserves the delivered target"],
         ["application", "V241 seek route: rechecks landed across the evidence write"],
-        ["application", "V241 seek route: rechecks new group across the evidence write"],
+        ["application", "V241 seek route: rechecks reconnect across the evidence write"],
         ["application", "V241 seek route: rechecks new drag across the evidence write"],
         ["application", "V241 seek route: rechecks changed representation across the evidence write"]
       ]
@@ -170,35 +170,65 @@
       ]
     },
     {
-      "id": "v240-network-query",
-      "rule": "只在有效播放及重新連線時辨識，拒絕逾時與晚到結果。停用等待鎖時也停止查詢。",
+      "id": "v244-shared-records",
+      "rule": "以共用速度紀錄支援比速與緩衝，停用地區查詢與分組讀寫。斷線及重連撤銷既有樣本資格，保留故障保護。",
       "tests": [
-        ["measurement-state", "V240 zone limits disclosure and groups by region and ISP only"],
-        ["measurement-state", "V240 integration only valid trusted playurl schedules a nonblocking lookup in its own generation"],
-        ["measurement-state", "V240 zone rejects redirected, oversized, malformed or incomplete responses"],
-        ["measurement-state", "V240 detection coalesces work, expires on playback and rejects late network replies"],
-        ["measurement-state", "V240 integration suppresses lookup before a pending disable acquires the settings lock"],
-        ["measurement-state", "V240 integration representation changes throttle queries and remote opt-out aborts the active lookup"],
-        ["measurement-state", "V240 integration rejects stale settings and retires unfinished work on content reset"]
+        ["measurement-state", "V244 connectivity: playurl, progress and reconnect need no zone lookup or legacy preference"],
+        ["control-center", "V244 UI neither restores the retired grouping switch nor creates a legacy preference"],
+        ["application", "V244 seek route: recent shared history authorizes a switch without a zone"],
+        ["state", "V244 shared: ignore retired speed rows and preserve common history with legacy enabled=true"],
+        ["state", "V244 shared: ignore retired speed rows and preserve common history with legacy enabled=false"],
+        ["state", "V244 shared: changed connectivity invalidates pending success under the evidence lock"],
+        ["state", "V244 shared: keep twelve samples, inclusive TTL and no extra key even without coordination"],
+        ["state", "V244 shared: a matching write revision cannot confirm a missing transfer"],
+        ["state", "V244 shared: a rejected legacy clear never silently reports success or loses common records"],
+        ["state", "V244 shared: reject non-host and untrusted fields and preserve history when saving fails"],
+        ["state", "V244 shared: retire pre-transition capacity and reject late transfer and startup samples"],
+        ["state", "V244 shared: a stale committed health challenge cannot learn or retry the same station after switching"],
+        ["state", "V244 shared: a switch during startup selects from the new pool without late learning or extra probes"]
       ]
     },
     {
-      "id": "v240-network-performance",
-      "rule": "分組有限且只分隔效能。關閉選擇跨舊版與清除學習保留，舊組速度、晚到工作及故障處置不混用。",
+      "id": "v244-locked-delivery",
+      "rule": "內建站拒絕後，只有精確符合目前原線方案的派送可確認主站。獨立授權的合法備站可依網站請求直送，完整交付只記速。",
       "tests": [
-        ["control-center", "V240 UI grouping rejects synthetic input, preserves opt-out on clear and resets explicitly"],
-        ["state", "V240 groups: separate speed, TTFB and media across A to B to A while preserving ungrouped and circuit state"],
-        ["state", "V240 groups: delayed commits and another tab cannot restore grouping after disable, clear or old-version saves"],
-        ["state", "V240 groups: four bounded groups, twelve samples, inclusive TTL and unreadable preferences fail closed"],
-        ["state", "V240 groups: paired A to B to A choices avoid stale host selection under reversed throughput"],
-        ["state", "V240 groups: a stale committed health challenge cannot learn or retry the same station after switching"]
+        ["application", "V244 403: a due backup still needs independent revalidation after delivery"],
+        ["application", "V244 403: forbidden preserves the locked resource boundary"],
+        ["application", "V244 403: invalid preserves the locked resource boundary"],
+        ["application", "V244 403: reconnect preserves the locked resource boundary"],
+        ["application", "V244 403: generation preserves the locked resource boundary"],
+        ["application", "V244 403: fixed preserves the locked resource boundary"],
+        ["application", "V244 403: catalog only preserves the locked resource boundary"],
+        ["application", "V244 403: exact MPD origin and backup retain distinct ownership"],
+        ["application", "V244 403: exact API origin and backup retain distinct ownership"],
+        ["application", "V244 403: truncated backup cannot update evidence or replace the plan"],
+        ["application", "V244 403: redirected backup cannot update evidence or replace the plan"],
+        ["application", "V244 403: cancelled backup cannot update evidence or replace the plan"],
+        ["application", "V244 403: failure backup cannot update evidence or replace the plan"],
+        ["application", "V244 403: stale backup cannot update evidence or replace the plan"],
+        ["application", "V244 403: blocked backup cannot update evidence or replace the plan"],
+        ["application", "V244 403: rejected backup cannot update evidence or replace the plan"],
+        ["application", "V244 403: unmeasured backup cannot update evidence or replace the plan"]
+      ]
+    },
+    {
+      "id": "v244-demand-health",
+      "rule": "一般探索只在缺少足速合法備站時執行，隔離到期重驗優先，沒有實際工作不消耗額度。",
+      "tests": [
+        ["measurement-state", "V244 health: adequate standby skips exploration without spending cursor or cooldown"],
+        ["measurement-state", "V244 health: only a due isolation is revalidated when another standby is adequate"],
+        ["measurement-state", "V244 health: a fast primary alone starts exploration and the first adequate sample stops it"],
+        ["measurement-state", "V244 health: fast standby cannot stop exploration when stale"],
+        ["measurement-state", "V244 health: fast standby cannot stop exploration when forbidden"],
+        ["measurement-state", "V244 health: fast standby cannot stop exploration when isolated"],
+        ["measurement-state", "V244 health: fast standby cannot stop exploration when invalid"]
       ]
     },
     {
       "id": "v240-buffer",
-      "rule": "依近期同組影音實傳及碼率估算緩衝，遵守 180 秒、240 MB 與額外 60 MB 上限，只還原仍持有的欄位。",
+      "rule": "依近期影音實傳及碼率估算緩衝，遵守 180 秒、240 MB 與額外 60 MB 上限，只還原仍持有的欄位。",
       "tests": [
-        ["state", "V240 groups: dynamic buffer uses matching direct ordinary deliveries and invalidates them on rate or group changes"],
+        ["state", "V244 shared: dynamic buffer uses matching direct ordinary deliveries and invalidates them on rate or connectivity changes"],
         ["application", "V240 buffer caps use original media seconds, combined bps and remaining duration"],
         ["application", "V240 buffer 1x respects a 20 second SDK starting target and restores it"],
         ["application", "V240 buffer 2x respects a 20 second SDK starting target and restores it"],

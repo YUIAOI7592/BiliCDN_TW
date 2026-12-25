@@ -68,6 +68,10 @@ export interface SignedRouteVaultPort {
   register(input: RegisterRepresentationInput): RepresentationId | null
   retainPlayerManifest(current?: ReadonlySet<RepresentationId>): void
   mpdRevision(identity: RouteIdentity): number | null
+  exactEntry(
+    identity: RouteIdentity,
+    url: string,
+  ): { readonly handle: SignedRouteHandle; readonly role: 'primary' | 'backup' } | null
   mpdEntry(
     identity: RouteIdentity,
     url: string,

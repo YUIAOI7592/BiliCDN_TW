@@ -1,3 +1,4 @@
+import { temporaryRoute } from '../../domain/route-policy.ts'
 import { playurlRequestContext } from '../../domain/playurl-content.ts'
 import { MediaActivity } from './media-activity.ts'
 import {
@@ -172,10 +173,8 @@ export class TransportContext {
   fixedDispatchCurrent(request: RequestContext, applied: AppliedRouteDecision): boolean {
     return (
       (!this.settings.get().fixedHost &&
-        applied.decision.reason !== 'slow-alternative' &&
-        applied.decision.reason !== 'seek-trial' &&
-        applied.decision.reason !== 'mpd-backup' &&
-        applied.decision.reason !== 'range-alternative') ||
+        !applied.lockedEntry &&
+        !temporaryRoute(applied.decision.reason)) ||
       this.routes.fixedDispatchCurrent(request, applied)
     )
   }
@@ -281,6 +280,7 @@ export class TransportContext {
           Number.isSafeInteger(expectedBytes) && (expectedBytes ?? 0) > 0 ? expectedBytes : null,
         ...(timingBasis ? { timingBasis } : {}),
         ...(applied.mediaRangeEligible ? { mediaRangeEligible: true as const } : {}),
+        ...(applied.lockedEntry && { lockedEntry: applied.lockedEntry }),
         ...(applied.mpdRange ? { mpdRange: applied.mpdRange } : {}),
       }),
     )

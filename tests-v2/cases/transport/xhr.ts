@@ -11,7 +11,6 @@ import { RouteCoordinator } from '../../../src-v2/application/routing/route-coor
 import { SessionStore } from '../../../src-v2/state/session-store.ts'
 import { RestrictionStore } from '../../../src-v2/state/restriction-store.ts'
 import { EVIDENCE_KEY, EvidenceStore } from '../../../src-v2/state/evidence-store.ts'
-import { NetworkStore } from '../../../src-v2/state/network-store.ts'
 import { SignedRouteVault } from '../../../src-v2/state/signed-route-vault.ts'
 import { testScope } from '../../support/scope.ts'
 import { deferred } from '../../support/deferred.ts'
@@ -55,7 +54,6 @@ const payload = (sourceUrl = originalUrl) => ({
 interface TimeoutRetryCase {
   readonly native: boolean
   readonly mpd?: boolean
-  readonly grouped?: boolean
   readonly fixed?: boolean
   readonly sourceUrl: string
   readonly storage: SharedEvidenceStorage
@@ -326,10 +324,8 @@ async function fixture(
     state = session.beginGeneration(false),
     vault = new SignedRouteVault()
   vault.reset(state.generation, state.epoch)
-  const network = timeoutCase?.grouped ? scope.own(new NetworkStore(storage, now)) : undefined
-  if (network) assert.ok(network.select('c'.repeat(64)))
   const restrictions = scope.own(new RestrictionStore(storage, now)),
-    evidence = scope.own(new EvidenceStore(storage, now, createRuntimeIds(), network))
+    evidence = scope.own(new EvidenceStore(storage, now, createRuntimeIds()))
   const routes = new RouteCoordinator(
     { now, monotonicNow: now },
     session,
@@ -581,13 +577,7 @@ test('V231 strict fixed XHR late eligibility read cannot dispatch a replacement 
   assert.deepEqual(xhr.sentUrls, [ordinaryUrl])
 })
 
-async function timeoutRetryFixture(
-  t: TestContext,
-  native: boolean,
-  fixed = false,
-  grouped = false,
-  mpd = false,
-) {
+async function timeoutRetryFixture(t: TestContext, native: boolean, fixed = false, mpd = false) {
   const first = native ? 'upos-hz-mirrorakam.akamaized.net' : TRUSTED_CATALOG[0]
   const alternative = 'upos-sz-mirrorbos.bilivideo.com'
   const source = new URL(originalUrl)
@@ -599,7 +589,6 @@ async function timeoutRetryFixture(
     sourceUrl: source.href,
     alternative,
     storage,
-    grouped,
     mpd,
   })
   if (native) {
@@ -644,7 +633,7 @@ async function timeoutRetryFixture(
 
 for (const native of [false, true]) {
   test(`V241 seek route: pre-opened XHR keeps Range and timeout and awaits body native=${native}`, async (t) => {
-    const f = await timeoutRetryFixture(t, native, false, true)
+    const f = await timeoutRetryFixture(t, native)
     await f.finishWrite()
     const headers = (xhr: InstanceType<typeof f.NativeXhr>) => {
       f.clock.advance(20)
@@ -663,7 +652,7 @@ for (const native of [false, true]) {
       headers(first)
       await complete(first, 980)
       await f.evidence.record(f.alternative, 'video', {
-        requestId: 'grouped-alternative-' + n,
+        requestId: 'shared-alternative-' + n,
         at: f.now(),
         source: 'transport',
         outcome: 'success',
@@ -700,7 +689,7 @@ for (const native of [false, true]) {
 
 for (const result of ['complete', 'shifted', 'aborted', 'timeout', 'redirected', 'short'] as const)
   test(`V242 MPD: pre-opened XHR with ${result} body never grants Range or retry rights`, async (t) => {
-    const f = await timeoutRetryFixture(t, false, false, true, true)
+    const f = await timeoutRetryFixture(t, false, false, true)
     await f.finishWrite()
     const flush = async () => {
       await f.finishWrite()

@@ -185,7 +185,8 @@ for (const outcome of ['success', '416', 'cancelled'] as const)
             if (outcome === 'cancelled') return await pending.promise
             return {
               bytes: outcome === '416' ? 0 : input.limit,
-              elapsedMs: 100,
+              // A complete but sub-demand sample keeps all three range comparisons eligible.
+              elapsedMs: 1000,
               ttfbMs: 5,
               status: outcome === '416' ? 416 : 206,
               directRange: outcome !== '416',

@@ -10,13 +10,11 @@ import { adequateCapacity, improvesSlowRoute } from './route-capacity.ts'
 import { predictCompletionMs } from './route-completion.ts'
 
 interface SeekRouteInput {
-  readonly grouped: boolean
   readonly now: number
   readonly requestBytes: number | null
   readonly timingBasis: TimingBasis | undefined
   readonly requiredMbps: number
   readonly current: RouteEvidence | null
-  readonly candidate: RouteEvidence | null
 }
 
 /** Only completed XHR bodies expose a terminal time independent of Fetch consumer pauses. */
@@ -100,19 +98,22 @@ function seekCapacity(evidence: RouteEvidence | null, input: SeekRouteInput) {
 
 function comparableOrigin(input: SeekRouteInput) {
   if (
-    !input.grouped ||
     (input.requestBytes ?? 0) < MIN_THROUGHPUT_BYTES ||
     (input.timingBasis !== 'fetch-consumer' && input.timingBasis !== 'xhr-terminal') ||
     !Number.isFinite(input.requiredMbps) ||
-    input.requiredMbps <= 0 ||
-    input.current?.host === input.candidate?.host
+    input.requiredMbps <= 0
   )
     return null
   return seekCapacity(input.current, input)
 }
 
+interface SeekPair extends SeekRouteInput {
+  readonly candidate: RouteEvidence | null
+}
+
 /** A player-selected backup can supply missing observations but never a comparison by itself. */
-export function missingBackupTransfers(input: SeekRouteInput, stableBuffer = false): number {
+export function missingBackupTransfers(input: SeekPair, stableBuffer = false): number {
+  if (input.current?.host === input.candidate?.host) return 0
   const current = comparableOrigin(input)
   if (!current || (adequateCapacity(current) && !stableBuffer)) return 0
   const metrics = transferMetrics(input.candidate, input)
@@ -120,12 +121,19 @@ export function missingBackupTransfers(input: SeekRouteInput, stableBuffer = fal
   return Math.max(0, 2 - (metrics?.freshSpeedCount ?? 0))
 }
 
-/** The caller supplies both hosts from the same active network group and owns route eligibility. */
-export function seekRouteCompletion(input: SeekRouteInput): number | null {
+/** Reuse the origin only for this ranking. Rebuild after evidence changes. */
+export function prepareSeekComparison(input: SeekRouteInput) {
   const current = comparableOrigin(input)
   if (!current) return null
-  const next = seekCapacity(input.candidate, input)
-  return next && adequateCapacity(next) && improvesSlowRoute(current, next)
-    ? next.estimatedCompletionMs
-    : null
+  return (candidate: RouteEvidence | null): number | null => {
+    if (candidate?.host === input.current?.host) return null
+    const next = seekCapacity(candidate, input)
+    return next && adequateCapacity(next) && improvesSlowRoute(current, next)
+      ? next.estimatedCompletionMs
+      : null
+  }
+}
+
+export function seekRouteCompletion(input: SeekPair): number | null {
+  return prepareSeekComparison(input)?.(input.candidate) ?? null
 }

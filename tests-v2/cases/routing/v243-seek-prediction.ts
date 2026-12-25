@@ -37,7 +37,6 @@ function compare(candidate: RouteEvidence, requestBytes = 12_000_000) {
     samples: origin.samples.map((sample) => ({ ...sample, timingBasis })),
   }
   return seekRouteCompletion({
-    grouped: true,
     now,
     timingBasis,
     requiredMbps: 10,

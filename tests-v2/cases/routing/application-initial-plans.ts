@@ -107,9 +107,10 @@ test('cold startup preserves the legal original until preflight completes [2]', 
     false,
   )
   const fallback = f.routes.apply(root)
-  assert.ok(fallback.url)
-  assert.notEqual(fallback.url, root)
-  assert.notEqual(fallback.decision.host, new URL(root).host)
+  // The site did not choose a backup. Do not generate a new target after the lock.
+  assert.equal(fallback.url, null)
+  assert.equal(fallback.decision.action, 'block')
+  assert.equal(fallback.decision.reason, 'black')
 })
 
 test('many quality groups retain plans across snapshot reads [3]', (t) => {

@@ -394,7 +394,8 @@ async function checkFallbackObservation(t: TestContext): Promise<void> {
     at: base.now,
     source: 'transport',
     outcome: 'success',
-    throughputMbps: 10,
+    // Fresh but below demand, so ordinary exploration remains necessary.
+    throughputMbps: 0.25,
     ttfbMs: 1,
     failureKind: null,
   })

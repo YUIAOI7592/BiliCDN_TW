@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Bilibili CDN 台灣優化
 // @namespace    BiliCDN_TW
-// @version      2.4.3
+// @version      2.4.4
 // @description  台灣 CDN 與播放整合：自動選路、香港節點、起播與健康量測、慢請求重試及三頁控制中心
 // @author       jiyunshi <chocosensei214@gmail.com>
 // @license      MIT
@@ -319,7 +319,6 @@
   function createControlReadModel(sources) {
     const read = /* @__PURE__ */ __name(() => Object.freeze({
       settings: sources.settings.get(),
-      networkEnabled: sources.network?.enabled() ?? true,
       session: sources.session.get(),
       monitor: sources.monitor.snapshot(),
       recovery: sources.recovery.snapshot(),
@@ -355,7 +354,6 @@
           const source = sources[kind];
           return source.subscribe ? [source.subscribe(() => listener(kind))] : [];
         });
-        if (sources.network) stops.push(sources.network.subscribe(() => listener("settings")));
         return () => {
           for (const stop of stops) stop();
         };
@@ -402,9 +400,9 @@
     if (url.pathname.includes("/live-bvc/")) return { url, host, kind: "live", replaceable: false };
     if (url.pathname.startsWith("/v1/resource"))
       return { url, host, kind: "resource", replaceable: false };
-    const label2 = host.split(".")[0] ?? "";
+    const label = host.split(".")[0] ?? "";
     const nonDefaultPort = !!url.port && url.port !== "80" && url.port !== "443";
-    const pcdn = /\.mcdn\.bilivideo\.(?:com|cn|net)$/i.test(host) || isKnownPcdnHost(host) || PCDN_HOSTS.has(host) || label2.startsWith("upos-") && label2.includes("302") || String(url.searchParams.get("os") ?? "").toLowerCase() === "mcdn" || IPV4_RE.test(host) && nonDefaultPort;
+    const pcdn = /\.mcdn\.bilivideo\.(?:com|cn|net)$/i.test(host) || isKnownPcdnHost(host) || PCDN_HOSTS.has(host) || label.startsWith("upos-") && label.includes("302") || String(url.searchParams.get("os") ?? "").toLowerCase() === "mcdn" || IPV4_RE.test(host) && nonDefaultPort;
     if (pcdn) return { url, host, kind: "pcdn", replaceable: true };
     if (nonDefaultPort || IPV4_RE.test(host))
       return { url, host, kind: "suspected-pcdn", replaceable: false };
@@ -566,410 +564,6 @@
     }
   };
 
-  // src-v2/adapters/network-zone.ts
-  var ZONE_URL = "https://api.bilibili.com/x/web-interface/zone";
-  var MAX_ZONE_BYTES = 16384;
-  var label = /* @__PURE__ */ __name((s) => typeof s === "string" && s.length <= 96 && !/[\u0000-\u001f\u007f]/.test(s) ? s.trim().toLowerCase() : "", "label");
-  async function zoneKey(body) {
-    const value = JSON.parse(body);
-    if (value?.code !== 0) return null;
-    const data = value.data;
-    const country = label(data?.country_code) || label(data?.country);
-    const province = label(data?.province);
-    const isp = label(data?.isp);
-    if (!country || !isp || data.province != null && data.province !== "" && !province) return null;
-    const bytes = new TextEncoder().encode(JSON.stringify([country, province, isp]));
-    const digest = await crypto.subtle.digest("SHA-256", bytes);
-    return Array.from(new Uint8Array(digest), (n) => n.toString(16).padStart(2, "0")).join("");
-  }
-  __name(zoneKey, "zoneKey");
-  var ZoneReader = class {
-    constructor(dispatch) {
-      this.dispatch = dispatch;
-    }
-    dispatch;
-    static {
-      __name(this, "ZoneReader");
-    }
-    async lookup(signal) {
-      try {
-        if (signal.aborted) return null;
-        const request = new Request(ZONE_URL, {
-          credentials: "omit",
-          redirect: "error",
-          referrerPolicy: "no-referrer",
-          cache: "no-store",
-          signal
-        });
-        if (signal.aborted) return null;
-        const response = await this.dispatch(request);
-        const reader = response.body?.getReader();
-        if (!reader) return null;
-        let complete = false;
-        try {
-          if (signal.aborted || response.redirected || response.url !== ZONE_URL || response.status !== 200)
-            return null;
-          const decoder = new TextDecoder("utf-8", { fatal: true });
-          let text3 = "", bytes = 0;
-          while (!signal.aborted) {
-            const chunk = await reader.read();
-            if (chunk.done) {
-              complete = true;
-              return signal.aborted ? null : await zoneKey(text3 + decoder.decode());
-            }
-            bytes += chunk.value.byteLength;
-            if (!chunk.value.byteLength || bytes > MAX_ZONE_BYTES) return null;
-            text3 += decoder.decode(chunk.value, { stream: true });
-          }
-          return null;
-        } finally {
-          if (!complete) void reader.cancel().catch(() => void 0);
-          reader.releaseLock();
-        }
-      } catch {
-        return null;
-      }
-    }
-  };
-
-  // src-v2/domain/circuit-policy.ts
-  var CIRCUIT_OBSERVATION_MS = 3e5;
-  var CIRCUIT_SUCCESS_GAP_MS = 12e4;
-  var CIRCUIT_SETTLEMENT_GRACE_MS = 6e4;
-  var CIRCUIT_PENDING_LIMIT = 64;
-  var CIRCUIT_BACKOFF_MS = Object.freeze([6e5, 18e5, 72e5, 216e5]);
-  var sameCircuitStamp = /* @__PURE__ */ __name((a, b) => !!a && !!b && a.generation === b.generation && a.recordId === b.recordId && a.revision === b.revision, "sameCircuitStamp");
-  var startCircuitWindow = /* @__PURE__ */ __name((id2, stamp, now) => Object.freeze({
-    id: id2,
-    stamp,
-    start: now,
-    deadline: now + CIRCUIT_OBSERVATION_MS,
-    hardDeadline: now + CIRCUIT_OBSERVATION_MS + CIRCUIT_SETTLEMENT_GRACE_MS,
-    lastSuccess: now
-  }), "startCircuitWindow");
-  function advanceCircuitWindow(period, now) {
-    if (!period) return { period: null, reason: "awaiting-new-transfer" };
-    const reason = !Number.isFinite(now) || now < period.lastSuccess ? "clock-invalid" : now >= period.hardDeadline ? "settlement-expired" : now - period.lastSuccess > CIRCUIT_SUCCESS_GAP_MS ? "success-gap-expired" : null;
-    return { period: reason ? null : period, reason };
-  }
-  __name(advanceCircuitWindow, "advanceCircuitWindow");
-  var circuitWindowReady = /* @__PURE__ */ __name((period, now, pending) => advanceCircuitWindow(period, now).period !== null && now >= period.deadline && period.lastSuccess >= period.deadline && pending === 0, "circuitWindowReady");
-  function failedCircuit(level, until, now) {
-    const next = Math.min(4, Math.max(0, Math.ceil(level)) + 1);
-    return { circuitLevel: next, circuitUntil: Math.max(until, now + CIRCUIT_BACKOFF_MS[next - 1]) };
-  }
-  __name(failedCircuit, "failedCircuit");
-
-  // src-v2/domain/evidence.ts
-  var EVIDENCE_TTL_MS = 24 * 60 * 60 * 1e3;
-  var FRESH_EVIDENCE_MS = 5 * 60 * 1e3;
-  var MAX_EVIDENCE_SAMPLES = 12;
-  var MIN_THROUGHPUT_BYTES = 64 * 1024;
-  var PROVEN_FAILURE_QUIET_MS = 30 * 60 * 1e3;
-  var positive2 = /* @__PURE__ */ __name((value) => typeof value === "number" && Number.isFinite(value) && value > 0, "positive");
-  var speed = /* @__PURE__ */ __name((value) => positive2(value) ? Math.min(1e5, value) : null, "speed");
-  function sampleTiming(bytes, elapsedMs, ttfbMs) {
-    if (!Number.isSafeInteger(bytes) || !positive2(bytes) || !positive2(elapsedMs)) return null;
-    if (ttfbMs != null && (typeof ttfbMs !== "number" || !Number.isFinite(ttfbMs) || ttfbMs < 0 || ttfbMs >= elapsedMs))
-      return null;
-    return { bytes, elapsedMs };
-  }
-  __name(sampleTiming, "sampleTiming");
-  var emptyEvidence = /* @__PURE__ */ __name((host, kind) => ({
-    host,
-    kind,
-    samples: Object.freeze([]),
-    circuitLevel: 0,
-    circuitUntil: 0,
-    updatedAt: 0
-  }), "emptyEvidence");
-  var pruneSamples = /* @__PURE__ */ __name((samples, now) => Object.freeze(
-    samples.filter(
-      (sample) => Number.isFinite(sample.at) && sample.at <= now && now - sample.at <= EVIDENCE_TTL_MS
-    ).sort(
-      (a, b) => a.at - b.at || (a.requestId < b.requestId ? -1 : a.requestId > b.requestId ? 1 : 0)
-    ).slice(-MAX_EVIDENCE_SAMPLES)
-  ), "pruneSamples");
-  var hasSpeed = /* @__PURE__ */ __name((sample) => sample.outcome === "success" && speed(sample.throughputMbps) !== null && (sample.bytes === void 0 || sample.bytes >= MIN_THROUGHPUT_BYTES), "hasSpeed");
-  var addEvidenceSample = /* @__PURE__ */ __name((evidence, sample, now) => {
-    const samples = pruneSamples([...evidence.samples, Object.freeze({ ...sample })], now);
-    const failed = sample.outcome === "failure", verified = hasSpeed(sample);
-    const circuit = failed ? failedCircuit(evidence.circuitLevel, evidence.circuitUntil, now) : {
-      circuitLevel: evidence.circuitLevel,
-      circuitUntil: verified && evidence.circuitUntil <= now ? 0 : evidence.circuitUntil
-    };
-    return Object.freeze({ ...evidence, samples, ...circuit, updatedAt: now });
-  }, "addEvidenceSample");
-  function conservativeEwma(values) {
-    if (!values.length) return null;
-    let fast = values[0], slow = fast;
-    for (const value of values.slice(1)) {
-      fast += (1 - 2 ** (-1 / 2)) * (value - fast);
-      slow += (1 - 2 ** (-1 / 5)) * (value - slow);
-    }
-    return speed(Math.min(fast, slow, values.at(-1)) * (values.length === 1 ? 0.7 : 1));
-  }
-  __name(conservativeEwma, "conservativeEwma");
-  var evidenceMetrics = /* @__PURE__ */ __name((evidence, now, basis) => evidenceWithPayload(evidence, now, basis).metrics, "evidenceMetrics");
-  function evidenceWithPayload(evidence, now, basis) {
-    const unique = /* @__PURE__ */ new Map();
-    for (const sample of pruneSamples(evidence?.samples ?? [], now))
-      unique.set(sample.requestId || `${sample.at}:${sample.source}:${sample.outcome}`, sample);
-    const samples = [...unique.values()];
-    const successes = samples.filter((sample) => sample.outcome === "success");
-    const failures = samples.filter((sample) => sample.outcome === "failure");
-    const throughput = successes.filter(hasSpeed);
-    const fresh = throughput.filter((sample) => now - sample.at <= FRESH_EVIDENCE_MS);
-    const freshCount = new Set(
-      fresh.filter((sample) => sample.requestId).map((sample) => sample.requestId)
-    ).size;
-    const ttfb = successes.map((sample) => sample.ttfbMs).filter((value) => value !== null && Number.isFinite(value) && value >= 0).sort((a, b) => a - b);
-    const payload = fresh.flatMap((sample) => {
-      if (!basis || sample.timingBasis !== basis) return [];
-      const timing = sampleTiming(sample.bytes, sample.elapsedMs, sample.ttfbMs);
-      if (!timing || sample.ttfbMs === null) return [];
-      const rate = speed(timing.bytes * 8 / (timing.elapsedMs - sample.ttfbMs) / 1e3);
-      return rate === null ? [] : [{ rate, bytes: timing.bytes, ttfb: sample.ttfbMs }];
-    });
-    const revalidationRequired = !!evidence?.circuitUntil && evidence.circuitUntil <= now;
-    const recentFailure = failures.some((sample) => now - sample.at < PROVEN_FAILURE_QUIET_MS);
-    const state = evidence && evidence.circuitUntil > now ? "circuit-open" : successes.length >= 2 && !recentFailure ? "proven" : successes.length ? "usable" : failures.length ? "degraded" : "unknown";
-    const capacityConfidence = revalidationRequired ? "revalidation" : freshCount >= 2 ? "sufficient" : freshCount === 1 ? "provisional" : throughput.length ? "historical" : "missing";
-    const metrics = {
-      state,
-      capacityConfidence,
-      revalidationRequired,
-      safeThroughputMbps: conservativeEwma(throughput.map((sample) => sample.throughputMbps)),
-      medianTtfbMs: ttfb.length ? ttfb[Math.floor((ttfb.length - 1) / 2)] : null,
-      successCount: successes.length,
-      failureCount: failures.length,
-      speedSampleCount: throughput.length,
-      freshSpeedCount: freshCount,
-      newestSpeedAt: throughput.at(-1)?.at ?? null,
-      safePayloadMbps: conservativeEwma(payload.map((row) => row.rate)),
-      predictionTtfbMs: payload.length ? Math.max(...payload.map((row) => row.ttfb)) : null
-    };
-    return { metrics, payload };
-  }
-  __name(evidenceWithPayload, "evidenceWithPayload");
-
-  // src-v2/state/network-store.ts
-  var NETWORK_KEY = "bilicdn.v2.network";
-  var GROUP_LIMIT = 4;
-  var groupId = /* @__PURE__ */ __name((value) => typeof value === "string" && /^[0-9a-f]{64}$/.test(value), "groupId");
-  var identifier = /* @__PURE__ */ __name((value) => typeof value === "string" && /^[a-zA-Z0-9:_-]{1,64}$/.test(value), "identifier");
-  var networkHost = /* @__PURE__ */ __name((host) => typeof host === "string" && host.length <= 253 && /^[a-z0-9.-]+\.[a-z]{2,63}$/.test(host), "networkHost");
-  var field = /* @__PURE__ */ __name((value, key) => {
-    if (!value || typeof value !== "object" || Array.isArray(value)) return void 0;
-    return Object.getOwnPropertyDescriptor(value, key)?.value;
-  }, "field");
-  var within = /* @__PURE__ */ __name((n, max) => typeof n === "number" && Number.isFinite(n) && n >= 0 && n <= max, "within");
-  function performanceSample(value, now) {
-    const requestId2 = field(value, "requestId"), at = field(value, "at"), source = field(value, "source"), speed2 = field(value, "throughputMbps"), wait = field(value, "ttfbMs");
-    if (!identifier(requestId2) || !within(at, now) || now - at > EVIDENCE_TTL_MS || field(value, "outcome") !== "success" || source !== "transport" && source !== "challenge")
-      return null;
-    const throughputMbps = within(speed2, 1e5) && speed2 > 0 ? speed2 : null;
-    const ttfbMs = within(wait, 12e4) ? wait : null;
-    if (throughputMbps === null && ttfbMs === null) return null;
-    const basis = timingBasis(field(value, "timingBasis"));
-    return Object.freeze({
-      requestId: requestId2,
-      at,
-      source,
-      outcome: "success",
-      throughputMbps,
-      ttfbMs,
-      failureKind: null,
-      ...sampleTiming(field(value, "bytes"), field(value, "elapsedMs"), ttfbMs) ?? {},
-      ...basis ? { timingBasis: basis } : {}
-    });
-  }
-  __name(performanceSample, "performanceSample");
-  function parse(value, now) {
-    if (value === null) return { schema: 1, enabled: true, generation: 0, groups: [] };
-    const enabled = field(value, "enabled"), generation = field(value, "generation"), rawGroups = field(value, "groups");
-    if (field(value, "schema") !== 1 || typeof enabled !== "boolean" || !within(generation, Number.MAX_SAFE_INTEGER) || !Number.isSafeInteger(generation) || !Array.isArray(rawGroups) || rawGroups.length > GROUP_LIMIT)
-      return null;
-    const groups = [];
-    for (const raw of rawGroups) {
-      const id2 = field(raw, "id"), entries = field(raw, "rows");
-      if (!groupId(id2) || groups.some((group) => group.id === id2) || !Array.isArray(entries)) continue;
-      const rows = [];
-      for (const row of entries.slice(0, 96)) {
-        const host = field(row, "host"), kind = field(row, "kind"), rawSamples = field(row, "samples");
-        const recordId = field(row, "recordId");
-        if (!networkHost(host) || recordId !== null && !identifier(recordId) || kind !== "video" && kind !== "audio" || !Array.isArray(rawSamples))
-          continue;
-        const samples = rawSamples.slice(-MAX_EVIDENCE_SAMPLES).map((sample) => performanceSample(sample, now)).filter((sample) => sample !== null);
-        if (samples.length) rows.push({ host, kind, samples, recordId });
-      }
-      if (rows.length) groups.push({ id: id2, rows });
-    }
-    return { schema: 1, enabled, generation, groups };
-  }
-  __name(parse, "parse");
-  var NetworkStore = class {
-    constructor(storage, now) {
-      this.storage = storage;
-      this.now = now;
-      this.#refresh();
-      this.#stop = storage.listen(NETWORK_KEY, (_, remote) => {
-        if (remote) this.#refresh();
-      });
-    }
-    storage;
-    now;
-    static {
-      __name(this, "NetworkStore");
-    }
-    #data = null;
-    #active = null;
-    #revision = 0;
-    #disposed = false;
-    #listeners = /* @__PURE__ */ new Set();
-    #revisions = /* @__PURE__ */ new Set();
-    #stop;
-    available() {
-      return !this.#disposed && !!this.storage.readResult && this.storage.sharedLockAvailable?.() === true;
-    }
-    enabled() {
-      return !this.#disposed && this.#data?.enabled === true;
-    }
-    readEnabled() {
-      return this.#refresh()?.enabled ?? null;
-    }
-    revision() {
-      return this.#revision;
-    }
-    #invalidate() {
-      this.#revision++;
-      for (const listen of this.#revisions) {
-        try {
-          listen();
-        } catch {
-        }
-      }
-    }
-    select(group) {
-      const active = this.enabled() && groupId(group) && this.available() ? group : null;
-      if (this.#active !== active) {
-        this.#active = active;
-        this.#invalidate();
-      }
-      return this.#active === group;
-    }
-    subscribe(listener) {
-      this.#listeners.add(listener);
-      return () => this.#listeners.delete(listener);
-    }
-    subscribeRevision(listener) {
-      this.#revisions.add(listener);
-      return () => this.#revisions.delete(listener);
-    }
-    #refresh() {
-      if (this.#disposed) return null;
-      let data = null;
-      try {
-        const result = this.storage.readResult?.(NETWORK_KEY, null);
-        if (result?.ok) data = parse(result.value, this.now());
-      } catch {
-      }
-      const previous = this.#data, changed = previous?.enabled !== data?.enabled;
-      this.#data = data;
-      if (changed || previous?.generation !== data?.generation) {
-        if (changed) this.#active = null;
-        this.#invalidate();
-      }
-      if (changed)
-        for (const listen of this.#listeners) {
-          try {
-            listen(this.enabled());
-          } catch {
-          }
-        }
-      return this.#data;
-    }
-    #save(data) {
-      try {
-        this.storage.set(NETWORK_KEY, data);
-      } catch {
-      }
-      const read = this.#refresh();
-      return !!read && read.generation === data.generation && read.enabled === data.enabled;
-    }
-    async setEnabled(enabled) {
-      try {
-        return await this.storage.withLock("routeEvidence", () => {
-          const latest = this.#refresh();
-          if (!latest) return false;
-          if (latest.enabled === enabled) return true;
-          return this.#save({ ...latest, enabled, generation: latest.generation + 1 });
-        });
-      } catch {
-        return false;
-      }
-    }
-    grouped() {
-      return this.#active !== null;
-    }
-    #rows() {
-      return this.#data?.groups.find((group) => group.id === this.#active)?.rows ?? [];
-    }
-    project(row) {
-      if (!this.#active) return row;
-      const group = this.#rows().find(
-        (item) => item.host === row.host && item.kind === row.kind && item.recordId === (row.circuitControl?.recordId ?? null)
-      );
-      const failures = row.samples.filter((sample) => sample.outcome === "failure").map((s) => s.ttfbMs === null ? s : Object.freeze({ ...s, ttfbMs: null }));
-      const samples = [...failures, ...group?.samples ?? []].sort((a, b) => a.at - b.at).slice(-MAX_EVIDENCE_SAMPLES);
-      return Object.freeze({ ...row, samples: Object.freeze(samples) });
-    }
-    // Called only inside EvidenceStore's routeEvidence critical section. Never write
-    // cached groups back after a delayed preference notification or a lost lock.
-    recordLocked(row, sample, revision2) {
-      const { host, kind } = row, recordId = row.circuitControl?.recordId ?? null;
-      const latest = this.#refresh(), id2 = this.#active;
-      if (!id2 || !networkHost(host) || !latest?.enabled || revision2 !== this.#revision) return false;
-      const clean = performanceSample(sample, this.now());
-      if (!clean) return false;
-      const previous = this.#rows().find((row2) => row2.kind === kind && row2.host === host);
-      const prior = previous?.recordId === recordId ? previous.samples : [];
-      const samples = [...prior.filter((s) => s.requestId !== clean.requestId), clean].sort((a, b) => a.at - b.at).slice(-MAX_EVIDENCE_SAMPLES);
-      const rows = [
-        { host, kind, samples, recordId },
-        ...this.#rows().filter((row2) => row2 !== previous)
-      ];
-      const groups = [
-        {
-          id: id2,
-          rows: [
-            ...rows.filter((r) => r.kind === "video").slice(0, 64),
-            ...rows.filter((r) => r.kind === "audio").slice(0, 32)
-          ]
-        },
-        ...latest.groups.filter((g) => g.id !== id2)
-      ].slice(0, GROUP_LIMIT);
-      if (!this.#save({ ...latest, groups }) || revision2 !== this.#revision) return false;
-      return !!this.#rows().find((row2) => row2.kind === kind && row2.host === host && row2.recordId === recordId)?.samples.some(
-        (s) => s.requestId === clean.requestId && s.at === clean.at && s.throughputMbps === clean.throughputMbps && s.ttfbMs === clean.ttfbMs
-      );
-    }
-    clearLocked() {
-      const latest = this.#refresh();
-      if (!latest) return false;
-      if (!latest.groups.length && !latest.generation) return true;
-      return this.#save({ ...latest, groups: [], generation: latest.generation + 1 }) && !this.#data?.groups.length;
-    }
-    dispose() {
-      this.#disposed = true;
-      this.#stop();
-      this.#listeners.clear();
-      this.#revisions.clear();
-      this.#active = null;
-      this.#data = null;
-    }
-  };
-
   // src-v2/domain/dynamic-buffer.ts
   var stepDown = /* @__PURE__ */ __name((seconds) => Math.floor(seconds / 5) * 5, "stepDown");
   function bufferLimitSeconds(original, bitrateBps, remaining) {
@@ -1127,10 +721,10 @@
   var aidKeys = ["aid", "avid", "oid"];
   var episodeKeys = ["ep_id", "epid"];
   function checkedIdentity(query, pathId = {}) {
-    const read = /* @__PURE__ */ __name((keys, parse3, path) => {
+    const read = /* @__PURE__ */ __name((keys, parse2, path) => {
       const values = keys.flatMap((key) => query.getAll(key));
       if (!values.length) return path ?? null;
-      const value = values.length === 1 ? parse3(values[0]) : null;
+      const value = values.length === 1 ? parse2(values[0]) : null;
       return value && (!path || value === path) ? value : void 0;
     }, "read");
     const video = read(["bvid"], bvid, pathId.bvid);
@@ -1239,16 +833,14 @@
 
   // src-v2/application/playurl/playurl-controller.ts
   var PlayurlController = class {
-    constructor(session, vault, routes, onPlaybackInfo) {
+    constructor(session, vault, routes) {
       this.session = session;
       this.vault = vault;
       this.routes = routes;
-      this.onPlaybackInfo = onPlaybackInfo;
     }
     session;
     vault;
     routes;
-    onPlaybackInfo;
     static {
       __name(this, "PlayurlController");
     }
@@ -1411,7 +1003,6 @@
       }
       const state = this.session.get();
       const manifest = source === "player-mpd" ? /* @__PURE__ */ new Set() : null;
-      let registeredVideo = false;
       for (const [kind, items] of [
         ["video", dash.video],
         ["audio", dash.audio]
@@ -1465,7 +1056,6 @@
           const bandwidth = item.bandwidth;
           const rep = this.#registerItem(item, kind, state, urls, source, () => bandwidth);
           if (rep && kind === "video") manifest?.add(rep);
-          if (rep && kind === "video") registeredVideo = true;
           if (rep && source !== "trusted-api" && this.vault.source(rep) === "trusted-api") {
             if (source === "page-hint" && catalogOnly)
               this.#sanitizeKnownItem(item, rep, kind, "page-hint", false, rewriteItem2);
@@ -1520,12 +1110,6 @@
           epoch: state.epoch,
           changedContent
         };
-      if (registeredVideo && source === "trusted-api" && !older) {
-        try {
-          this.onPlaybackInfo?.();
-        } catch {
-        }
-      }
       return outputs;
     }
     // Called at each original branch boundary. Normal input already captured its
@@ -2118,38 +1702,23 @@
 
   // src-v2/application/control-commands.ts
   var ControlCommands = class {
-    constructor(settings, restrictions, evidence, meta, routes, network) {
+    constructor(settings, restrictions, evidence, meta, routes) {
       this.settings = settings;
       this.restrictions = restrictions;
       this.evidence = evidence;
       this.meta = meta;
       this.routes = routes;
-      this.network = network;
     }
     settings;
     restrictions;
     evidence;
     meta;
     routes;
-    network;
     static {
       __name(this, "ControlCommands");
     }
     updateSettings(change) {
-      if (change.disabled && this.network) {
-        const release = this.network.hold();
-        return this.settings.update(change).finally(release);
-      }
       return this.settings.update(change);
-    }
-    async setNetworkEnabled(enabled) {
-      const release = !enabled ? this.network?.hold() : void 0;
-      try {
-        if (!await this.network?.setEnabled(enabled))
-          throw new Error("Unable to save network preference");
-      } finally {
-        release?.();
-      }
     }
     setCatalogEnabled(host, enabled) {
       return this.settings.setCatalogEnabled(host, enabled);
@@ -2162,33 +1731,60 @@
     async resetSettings() {
       await this.settings.reset();
       this.routes.invalidateForUserSetting();
-      if (this.network) await this.setNetworkEnabled(true);
     }
   };
 
+  // src-v2/domain/circuit-policy.ts
+  var CIRCUIT_OBSERVATION_MS = 3e5;
+  var CIRCUIT_SUCCESS_GAP_MS = 12e4;
+  var CIRCUIT_SETTLEMENT_GRACE_MS = 6e4;
+  var CIRCUIT_PENDING_LIMIT = 64;
+  var CIRCUIT_BACKOFF_MS = Object.freeze([6e5, 18e5, 72e5, 216e5]);
+  var sameCircuitStamp = /* @__PURE__ */ __name((a, b) => !!a && !!b && a.generation === b.generation && a.recordId === b.recordId && a.revision === b.revision, "sameCircuitStamp");
+  var startCircuitWindow = /* @__PURE__ */ __name((id2, stamp, now) => Object.freeze({
+    id: id2,
+    stamp,
+    start: now,
+    deadline: now + CIRCUIT_OBSERVATION_MS,
+    hardDeadline: now + CIRCUIT_OBSERVATION_MS + CIRCUIT_SETTLEMENT_GRACE_MS,
+    lastSuccess: now
+  }), "startCircuitWindow");
+  function advanceCircuitWindow(period, now) {
+    if (!period) return { period: null, reason: "awaiting-new-transfer" };
+    const reason = !Number.isFinite(now) || now < period.lastSuccess ? "clock-invalid" : now >= period.hardDeadline ? "settlement-expired" : now - period.lastSuccess > CIRCUIT_SUCCESS_GAP_MS ? "success-gap-expired" : null;
+    return { period: reason ? null : period, reason };
+  }
+  __name(advanceCircuitWindow, "advanceCircuitWindow");
+  var circuitWindowReady = /* @__PURE__ */ __name((period, now, pending) => advanceCircuitWindow(period, now).period !== null && now >= period.deadline && period.lastSuccess >= period.deadline && pending === 0, "circuitWindowReady");
+  function failedCircuit(level, until, now) {
+    const next = Math.min(4, Math.max(0, Math.ceil(level)) + 1);
+    return { circuitLevel: next, circuitUntil: Math.max(until, now + CIRCUIT_BACKOFF_MS[next - 1]) };
+  }
+  __name(failedCircuit, "failedCircuit");
+
   // src-v2/state/measurement-meta-store.ts
   var MEASUREMENT_META_KEY = "bilicdn.v2.meta";
-  var field2 = /* @__PURE__ */ __name((value, key) => {
+  var field = /* @__PURE__ */ __name((value, key) => {
     if (!value || typeof value !== "object" || Array.isArray(value)) return void 0;
     const descriptor = Object.getOwnPropertyDescriptor(value, key);
     return descriptor && "value" in descriptor ? descriptor.value : void 0;
   }, "field");
   var cursorValue = /* @__PURE__ */ __name((value) => typeof value === "number" && Number.isSafeInteger(value) && value >= 0 ? value : void 0, "cursorValue");
   var timeValue = /* @__PURE__ */ __name((value, ceiling = Number.MAX_SAFE_INTEGER) => typeof value === "number" && Number.isFinite(value) && value >= 0 && value <= ceiling ? value : void 0, "timeValue");
-  var parse2 = /* @__PURE__ */ __name((raw, now) => ({
-    catalogCursor: field2(raw, "schema") === 2 ? cursorValue(field2(raw, "catalogCursor")) ?? 0 : 0,
-    lastChallengeAt: field2(raw, "schema") === 2 ? timeValue(field2(raw, "lastChallengeAt"), now) ?? 0 : 0
+  var parse = /* @__PURE__ */ __name((raw, now) => ({
+    catalogCursor: field(raw, "schema") === 2 ? cursorValue(field(raw, "catalogCursor")) ?? 0 : 0,
+    lastChallengeAt: field(raw, "schema") === 2 ? timeValue(field(raw, "lastChallengeAt"), now) ?? 0 : 0
   }), "parse");
   var id = /* @__PURE__ */ __name((value) => typeof value === "string" && /^[a-zA-Z0-9:_-]{1,64}$/.test(value), "id");
   var parseCoordination = /* @__PURE__ */ __name((raw) => {
-    const generation = field2(raw, "coordinationGeneration"), rows = field2(raw, "revalidationClaims");
-    if (field2(raw, "coordinationProtocol") !== 1 || !id(generation) || !Array.isArray(rows) || rows.length > 96)
+    const generation = field(raw, "coordinationGeneration"), rows = field(raw, "revalidationClaims");
+    if (field(raw, "coordinationProtocol") !== 1 || !id(generation) || !Array.isArray(rows) || rows.length > 96)
       return null;
     const claims = [], keys = /* @__PURE__ */ new Set();
     for (const row of rows) {
-      const host = field2(row, "host"), kind = field2(row, "kind"), stamp = field2(row, "stamp");
-      const stampGeneration = field2(stamp, "generation"), recordId = field2(stamp, "recordId"), revision2 = field2(stamp, "revision");
-      const claimId = field2(row, "claimId"), roundId = field2(row, "roundId");
+      const host = field(row, "host"), kind = field(row, "kind"), stamp = field(row, "stamp");
+      const stampGeneration = field(stamp, "generation"), recordId = field(stamp, "recordId"), revision2 = field(stamp, "revision");
+      const claimId = field(row, "claimId"), roundId = field(row, "roundId");
       if (typeof host !== "string" || !/^[a-z0-9.-]{1,253}$/.test(host) || !host.includes(".") || kind !== "video" && kind !== "audio" || !id(stampGeneration) || !id(recordId) || !Number.isSafeInteger(revision2) || Number(revision2) < 0 || !id(claimId) || !id(roundId))
         return null;
       const key = `${kind}:${host}`;
@@ -2240,25 +1836,25 @@
       }
       const raw = this.#read();
       const expectedCoordination = parseCoordination(payload), actualCoordination = parseCoordination(raw);
-      if (field2(raw, "schema") !== 2 || field2(raw, "catalogCursor") !== payload.catalogCursor || field2(raw, "lastChallengeAt") !== payload.lastChallengeAt || field2(raw, "updatedAt") !== payload.updatedAt || JSON.stringify(actualCoordination) !== JSON.stringify(expectedCoordination))
+      if (field(raw, "schema") !== 2 || field(raw, "catalogCursor") !== payload.catalogCursor || field(raw, "lastChallengeAt") !== payload.lastChallengeAt || field(raw, "updatedAt") !== payload.updatedAt || JSON.stringify(actualCoordination) !== JSON.stringify(expectedCoordination))
         throw Error("Measurement metadata write unconfirmed");
     }
     get() {
-      return parse2(this.storage.get(MEASUREMENT_META_KEY, null), timeValue(this.now()) ?? 0);
+      return parse(this.storage.get(MEASUREMENT_META_KEY, null), timeValue(this.now()) ?? 0);
     }
     update(change) {
       const now = timeValue(this.now()) ?? 0;
       const result = this.storage.readResult?.(MEASUREMENT_META_KEY, null);
       if (result && !result.ok) throw Error("Measurement metadata read unconfirmed");
       const raw = result?.ok ? result.value : this.storage.get(MEASUREMENT_META_KEY, null);
-      const current = parse2(raw, now), coordination = parseCoordination(raw);
-      if (field2(raw, "coordinationProtocol") !== void 0 && !coordination)
+      const current = parse(raw, now), coordination = parseCoordination(raw);
+      if (field(raw, "coordinationProtocol") !== void 0 && !coordination)
         throw Error("Invalid measurement coordination");
       if (this.#seenProtocol && !coordination) this.#protocolLost = true;
       this.storage.set(MEASUREMENT_META_KEY, {
         schema: 2,
-        catalogCursor: cursorValue(field2(change, "catalogCursor")) ?? current.catalogCursor,
-        lastChallengeAt: timeValue(field2(change, "lastChallengeAt"), now) ?? current.lastChallengeAt,
+        catalogCursor: cursorValue(field(change, "catalogCursor")) ?? current.catalogCursor,
+        lastChallengeAt: timeValue(field(change, "lastChallengeAt"), now) ?? current.lastChallengeAt,
         updatedAt: now,
         ...coordinationFields(coordination)
       });
@@ -2288,7 +1884,7 @@
         this.#seenProtocol = true;
         return existing;
       }
-      if (this.#seenProtocol || field2(raw, "coordinationProtocol") !== void 0) {
+      if (this.#seenProtocol || field(raw, "coordinationProtocol") !== void 0) {
         this.#protocolLost = true;
         return null;
       }
@@ -2297,7 +1893,7 @@
       try {
         this.#save({
           schema: 2,
-          ...parse2(raw, timeValue(this.now()) ?? 0),
+          ...parse(raw, timeValue(this.now()) ?? 0),
           updatedAt: this.now(),
           ...coordinationFields(initialized)
         });
@@ -2338,7 +1934,7 @@
       const next = { generation, claims };
       const payload = {
         schema: 2,
-        ...parse2(raw, timeValue(this.now()) ?? 0),
+        ...parse(raw, timeValue(this.now()) ?? 0),
         updatedAt: this.now(),
         ...coordinationFields(next)
       };
@@ -2498,14 +2094,6 @@
     get() {
       if (!this.#pendingNativeOff) return this.#state;
       return Object.freeze({ ...this.#state, considerNativeSources: false });
-    }
-    networkQueryAllowed() {
-      if (this.#state.disabled) return false;
-      const current = this.storage.readResult(SETTINGS_KEY, null);
-      if (!current.ok) return false;
-      if (current.value === null) return true;
-      const value = current.value;
-      return value?.schema === 2 && value.disabled === false && !this.#state.disabled;
     }
     #holdNativeOff() {
       this.#pendingNativeOff++;
@@ -2800,17 +2388,110 @@
   }
   __name(correlatedFailure, "correlatedFailure");
 
+  // src-v2/domain/evidence.ts
+  var EVIDENCE_TTL_MS = 24 * 60 * 60 * 1e3;
+  var FRESH_EVIDENCE_MS = 5 * 60 * 1e3;
+  var MAX_EVIDENCE_SAMPLES = 12;
+  var MIN_THROUGHPUT_BYTES = 64 * 1024;
+  var PROVEN_FAILURE_QUIET_MS = 30 * 60 * 1e3;
+  var positive2 = /* @__PURE__ */ __name((value) => typeof value === "number" && Number.isFinite(value) && value > 0, "positive");
+  var speed = /* @__PURE__ */ __name((value) => positive2(value) ? Math.min(1e5, value) : null, "speed");
+  function sampleTiming(bytes, elapsedMs, ttfbMs) {
+    if (!Number.isSafeInteger(bytes) || !positive2(bytes) || !positive2(elapsedMs)) return null;
+    if (ttfbMs != null && (typeof ttfbMs !== "number" || !Number.isFinite(ttfbMs) || ttfbMs < 0 || ttfbMs >= elapsedMs))
+      return null;
+    return { bytes, elapsedMs };
+  }
+  __name(sampleTiming, "sampleTiming");
+  var emptyEvidence = /* @__PURE__ */ __name((host, kind) => ({
+    host,
+    kind,
+    samples: Object.freeze([]),
+    circuitLevel: 0,
+    circuitUntil: 0,
+    updatedAt: 0
+  }), "emptyEvidence");
+  var pruneSamples = /* @__PURE__ */ __name((samples, now) => Object.freeze(
+    samples.filter(
+      (sample) => Number.isFinite(sample.at) && sample.at <= now && now - sample.at <= EVIDENCE_TTL_MS
+    ).sort(
+      (a, b) => a.at - b.at || (a.requestId < b.requestId ? -1 : a.requestId > b.requestId ? 1 : 0)
+    ).slice(-MAX_EVIDENCE_SAMPLES)
+  ), "pruneSamples");
+  var hasSpeed = /* @__PURE__ */ __name((sample) => sample.outcome === "success" && speed(sample.throughputMbps) !== null && (sample.bytes === void 0 || sample.bytes >= MIN_THROUGHPUT_BYTES), "hasSpeed");
+  var addEvidenceSample = /* @__PURE__ */ __name((evidence, sample, now) => {
+    const samples = pruneSamples([...evidence.samples, Object.freeze({ ...sample })], now);
+    const failed = sample.outcome === "failure", verified = hasSpeed(sample);
+    const circuit = failed ? failedCircuit(evidence.circuitLevel, evidence.circuitUntil, now) : {
+      circuitLevel: evidence.circuitLevel,
+      circuitUntil: verified && evidence.circuitUntil <= now ? 0 : evidence.circuitUntil
+    };
+    return Object.freeze({ ...evidence, samples, ...circuit, updatedAt: now });
+  }, "addEvidenceSample");
+  function conservativeEwma(values) {
+    if (!values.length) return null;
+    let fast = values[0], slow = fast;
+    for (const value of values.slice(1)) {
+      fast += (1 - 2 ** (-1 / 2)) * (value - fast);
+      slow += (1 - 2 ** (-1 / 5)) * (value - slow);
+    }
+    return speed(Math.min(fast, slow, values.at(-1)) * (values.length === 1 ? 0.7 : 1));
+  }
+  __name(conservativeEwma, "conservativeEwma");
+  var evidenceMetrics = /* @__PURE__ */ __name((evidence, now, basis) => evidenceWithPayload(evidence, now, basis).metrics, "evidenceMetrics");
+  function evidenceWithPayload(evidence, now, basis) {
+    const unique = /* @__PURE__ */ new Map();
+    for (const sample of pruneSamples(evidence?.samples ?? [], now))
+      unique.set(sample.requestId || `${sample.at}:${sample.source}:${sample.outcome}`, sample);
+    const samples = [...unique.values()];
+    const successes = samples.filter((sample) => sample.outcome === "success");
+    const failures = samples.filter((sample) => sample.outcome === "failure");
+    const throughput = successes.filter(hasSpeed);
+    const fresh = throughput.filter((sample) => now - sample.at <= FRESH_EVIDENCE_MS);
+    const freshCount = new Set(
+      fresh.filter((sample) => sample.requestId).map((sample) => sample.requestId)
+    ).size;
+    const ttfb = successes.map((sample) => sample.ttfbMs).filter((value) => value !== null && Number.isFinite(value) && value >= 0).sort((a, b) => a - b);
+    const payload = fresh.flatMap((sample) => {
+      if (!basis || sample.timingBasis !== basis) return [];
+      const timing = sampleTiming(sample.bytes, sample.elapsedMs, sample.ttfbMs);
+      if (!timing || sample.ttfbMs === null) return [];
+      const rate = speed(timing.bytes * 8 / (timing.elapsedMs - sample.ttfbMs) / 1e3);
+      return rate === null ? [] : [{ rate, bytes: timing.bytes, ttfb: sample.ttfbMs }];
+    });
+    const revalidationRequired = !!evidence?.circuitUntil && evidence.circuitUntil <= now;
+    const recentFailure = failures.some((sample) => now - sample.at < PROVEN_FAILURE_QUIET_MS);
+    const state = evidence && evidence.circuitUntil > now ? "circuit-open" : successes.length >= 2 && !recentFailure ? "proven" : successes.length ? "usable" : failures.length ? "degraded" : "unknown";
+    const capacityConfidence = revalidationRequired ? "revalidation" : freshCount >= 2 ? "sufficient" : freshCount === 1 ? "provisional" : throughput.length ? "historical" : "missing";
+    const metrics = {
+      state,
+      capacityConfidence,
+      revalidationRequired,
+      safeThroughputMbps: conservativeEwma(throughput.map((sample) => sample.throughputMbps)),
+      medianTtfbMs: ttfb.length ? ttfb[Math.floor((ttfb.length - 1) / 2)] : null,
+      successCount: successes.length,
+      failureCount: failures.length,
+      speedSampleCount: throughput.length,
+      freshSpeedCount: freshCount,
+      newestSpeedAt: throughput.at(-1)?.at ?? null,
+      safePayloadMbps: conservativeEwma(payload.map((row) => row.rate)),
+      predictionTtfbMs: payload.length ? Math.max(...payload.map((row) => row.ttfb)) : null
+    };
+    return { metrics, payload };
+  }
+  __name(evidenceWithPayload, "evidenceWithPayload");
+
   // src-v2/state/evidence-store.ts
   var EVIDENCE_KEY = "bilicdn.v2.routeEvidence";
   var MAX_VIDEO_HOSTS = 64;
   var MAX_AUDIO_HOSTS = 32;
   var recordKey = /* @__PURE__ */ __name((host, kind) => `${kind}:${host}`, "recordKey");
-  var identifier2 = /* @__PURE__ */ __name((value) => typeof value === "string" && /^[a-zA-Z0-9:_-]{1,64}$/.test(value), "identifier");
+  var identifier = /* @__PURE__ */ __name((value) => typeof value === "string" && /^[a-zA-Z0-9:_-]{1,64}$/.test(value), "identifier");
   var revision = /* @__PURE__ */ __name((value) => Number.isSafeInteger(value) && Number(value) >= 0, "revision");
   var parseControl = /* @__PURE__ */ __name((value) => {
     if (!value || typeof value !== "object") return void 0;
     const row = value;
-    if (!identifier2(row.recordId) || !revision(row.revision) || row.lastCommitId !== null && !identifier2(row.lastCommitId))
+    if (!identifier(row.recordId) || !revision(row.revision) || row.lastCommitId !== null && !identifier(row.lastCommitId))
       return void 0;
     return Object.freeze({
       recordId: row.recordId,
@@ -2818,6 +2499,27 @@
       lastCommitId: row.lastCommitId
     });
   }, "parseControl");
+  var parseSample = /* @__PURE__ */ __name((rawSample, now) => {
+    if (!rawSample || typeof rawSample !== "object") return null;
+    const sample = rawSample, at = Number(sample.at);
+    if (!Number.isFinite(at) || at > now + 5 * 6e4 || now - at > EVIDENCE_TTL_MS) return null;
+    const outcome = sample.outcome === "failure" ? "failure" : sample.outcome === "success" ? "success" : null;
+    if (!outcome) return null;
+    const timing = outcome === "success" ? sampleTiming(sample.bytes, sample.elapsedMs, sample.ttfbMs) : null;
+    return Object.freeze({
+      requestId: String(sample.requestId ?? "").slice(0, 64),
+      at,
+      source: sample.source === "challenge" ? "challenge" : "transport",
+      outcome,
+      throughputMbps: Number.isFinite(sample.throughputMbps) ? Math.min(1e5, Math.max(0, Number(sample.throughputMbps))) : null,
+      ttfbMs: Number.isFinite(sample.ttfbMs) ? Math.min(12e4, Math.max(0, Number(sample.ttfbMs))) : null,
+      failureKind: ["network", "body", "timeout", "http-5xx", "native-invalid"].includes(
+        String(sample.failureKind)
+      ) ? sample.failureKind : null,
+      ...timing ?? {},
+      ...timingBasis(sample.timingBasis) ? { timingBasis: timingBasis(sample.timingBasis) } : {}
+    });
+  }, "parseSample");
   var parsePayload2 = /* @__PURE__ */ __name((value, now) => {
     const raw = value && typeof value === "object" ? value : {};
     const source = raw.records && typeof raw.records === "object" ? raw.records : {};
@@ -2830,27 +2532,8 @@
       for (const rawSample of (Array.isArray(row.samples) ? row.samples : []).slice(
         -MAX_EVIDENCE_SAMPLES
       )) {
-        if (!rawSample || typeof rawSample !== "object") continue;
-        const sample = rawSample, at = Number(sample.at);
-        if (!Number.isFinite(at) || at > now + 5 * 6e4 || now - at > EVIDENCE_TTL_MS) continue;
-        const outcome = sample.outcome === "failure" ? "failure" : sample.outcome === "success" ? "success" : null;
-        if (!outcome) continue;
-        const timing = outcome === "success" ? sampleTiming(sample.bytes, sample.elapsedMs, sample.ttfbMs) : null;
-        samples.push(
-          Object.freeze({
-            requestId: String(sample.requestId ?? "").slice(0, 64),
-            at,
-            source: sample.source === "challenge" ? "challenge" : "transport",
-            outcome,
-            throughputMbps: Number.isFinite(sample.throughputMbps) ? Math.min(1e5, Math.max(0, Number(sample.throughputMbps))) : null,
-            ttfbMs: Number.isFinite(sample.ttfbMs) ? Math.min(12e4, Math.max(0, Number(sample.ttfbMs))) : null,
-            failureKind: ["network", "body", "timeout", "http-5xx", "native-invalid"].includes(
-              String(sample.failureKind)
-            ) ? sample.failureKind : null,
-            ...timing ?? {},
-            ...timingBasis(sample.timingBasis) ? { timingBasis: timingBasis(sample.timingBasis) } : {}
-          })
-        );
+        const sample = parseSample(rawSample, now);
+        if (sample) samples.push(sample);
       }
       const updatedAt = Math.min(now + 5 * 6e4, Math.max(0, Number(row.updatedAt) || 0));
       const control = parseControl(row.circuitControl);
@@ -2869,18 +2552,17 @@
       records[recordKey(host, kind)] = evidence;
     }
     return Object.freeze({
-      ...raw.controlProtocol === 1 && identifier2(raw.generation) && revision(raw.dataRevision) ? { controlProtocol: 1, generation: raw.generation, dataRevision: raw.dataRevision } : {},
+      ...raw.controlProtocol === 1 && identifier(raw.generation) && revision(raw.dataRevision) ? { controlProtocol: 1, generation: raw.generation, dataRevision: raw.dataRevision } : {},
       schema: 2,
       records: Object.freeze(records),
       updatedAt: Number(raw.updatedAt) || now
     });
   }, "parsePayload");
   var EvidenceStore = class {
-    constructor(storage, now, ids, network) {
+    constructor(storage, now, ids) {
       this.storage = storage;
       this.now = now;
       this.ids = ids;
-      this.network = network;
       this.#payload = parsePayload2(null, now());
       this.#refresh();
       this.#stopRemote = storage.listen(EVIDENCE_KEY, (_value, remote) => {
@@ -2891,13 +2573,13 @@
     storage;
     now;
     ids;
-    network;
     static {
       __name(this, "EvidenceStore");
     }
     #payload;
     #stopRemote;
     #readable = true;
+    #networkRevision = 0;
     #writes = /* @__PURE__ */ new WeakMap();
     #downgrades = /* @__PURE__ */ new WeakSet();
     #refresh() {
@@ -2973,16 +2655,18 @@
       const confirmed = !!actual && (payload.generation ? actual.generation === payload.generation && actual.dataRevision === payload.dataRevision : accepted);
       return { confirmed, ...error !== void 0 ? { error } : {} };
     }
-    grouped() {
-      return this.network?.grouped() === true;
+    get networkRevision() {
+      return this.#networkRevision;
+    }
+    networkChanged() {
+      this.#networkRevision++;
     }
     get(host, kind) {
-      const row = this.#payload.records[recordKey(host, kind)];
-      return row ? this.network?.project(row) ?? row : null;
+      return this.#payload.records[recordKey(host, kind)] ?? null;
     }
     list(kind) {
       return Object.freeze(
-        Object.values(this.#payload.records).filter((row) => !kind || row.kind === kind).map((row) => this.network?.project(row) ?? row)
+        Object.values(this.#payload.records).filter((row) => !kind || row.kind === kind)
       );
     }
     async record(host, kind, sample, valid = () => true) {
@@ -3001,26 +2685,23 @@
       }
       if (operations.size >= MAX_VIDEO_HOSTS + MAX_AUDIO_HOSTS)
         return this.#result("invalid", host, kind);
-      const network = this.network, revision2 = network?.revision();
-      const current = /* @__PURE__ */ __name(() => valid() && (sample.outcome === "failure" || network?.revision() === revision2), "current");
+      const revision2 = this.#networkRevision;
+      const current = /* @__PURE__ */ __name(() => valid() && (sample.outcome === "failure" || this.#networkRevision === revision2), "current");
       const pending = Promise.resolve().then(
-        () => this.storage.withLock("routeEvidence", (lock) => {
+        () => this.storage.withLock("routeEvidence", () => {
           const latest = this.#refresh();
           if (!latest) return this.#result("unconfirmed", host, kind);
-          const grouped = network && network.grouped();
-          if (grouped && !networkHost(host)) return this.#result("invalid", host, kind);
-          if (grouped && sample.outcome === "success" && (network.readEnabled() !== true || !lock?.exclusive))
+          const clean = parseSample(sample, this.now());
+          if (!clean || host.length > 253 || !/^[a-z0-9.-]+\.[a-z]{2,63}$/.test(host) || !current())
             return this.#result("invalid", host, kind);
-          if (!current()) return this.#result("invalid", host, kind);
           const prior = latest.records[recordKey(host, kind)] ?? emptyEvidence(host, kind);
           const deduped = {
             ...prior,
-            samples: prior.samples.filter((row) => row.requestId !== sample.requestId)
+            samples: prior.samples.filter((row) => row.requestId !== clean.requestId)
           };
-          const shared = grouped && sample.outcome === "failure" ? { ...sample, ttfbMs: null } : sample;
-          let updated = addEvidenceSample(deduped, shared, this.now());
-          if (grouped && sample.outcome === "success")
-            updated = { ...updated, samples: prior.samples };
+          let updated = addEvidenceSample(deduped, clean, this.now());
+          if (clean.outcome === "success" && !updated.samples.some((row) => row.requestId === clean.requestId))
+            return this.#result("invalid", host, kind);
           if (this.ids) {
             const old = prior.circuitControl;
             const rotate = !old || old.revision === Number.MAX_SAFE_INTEGER;
@@ -3035,9 +2716,11 @@
           }
           if (!current()) return this.#result("invalid", host, kind);
           const saved = this.#save(this.#updatedPayload(latest, updated));
-          if (grouped && sample.outcome === "success" && saved.confirmed) {
-            if (!current()) return this.#result("invalid", host, kind);
-            if ((sample.throughputMbps !== null || sample.ttfbMs !== null) && !network.recordLocked(updated, sample, revision2))
+          if (clean.outcome === "success" && saved.confirmed) {
+            if (this.#networkRevision !== revision2) return this.#result("invalid", host, kind);
+            if (!this.#payload.records[key]?.samples.some(
+              (row) => row.requestId === clean.requestId && row.at === clean.at && row.outcome === "success" && row.source === clean.source && row.throughputMbps === clean.throughputMbps && row.ttfbMs === clean.ttfbMs && row.bytes === clean.bytes && row.elapsedMs === clean.elapsedMs && row.timingBasis === clean.timingBasis
+            ))
               return this.#result("unconfirmed", host, kind);
           }
           return {
@@ -3068,7 +2751,7 @@
             return this.#result("stale", host, kind);
           const prior = latest.records[recordKey(host, kind)];
           const reconnect = operation === "reconnect", now = this.now();
-          if ((reconnect ? lastNetworkFailure(prior, now) === null : prior.circuitLevel <= 0 || prior.circuitUntil > now) || !valid() || !identifier2(commitId))
+          if ((reconnect ? lastNetworkFailure(prior, now) === null : prior.circuitLevel <= 0 || prior.circuitUntil > now) || !valid() || !identifier(commitId))
             return this.#result("invalid", host, kind);
           const old = prior.circuitControl, rotate = old.revision === Number.MAX_SAFE_INTEGER;
           const updated = {
@@ -3094,10 +2777,28 @@
         return this.#result("unconfirmed", host, kind);
       }
     }
+    // Only an explicit clear touches the retired key. A deletion would re-enable
+    // lookups in older tabs that treat a missing preference as an opt-in.
+    #clearLegacyLearning() {
+      const key = "bilicdn.v2.network";
+      const read = /* @__PURE__ */ __name(() => {
+        if (!this.storage.readResult) return this.storage.get(key, null);
+        const result = this.storage.readResult(key, null);
+        if (!result.ok) throw Error("Legacy learning unavailable");
+        return result.value;
+      }, "read");
+      const old = read();
+      if (old === null) return;
+      const previous = Object.getOwnPropertyDescriptor(Object(old), "generation")?.value;
+      const generation = Number.isSafeInteger(previous) && previous >= 0 && previous < Number.MAX_SAFE_INTEGER ? previous + 1 : 0;
+      this.storage.set(key, { schema: 1, enabled: false, generation, groups: [] });
+      const actual = read();
+      if (actual?.schema !== 1 || actual.enabled !== false || actual.generation !== generation || !Array.isArray(actual.groups) || actual.groups.length)
+        throw Error("Legacy learning clear unconfirmed");
+    }
     async clear() {
       await this.storage.withLock("routeEvidence", () => {
-        if (this.network && !this.network.clearLocked())
-          throw Error("Network learning clear unconfirmed");
+        this.#clearLegacyLearning();
         const empty = {
           schema: 2,
           records: Object.freeze({}),
@@ -3360,7 +3061,12 @@
       return group?.identity === identity ? group.mpdRevision ?? null : null;
     }
     mpdEntry(identity, url) {
-      if (!this.mpdRevision(identity) || this.#byUrl.get(url)?.size !== 1) return null;
+      return this.mpdRevision(identity) ? this.exactEntry(identity, url) : null;
+    }
+    exactEntry(identity, url) {
+      if (!this.isCurrentIdentity(identity) || this.#byUrl.get(url)?.size !== 1) return null;
+      if (!this.mpdRevision(identity) && this.source(identity.representation) !== "trusted-api")
+        return null;
       const route = this.#groups.get(identity.representation)?.routes.find((row) => row.url === url);
       return route?.selectable ? Object.freeze({ handle: route.handle, role: route.order === 0 ? "primary" : "backup" }) : null;
     }
@@ -3675,12 +3381,13 @@
   }
   __name(seekCapacity, "seekCapacity");
   function comparableOrigin(input) {
-    if (!input.grouped || (input.requestBytes ?? 0) < MIN_THROUGHPUT_BYTES || input.timingBasis !== "fetch-consumer" && input.timingBasis !== "xhr-terminal" || !Number.isFinite(input.requiredMbps) || input.requiredMbps <= 0 || input.current?.host === input.candidate?.host)
+    if ((input.requestBytes ?? 0) < MIN_THROUGHPUT_BYTES || input.timingBasis !== "fetch-consumer" && input.timingBasis !== "xhr-terminal" || !Number.isFinite(input.requiredMbps) || input.requiredMbps <= 0)
       return null;
     return seekCapacity(input.current, input);
   }
   __name(comparableOrigin, "comparableOrigin");
   function missingBackupTransfers(input, stableBuffer = false) {
+    if (input.current?.host === input.candidate?.host) return 0;
     const current = comparableOrigin(input);
     if (!current || adequateCapacity(current) && !stableBuffer) return 0;
     const metrics = transferMetrics(input.candidate, input);
@@ -3688,11 +3395,18 @@
     return Math.max(0, 2 - (metrics?.freshSpeedCount ?? 0));
   }
   __name(missingBackupTransfers, "missingBackupTransfers");
-  function seekRouteCompletion(input) {
+  function prepareSeekComparison(input) {
     const current = comparableOrigin(input);
     if (!current) return null;
-    const next = seekCapacity(input.candidate, input);
-    return next && adequateCapacity(next) && improvesSlowRoute(current, next) ? next.estimatedCompletionMs : null;
+    return (candidate) => {
+      if (candidate?.host === input.current?.host) return null;
+      const next = seekCapacity(candidate, input);
+      return next && adequateCapacity(next) && improvesSlowRoute(current, next) ? next.estimatedCompletionMs : null;
+    };
+  }
+  __name(prepareSeekComparison, "prepareSeekComparison");
+  function seekRouteCompletion(input) {
+    return prepareSeekComparison(input)?.(input.candidate) ?? null;
   }
   __name(seekRouteCompletion, "seekRouteCompletion");
 
@@ -3718,6 +3432,10 @@
     }
     capacityCutoff(kind) {
       return this.#since.get(kind);
+    }
+    networkChanged(now) {
+      this.#since.set("video", now);
+      this.#since.set("audio", now);
     }
     restored(kind) {
       return this.#restored.get(kind);
@@ -4438,6 +4156,7 @@
   };
 
   // src-v2/domain/route-policy.ts
+  var temporaryRoute = /* @__PURE__ */ __name((reason) => reason === "slow-alternative" || reason === "range-alternative" || reason === "seek-trial" || reason === "mpd-backup", "temporaryRoute");
   var orderedRestrictions = /* @__PURE__ */ __name((facts) => Object.freeze([
     ...facts.black ? ["black"] : [],
     ...facts.dead ? ["dead"] : [],
@@ -5047,6 +4766,7 @@
     #unlockedNative = /* @__PURE__ */ new Map();
     #listeners = /* @__PURE__ */ new Set();
     #hostLockedStreams = /* @__PURE__ */ new Set();
+    #acceptedLocked = /* @__PURE__ */ new WeakSet();
     #startupIncompatible = /* @__PURE__ */ new Map();
     #streamPlans = /* @__PURE__ */ new Map();
     #latest = /* @__PURE__ */ new Map();
@@ -5090,6 +4810,7 @@
       this.#backupBudget = null;
       this.#networkWork = /* @__PURE__ */ new WeakSet();
       this.#challengeProposals = /* @__PURE__ */ new WeakMap();
+      this.#connection.networkChanged(this.clock.now());
       this.#slow.networkChanged();
       this.#resetSupply();
       this.#retryEvidence.reset();
@@ -5163,6 +4884,10 @@
     fixedDispatchCurrent(request, applied) {
       const { context, decision } = applied;
       if (!this.#decisionAllowed(decision, context, request.kind)) return false;
+      if (applied.lockedEntry) {
+        const owner = this.#ownership.owner(request);
+        return !!owner?.kind && this.#requested.get(owner.kind) === owner && owner.decisionId === decision.id && owner.lockedEntry === applied.lockedEntry && this.#lockedCurrent(owner);
+      }
       if (decision.reason === "seek-trial" || decision.reason === "mpd-backup") {
         const seek = this.#seek;
         const owner = this.#ownership.owner(request);
@@ -5207,6 +4932,11 @@
       const identity = owner.representation ? this.vault.identity(owner.representation) : null;
       if (identity && (!this.vault.isCurrentIdentity(identity) || identity.authorityRevision !== owner.authorityRevision))
         return;
+      if (owner.lockedEntry) {
+        if (!this.#lockedCurrent(owner)) return;
+        this.#acceptedLocked.add(owner);
+        if (owner.lockedEntry.role === "backup") return;
+      }
       const seek = this.#seek;
       if (seek?.trial?.request === owner) {
         if (!seek.trial.accepted && !seek.trial.samplingExpired && this.#trialCurrent(seek, owner) && this.#requested.get("video") === owner)
@@ -6065,7 +5795,7 @@
       const target = parseMediaUrl(result.url);
       if (!target || target.host !== result.decision.host || target.kind !== "normal") return result;
       if (mpdRevision && result.attributionSource === "exact" && this.vault.mpdRevision(result.context) === mpdRevision && (result.decision.routeType === "catalog-generated" ? isCatalogHost(target.host) : this.vault.mpdEntry(result.context, target.url.href))) {
-        const temporary = result.decision.reason === "seek-trial" || result.decision.reason === "mpd-backup";
+        const temporary = result.decision.reason === "seek-trial" || result.decision.reason === "mpd-backup" || result.lockedEntry?.role === "backup";
         return { ...result, mpdRange: Object.freeze({ revision: mpdRevision, temporary }) };
       }
       return eligible && this.#isTrustedMediaResource(target, result.context) ? { ...result, mediaRangeEligible: true } : result;
@@ -6096,7 +5826,7 @@
       const context = match.status === "matched" ? match.context : null;
       const kind = context?.kind ?? kindHint ?? null;
       if (streamKey && this.#hostLockedStreams.has(streamKey))
-        return this.#applyHostLocked(url, parsed, context, streamKey, kind, demand);
+        return this.#applyHostLocked(url, parsed, context, streamKey, kind, ranges);
       const playbackDemand = demand ?? this.#demandFor(context?.representation ?? null, kind ?? "video");
       let decision = context ? this.#currentPlan(context.representation) : streamKey ? this.#streamPlans.get(streamKey) : null;
       const outputRole = context ? this.vault.outputRole(context.representation, url) : null;
@@ -6176,22 +5906,43 @@
       );
       return this.#mediaRangeResult(result, !!ranges.mediaRange, ranges.mpdRevision);
     }
-    #applyHostLocked(url, parsed, context, streamKey, kind, demand) {
+    #lockedCurrent(request) {
+      const { representation, lockedEntry, targetHost, kind } = request;
+      const identity = representation && this.vault.identity(representation);
+      const state = this.session.get();
+      if (!identity || !lockedEntry || !kind || identity.kind !== kind || request.generation !== state.generation || request.epoch !== state.epoch || request.attributionSource !== "exact" || request.attributionStatus !== "matched" || !this.#sameNetwork(request) || request.authorityRevision !== identity.authorityRevision || request.routePolicyRevision !== this.#policyRevision || this.isCatalogOnly() || this.settings.get().disabled || this.session.get().disabled || this.#hardRestriction(targetHost, kind) || this.vault.isInvalid(identity.representation, targetHost))
+        return false;
+      const url = this.vault.resolve(lockedEntry.handle, identity);
+      const entry = url && this.vault.exactEntry(identity, url);
+      if (!url || !entry || entry.role !== lockedEntry.role || entry.handle !== lockedEntry.handle || parseMediaUrl(url)?.host !== targetHost || this.#incompatible(url, targetHost) || !this.#hostLockedStreams.has(mediaIdentity(url) ?? ""))
+        return false;
+      return request.routeRevision === (this.#planRevisions.get(identity.representation) ?? 0) && (kind !== "video" || this.#ownership.selection?.revision === request.selectionRevision) && (entry.role === "backup" || this.#plans.get(identity.representation)?.id === request.decisionId);
+    }
+    #applyHostLocked(url, parsed, context, streamKey, kind, ranges) {
       const original = context ? this.vault.rootUrl(context.representation) ?? url : url;
       const originalHost = parseMediaUrl(original)?.host ?? parsed.host;
-      const hard = this.#hardRestriction(originalHost, kind);
-      if (hard && context) {
-        const fallback = this.#choose(
-          context,
-          demand ?? this.#demandFor(context.representation, context.kind),
-          "watchdog",
-          originalHost
-        );
-        const safe = this.#materialize(original, fallback, context);
-        const target = safe ? parseMediaUrl(safe)?.host : null;
-        if (safe && target && target !== originalHost && !this.#hardRestriction(target, context.kind)) {
-          this.#savePlan(context.representation, fallback);
-          return { decision: fallback, url: safe, context, streamKey, sourceHost: originalHost };
+      const hard = this.#hardRestriction(originalHost, kind) ?? (this.#incompatible(original, originalHost) || context && this.vault.isInvalid(context.representation, originalHost) ? "host-lock" : null);
+      if (context && !this.#incompatible(url, parsed.host) && !this.vault.isInvalid(context.representation, parsed.host) && !this.#hardRestriction(parsed.host, kind)) {
+        const entry = this.vault.exactEntry(context, parsed.url.href);
+        const plan = this.#currentPlan(context.representation);
+        const primary = entry?.role === "primary" && plan?.action === "pass" && plan.target.type === "selected-original" && plan.target.candidate.handle === entry.handle && plan.host === parsed.host && this.#decisionAllowed(plan, context, kind);
+        if (entry && (primary || entry.role === "backup" && parsed.host !== originalHost)) {
+          const decision2 = primary ? plan : this.#pass("locked-backup", parsed.host, context.kind);
+          this.#remember(decision2.id);
+          return this.#mediaRangeResult(
+            {
+              decision: decision2,
+              url,
+              context,
+              streamKey,
+              sourceHost: parsed.host,
+              lockedEntry: entry,
+              attributionStatus: "matched",
+              attributionSource: "exact"
+            },
+            !!ranges.mediaRange,
+            ranges.mpdRevision
+          );
         }
       }
       const decision = hard ? this.#block(hard, originalHost) : this.#pass("host-locked", originalHost, kind ?? "video");
@@ -6398,6 +6149,14 @@
         return !evidence || !evidence.updatedAt || now - evidence.updatedAt >= 6 * 60 * 60 * 1e3;
       });
       if (!selected) return null;
+      if (!prioritized && context.kind === "video") {
+        const plan = this.#planIdentities.get(representation) === context ? this.#plans.get(representation) : null;
+        const primary = plan && plan.action !== "block" ? plan.host : currentHost;
+        if (primary && this.#healthRanking(context).some(
+          (row) => row.eligible && row.candidate.host !== primary && row.candidate.host !== currentHost && !avoided?.has(row.candidate.host) && adequateCapacity(row)
+        ))
+          return null;
+      }
       const url = selected.type === "catalog-generated" ? replaceUrlHost(root, selected.host) : this.vault.resolve(selected.handle, context);
       if (!url || selected.type === "catalog-generated" && parseMediaUrl(url)?.kind !== "normal")
         return null;
@@ -6690,6 +6449,30 @@
       let confirmed = true;
       try {
         const valid = /* @__PURE__ */ __name(() => this.#sameNetwork(receipt) && observation.generation === this.session.get().generation && observation.epoch === this.session.get().epoch && !this.session.get().disabled && (observation.request?.authorityRevision == null || !observation.representation || this.vault.identity(observation.representation)?.authorityRevision === observation.request.authorityRevision) && this.#sameNetwork(receipt), "valid");
+        if (observation.request?.lockedEntry) {
+          const owner2 = this.#ownership.owner(observation.request);
+          if (!owner2?.lockedEntry || !this.#acceptedLocked.has(owner2) || !valid() || !this.#lockedCurrent(owner2))
+            return;
+          if (owner2.lockedEntry.role === "backup") {
+            if (!owner2.mediaRangeEligible && !owner2.mpdRange?.temporary || !seekTrialMatches(owner2, observation) || !seekTrialDelivered(owner2, observation))
+              return;
+            const result2 = classifyTransportResult(observation);
+            if (result2.type !== "success" || result2.sample.ttfbMs === null || !circuitCreditEligible(observation, result2.sample))
+              return;
+            const canLearn = /* @__PURE__ */ __name(() => valid() && this.#lockedCurrent(owner2) && !this.evidence.get(result2.host, result2.kind)?.circuitUntil, "canLearn");
+            if (!canLearn()) return;
+            const saved2 = await this.evidence.commit(
+              result2.host,
+              result2.kind,
+              result2.sample,
+              receipt,
+              canLearn
+            );
+            if (saved2.status === "unconfirmed")
+              throw saved2.error ?? Error("Evidence write unconfirmed");
+            return;
+          }
+        }
         const catalogObserved = /* @__PURE__ */ __name(() => catalogObservationAllowed(this.isCatalogOnly(), observation), "catalogObserved");
         const controlsCurrent = /* @__PURE__ */ __name(() => valid() && this.#controlCurrent(observation) && (observation.request ? observation.request.routePolicyRevision === this.#policyRevision : !!observation.decisionId && this.#decisionPolicies.get(observation.decisionId) === this.#policyRevision), "controlsCurrent");
         if (controlsCurrent() && this.isCatalogOnly() && observation.routeType === "catalog-generated" && isCatalogHost(observation.targetHost) && observation.finalHost && observation.finalHost !== observation.targetHost && observation.streamKey)
@@ -7206,12 +6989,18 @@
       const plan = this.#plans.get(representation), context = this.#planIdentities.get(representation);
       if (!context || !plan?.host || plan.action === "block" || !this.#slowOwnerCurrent(representation, plan.host, "challenge"))
         return false;
+      const ranking = this.#healthRanking(context);
+      return ranking.some(
+        (row) => row.eligible && row.candidate.host === plan.host && recentCapacity(row)
+      ) && !ranking.some((row) => row.eligible && adequateCapacity(row)) && this.#plans.get(representation) === plan && this.#slowOwnerCurrent(representation, plan.host, "challenge");
+    }
+    #healthRanking(context) {
       const input = this.#selectionPool(context, this.settings.get().catalogOverrides);
-      if (!input) return false;
-      const ranking = rankRoutes(
+      if (!input) return [];
+      return rankRoutes(
         {
           ...input,
-          demand: this.#demandFor(representation, "video"),
+          demand: this.#demandFor(context.representation, "video"),
           fixedHost: null,
           current: null,
           boundary: "request",
@@ -7219,9 +7008,6 @@
         },
         this.clock.now()
       );
-      return ranking.some(
-        (row) => row.eligible && row.candidate.host === plan.host && recentCapacity(row)
-      ) && !ranking.some((row) => row.eligible && adequateCapacity(row)) && this.#plans.get(representation) === plan && this.#slowOwnerCurrent(representation, plan.host, "challenge");
     }
     #selectionPool(context, overrides, sourceUrl) {
       const { disabledCatalogHosts, defaultUnavailableHosts } = catalogRestrictions(overrides);
@@ -7390,7 +7176,7 @@
       if (!intent || intent.rate !== 1 && intent.rate !== 2 || !origin?.representation) return;
       const identity = this.vault.identity(origin.representation);
       const previous = this.#plans.get(origin.representation);
-      if (!identity || !previous || previous.id !== origin.decisionId || previous.host !== origin.targetHost || this.#ownership.selection?.phase !== "confirmed" || this.#ownership.selection.revision !== origin.selectionRevision || this.session.get().representation !== origin.representation || !this.evidence.grouped?.())
+      if (!identity || !previous || previous.id !== origin.decisionId || previous.host !== origin.targetHost || this.#ownership.selection?.phase !== "confirmed" || this.#ownership.selection.revision !== origin.selectionRevision || this.session.get().representation !== origin.representation || !this.#sameNetwork(origin))
         return;
       const mpdRevision = this.vault.mpdRevision(identity);
       if (mpdRevision ? !this.#mpdOrigin(origin, mpdRevision) : this.vault.source(identity.representation) !== "trusted-api")
@@ -7402,7 +7188,7 @@
       seek.checking = true;
       try {
         const { origin, identity, previous } = seek;
-        return (!seek.intent || (delivered && seek.intent.owned ? seek.intent.owned() : seek.intent.current())) && this.#connection.online && !this.networkProtected("video") && !this.settings.get().fixedHost && this.recoveryEligible(origin) && this.evidence.grouped?.() === true && this.session.get().representation === identity.representation && this.vault.identity(identity.representation) === identity && (seek.mpdRevision === null || this.vault.mpdRevision(identity) === seek.mpdRevision) && this.#plans.get(identity.representation) === previous && this.#planRevisions.get(identity.representation) === origin.routeRevision && this.#ownership.selection?.phase === "confirmed" && this.#ownership.selection.revision === origin.selectionRevision && this.#seek === seek;
+        return (!seek.intent || (delivered && seek.intent.owned ? seek.intent.owned() : seek.intent.current())) && this.#connection.online && !this.networkProtected("video") && !this.settings.get().fixedHost && this.recoveryEligible(origin) && this.#sameNetwork(origin) && this.session.get().representation === identity.representation && this.vault.identity(identity.representation) === identity && (seek.mpdRevision === null || this.vault.mpdRevision(identity) === seek.mpdRevision) && this.#plans.get(identity.representation) === previous && this.#planRevisions.get(identity.representation) === origin.routeRevision && this.#ownership.selection?.phase === "confirmed" && this.#ownership.selection.revision === origin.selectionRevision && this.#seek === seek;
       } catch {
         return false;
       } finally {
@@ -7452,7 +7238,6 @@
       );
       return demand && {
         now: this.clock.now(),
-        grouped: this.evidence.grouped?.() === true,
         requestBytes: requestBytes ?? null,
         timingBasis: timingBasis2,
         requiredMbps: demand.requiredMbps,
@@ -7533,15 +7318,13 @@
         input.completionBudget?.requestBytes,
         input.completionBudget?.timingBasis
       );
-      if (!comparison) return null;
+      const compare = comparison && prepareSeekComparison(comparison);
+      if (!compare) return null;
       const choices = ranking.flatMap((row) => {
         const host = row.candidate.host;
         if (!row.eligible || host === from || avoided?.has(host) || ranges?.has(host) || this.#slow.returning(host, tick))
           return [];
-        const ms = seekRouteCompletion({
-          ...comparison,
-          candidate: this.#capacityEvidence(host, "video")
-        });
+        const ms = compare(this.#capacityEvidence(host, "video"));
         return ms === null || entry && !this.#mpdCandidate(context, row.candidate, source) ? [] : [{ row, ms }];
       });
       if (!choices.length) return null;
@@ -7764,8 +7547,7 @@
     }
     #saveAppliedPlan(decision, context, streamKey) {
       this.#remember(decision.id);
-      if (decision.reason === "slow-alternative" || decision.reason === "range-alternative" || decision.reason === "seek-trial" || decision.reason === "mpd-backup")
-        return;
+      if (temporaryRoute(decision.reason)) return;
       if (context) {
         this.#savePlan(context.representation, decision);
         this.#requestedRepresentations.add(context.representation);
@@ -7820,110 +7602,6 @@
         this.#measurementIds.set(work, id2);
       }
       return id2;
-    }
-  };
-
-  // src-v2/application/measurement/network-detection.ts
-  var CHECK_INTERVAL = 5 * 6e4;
-  var DEADLINE = 3e3;
-  var NetworkDetection = class {
-    constructor(ports, scheduler, clock) {
-      this.ports = ports;
-      this.scheduler = scheduler;
-      this.clock = clock;
-    }
-    ports;
-    scheduler;
-    clock;
-    static {
-      __name(this, "NetworkDetection");
-    }
-    #online = true;
-    #playing = false;
-    #disposed = false;
-    #holds = 0;
-    #last = null;
-    #task = null;
-    #enabled() {
-      const { groups, allowed } = this.ports;
-      return !this.#disposed && !this.#holds && this.#online && this.#playing && groups.available() && groups.readEnabled() === true && allowed();
-    }
-    playback() {
-      if (this.#disposed) return;
-      this.#playing = true;
-      if (this.#task || !this.#online) return;
-      const at = readMonotonic(this.clock);
-      if (at === null || this.#last !== null && at >= this.#last && at - this.#last < CHECK_INTERVAL)
-        return;
-      const controller = new AbortController();
-      const task = { controller, stop: /* @__PURE__ */ __name(() => {
-      }, "stop") };
-      this.#task = task;
-      const owns = /* @__PURE__ */ __name(() => this.#task === task && !controller.signal.aborted, "owns");
-      const { groups, reader } = this.ports;
-      const finish = /* @__PURE__ */ __name((key) => {
-        if (!owns()) return;
-        this.#task = null;
-        task.stop();
-        groups.select(key);
-      }, "finish");
-      try {
-        if (!this.#enabled() || !owns()) return finish(null);
-        const revision2 = groups.revision();
-        this.#last = at;
-        task.stop = this.scheduler.timeout(() => {
-          if (!owns()) return;
-          finish(null);
-          controller.abort();
-        }, DEADLINE);
-        if (!owns()) return task.stop();
-        void reader.lookup(controller.signal).then((key) => {
-          if (!owns()) return;
-          const end = readMonotonic(this.clock);
-          if (!this.#enabled() || end === null || end < at || end - at >= DEADLINE)
-            return finish(null);
-          if (revision2 !== groups.revision()) {
-            this.#cancel();
-            return;
-          }
-          finish(key);
-        }).catch(() => finish(null));
-      } catch {
-        finish(null);
-      }
-    }
-    #cancel() {
-      const task = this.#task;
-      this.#task = null;
-      task?.stop();
-      task?.controller.abort();
-    }
-    hold() {
-      this.#holds++;
-      this.reset();
-      return () => {
-        this.#holds--;
-      };
-    }
-    endPlayback() {
-      this.#playing = false;
-      this.#cancel();
-    }
-    connectivity(online) {
-      if (this.#disposed || online === this.#online) return;
-      this.#online = online;
-      if (!online) this.reset(false);
-      else if (this.#playing) this.playback();
-    }
-    reset(forgetPlayback = true) {
-      if (forgetPlayback) this.#playing = false;
-      this.#last = null;
-      this.#cancel();
-      this.ports.groups.select(null);
-    }
-    dispose() {
-      this.#disposed = true;
-      this.reset();
     }
   };
 
@@ -7985,7 +7663,7 @@
   }
   __name(untilCancelled, "untilCancelled");
   var MeasurementController = class {
-    constructor(routes, meta, probe, now, scheduler, rangeMetadata, random = () => 0, settings, monotonicNow = () => null, ids, readStartupSeeking, isActuallyVisible = () => true, network) {
+    constructor(routes, meta, probe, now, scheduler, rangeMetadata, random = () => 0, settings, monotonicNow = () => null, ids, readStartupSeeking, isActuallyVisible = () => true) {
       this.routes = routes;
       this.meta = meta;
       this.probe = probe;
@@ -7998,7 +7676,6 @@
       this.ids = ids;
       this.readStartupSeeking = readStartupSeeking;
       this.isActuallyVisible = isActuallyVisible;
-      if (network) this.#detection = new NetworkDetection(network, scheduler, monotonicNow);
     }
     routes;
     meta;
@@ -8037,29 +7714,6 @@
       reason: "startup",
       host: null
     });
-    #detection;
-    #detectedFor = null;
-    notePlaybackInfo() {
-      if (this.#disposed || !this.#detection) return;
-      const owner = this.#marker;
-      this.scheduler.microtask(() => {
-        if (!this.#disposed && owner === this.#marker) this.#detection?.playback();
-      });
-    }
-    noteConnectivity(online) {
-      this.#detection?.connectivity(online);
-    }
-    holdNetworkQuery() {
-      const release = this.#detection?.hold();
-      return () => {
-        release?.();
-        this.#detectedFor = null;
-      };
-    }
-    networkPreferenceChanged() {
-      this.#detectedFor = null;
-      this.#detection?.reset();
-    }
     #networkRevision = 0;
     networkChanged() {
       if (this.#disposed) return;
@@ -8083,9 +7737,6 @@
       });
     }
     reset(reason = "generation") {
-      this.#detectedFor = null;
-      if (reason === "disabled") this.#detection?.reset();
-      else this.#detection?.endPlayback();
       this.cancel(reason);
       this.#closeStartup(reason);
       this.#startupQualifiedHosts = [];
@@ -8100,7 +7751,6 @@
     }
     dispose() {
       this.#disposed = true;
-      this.#detection?.dispose();
       this.reset();
     }
     #closeStartup(reason) {
@@ -8513,11 +8163,6 @@
     tick(status) {
       if (this.#disposed) return;
       this.#lastStatus = status;
-      if (this.#detection && status.generationActive && !status.disabled && !status.seeking && status.progressObservation === "progress" && status.representation && status.representation !== this.#detectedFor) {
-        this.#detectedFor = status.representation;
-        this.#detection.playback();
-        if (this.#disposed || this.#lastStatus !== status) return;
-      }
       if (this.#networkProtected()) {
         if (this.#running || this.#planning) this.cancel("network-protected");
         if (this.#startupLease.phase === "reserved" || this.#startupLease.phase === "probing")
@@ -11741,22 +11386,22 @@
         if (!lease) return;
         const valid = /* @__PURE__ */ __name(() => active() && this.#sameCore(lease) && !this.#revoked, "valid");
         const verify = /* @__PURE__ */ __name(() => {
-          if (lease.fields.some((field3) => field3.read() !== field3.applied))
+          if (lease.fields.some((field2) => field2.read() !== field2.applied))
             throw Error("Site changed buffer time");
         }, "verify");
         if (!valid()) return this.reset();
         verify();
         let changed = false;
-        for (const field3 of lease.fields) {
-          const next = target(field3.original, field3.applied);
-          if (next === field3.applied) continue;
-          if (field3.read() !== field3.applied) throw Error("Site changed buffer time");
+        for (const field2 of lease.fields) {
+          const next = target(field2.original, field2.applied);
+          if (next === field2.applied) continue;
+          if (field2.read() !== field2.applied) throw Error("Site changed buffer time");
           if (!valid()) return this.reset();
-          field3.pending = next;
-          field3.write(next);
-          if (field3.read() !== next) throw Error("Buffer write rejected");
-          field3.applied = next;
-          delete field3.pending;
+          field2.pending = next;
+          field2.write(next);
+          if (field2.read() !== next) throw Error("Buffer write rejected");
+          field2.applied = next;
+          delete field2.pending;
           changed = true;
           if (!valid()) return this.reset();
         }
@@ -11786,18 +11431,18 @@
       } catch {
         this.#blocked.add(lease.core);
       }
-      for (const field3 of lease.fields) {
-        if (field3.original === field3.applied && field3.pending === void 0) continue;
+      for (const field2 of lease.fields) {
+        if (field2.original === field2.applied && field2.pending === void 0) continue;
         try {
           if (!this.#sameCore(lease)) return;
-          const observed = field3.read();
-          if (observed === field3.original) continue;
-          if (observed !== field3.applied && observed !== field3.pending || !this.#sameCore(lease)) {
+          const observed = field2.read();
+          if (observed === field2.original) continue;
+          if (observed !== field2.applied && observed !== field2.pending || !this.#sameCore(lease)) {
             this.#blocked.add(lease.core);
             continue;
           }
-          field3.write(field3.original);
-          if (field3.read() !== field3.original) this.#blocked.add(lease.core);
+          field2.write(field2.original);
+          if (field2.read() !== field2.original) this.#blocked.add(lease.core);
         } catch {
           this.#blocked.add(lease.core);
         }
@@ -12379,7 +12024,7 @@
     }
     // Request-start subscribers and native getters can revoke the prepared target.
     fixedDispatchCurrent(request, applied) {
-      return !this.settings.get().fixedHost && applied.decision.reason !== "slow-alternative" && applied.decision.reason !== "seek-trial" && applied.decision.reason !== "mpd-backup" && applied.decision.reason !== "range-alternative" || this.routes.fixedDispatchCurrent(request, applied);
+      return !this.settings.get().fixedHost && !applied.lockedEntry && !temporaryRoute(applied.decision.reason) || this.routes.fixedDispatchCurrent(request, applied);
     }
     blocked(method, url, reason) {
       this.#stats.blocked++;
@@ -12464,6 +12109,7 @@
           expectedBytes: Number.isSafeInteger(expectedBytes) && (expectedBytes ?? 0) > 0 ? expectedBytes : null,
           ...timingBasis2 ? { timingBasis: timingBasis2 } : {},
           ...applied.mediaRangeEligible ? { mediaRangeEligible: true } : {},
+          ...applied.lockedEntry && { lockedEntry: applied.lockedEntry },
           ...applied.mpdRange ? { mpdRange: applied.mpdRange } : {}
         })
       );
@@ -14555,11 +14201,11 @@ h2,h3,p{margin:0}h2{font-size:21px;font-weight:600}h3{font-size:15px;font-weight
   __name(createControlCenterStyle, "createControlCenterStyle");
 
   // src-v2/ui/elements.ts
-  function createButton(label2, action, tone = "") {
+  function createButton(label, action, tone = "") {
     const button = document.createElement("button");
     button.type = "button";
     button.className = `btn ${tone}`.trim();
-    button.textContent = label2;
+    button.textContent = label;
     button.addEventListener("click", (event) => {
       if (!event.isTrusted) return;
       event.preventDefault();
@@ -14569,11 +14215,11 @@ h2,h3,p{margin:0}h2{font-size:21px;font-weight:600}h3{font-size:15px;font-weight
     return button;
   }
   __name(createButton, "createButton");
-  function createRow(label2, control, detail = "") {
+  function createRow(label, control, detail = "") {
     const row = document.createElement("div");
     row.className = "row";
     const text3 = document.createElement("label");
-    text3.textContent = label2;
+    text3.textContent = label;
     if (detail) {
       const small = document.createElement("span");
       small.className = "detail";
@@ -15054,7 +14700,7 @@ ${row.host}：${circuitPresentation(row)}`;
     if (restricted.length)
       summary += `
 候選限制：${restricted.map((row) => `${row.host}（${row.reasons.map(restrictionLabel).join("、")}）`).join("；")}`;
-    for (const [kind, label2] of [
+    for (const [kind, label] of [
       ["video", "影片"],
       ["audio", "音訊"],
       ["unknown", "尚未分類媒體"]
@@ -15063,13 +14709,13 @@ ${row.host}：${circuitPresentation(row)}`;
       const row = kind === "unknown" ? latest[kind] : transfer?.observed;
       if (!row) {
         if (kind !== "unknown") summary += `
-${label2}：${transfer.detail}`;
+${label}：${transfer.detail}`;
         continue;
       }
       const age = Math.max(0, Math.floor((now - Number(row.observedAt)) / 1e3));
       const outcome = transferLabel(row);
       summary += `
-${label2}：送往 ${row.targetHost ?? "未知"} → ${row.responseHost ? `回應來自 ${row.responseHost}` : "尚未取得回應來源"}｜${age} 秒前｜${outcome}${row.status ? `（HTTP ${row.status}）` : ""}
+${label}：送往 ${row.targetHost ?? "未知"} → ${row.responseHost ? `回應來自 ${row.responseHost}` : "尚未取得回應來源"}｜${age} 秒前｜${outcome}${row.status ? `（HTTP ${row.status}）` : ""}
   腳本在送出前換 CDN：${row.hostChanged === true ? "有" : row.hostChanged === false ? "沒有" : "尚未確認"}｜提供播放器時換 CDN：${row.playurlHostChanged === true ? "有" : row.playurlHostChanged === false ? "沒有" : "尚未確認"}｜這筆請求：${attributionLabel(row.attributionStatus)}`;
       const output = row.playurlOutput;
       if (output)
@@ -15079,7 +14725,7 @@ ${label2}：送往 ${row.targetHost ?? "未知"} → ${row.responseHost ? `回�
     summary += `
 目前畫質：${display.format}`;
     const fallback = routes.fallback;
-    for (const [kind, label2] of [
+    for (const [kind, label] of [
       ["video", "影片"],
       ["audio", "音訊"]
     ]) {
@@ -15092,7 +14738,7 @@ ${label2}：送往 ${row.targetHost ?? "未知"} → ${row.responseHost ? `回�
       });
       if (row)
         summary += `
-${label2}備用路線：${row.plannedHost}｜${stage}` + (row.responseHost ? `｜回應來自 ${row.responseHost}${row.status ? `（HTTP ${row.status}）` : ""}` : "");
+${label}備用路線：${row.plannedHost}｜${stage}` + (row.responseHost ? `｜回應來自 ${row.responseHost}${row.status ? `（HTTP ${row.status}）` : ""}` : "");
     }
     summary += "\n※ 上述請求與回應由腳本觀察；要確認瀏覽器實際送出的網址，仍須查看 Chrome「網路」面板。";
     return summary;
@@ -15107,12 +14753,12 @@ ${label2}備用路線：${row.plannedHost}｜${stage}` + (row.responseHost ? `�
     return node;
   }
   __name(text2, "text");
-  function metric(label2, unit) {
+  function metric(label, unit) {
     const node = text2("section", "metric");
     const value = text2("strong", "value", "—"), hint = text2("p", "detail");
     const number = text2("div", "number");
     number.append(value, text2("span", "unit", unit));
-    node.append(text2("p", "detail", label2), number, hint);
+    node.append(text2("p", "detail", label), number, hint);
     return { node, value, hint };
   }
   __name(metric, "metric");
@@ -15190,7 +14836,7 @@ ${label2}備用路線：${row.plannedHost}｜${stage}` + (row.responseHost ? `�
       pending = busy;
       for (const button of buttons) button.setAttribute("aria-disabled", String(busy));
     }, "setPending");
-    const resetDetail = "啟用腳本，恢復自動選路、允許原生來源並啟用全部內建 CDN。測速紀錄、黑名單與故障標記將保留。網路環境分組也會恢復啟用。";
+    const resetDetail = "啟用腳本，恢復自動選路、允許原生來源並啟用全部內建 CDN。測速紀錄、黑名單與故障標記將保留。";
     const tools = [
       {
         title: "清除測速紀錄、黑名單與故障標記",
@@ -15266,10 +14912,10 @@ ${label2}備用路線：${row.plannedHost}｜${stage}` + (row.responseHost ? `�
   __name(renderMaintenance, "renderMaintenance");
 
   // src-v2/ui/setting-controls.ts
-  function settingToggle(label2, value, update, actions, model, detail = "") {
+  function settingToggle(label, value, update, actions, model, detail = "") {
     const input = document.createElement("input");
     input.type = "checkbox";
-    input.setAttribute("aria-label", label2);
+    input.setAttribute("aria-label", label);
     let expected = value(model), pending = false;
     input.checked = expected;
     input.addEventListener("change", (event) => {
@@ -15286,7 +14932,7 @@ ${label2}備用路線：${row.plannedHost}｜${stage}` + (row.responseHost ? `�
       });
     });
     return {
-      row: createRow(label2, input, detail),
+      row: createRow(label, input, detail),
       refresh(model2) {
         if (!pending) {
           expected = value(model2);
@@ -15326,14 +14972,6 @@ ${label2}備用路線：${row.plannedHost}｜${stage}` + (row.responseHost ? `�
       initialModel,
       "預設啟用。自動模式可使用 B 站當次授權的來源。嚴格固定時只使用指定節點。"
     );
-    const grouping = settingToggle(
-      "依網路環境分組學習",
-      (m) => m.networkEnabled,
-      (enabled) => commands.setNetworkEnabled(enabled),
-      actions,
-      initialModel,
-      "預設啟用。播放時向 B 站查詢地區與網路業者，本機只保存分組代號與效能紀錄。關閉後停止查詢，使用未分組紀錄。"
-    );
     const list = document.createElement("div");
     list.className = "grid";
     const nodes = TRUSTED_CATALOG.map((host) => {
@@ -15361,7 +14999,6 @@ ${label2}備用路線：${row.plannedHost}｜${stage}` + (row.responseHost ? `�
       status,
       createRow("CDN 選擇方式", mode, "嚴格固定時，節點過慢或斷線也不換站。指定節點受限時會等待。"),
       native.row,
-      grouping.row,
       list
     );
     const refresh = /* @__PURE__ */ __name((model) => {
@@ -15373,7 +15010,6 @@ ${label2}備用路線：${row.plannedHost}｜${stage}` + (row.responseHost ? `�
       measurement.textContent = display.measurement;
       if (!pending) mode.value = model.settings.fixedHost ?? "";
       native.refresh(model);
-      grouping.refresh(model);
       for (const node of nodes) {
         node.toggle.refresh(model);
         const rows = model.restrictions.filter((row) => row.host === node.host);
@@ -15519,12 +15155,12 @@ ${label2}備用路線：${row.plannedHost}｜${stage}` + (row.responseHost ? `�
       nav.className = "tabs";
       nav.setAttribute("aria-label", "控制中心頁面");
       this.#tabs = {};
-      for (const [page, label2] of [
+      for (const [page, label] of [
         ["overview", "總覽"],
         ["cdn", "CDN"],
         ["maintenance", "維護工具"]
       ]) {
-        const tab = createButton(label2, () => {
+        const tab = createButton(label, () => {
           if (this.#open && this.#tabs[page] === tab) this.#navigate(page);
         });
         tab.className = "tab";
@@ -15793,8 +15429,7 @@ ${label2}備用路線：${row.plannedHost}｜${stage}` + (row.responseHost ? `�
     const settings = new SettingsStore(storage, now);
     const restrictions = new RestrictionStore(storage, now);
     const ids = createRuntimeIds();
-    const network = new NetworkStore(storage, now);
-    const evidence = new EvidenceStore(storage, now, ids, network);
+    const evidence = new EvidenceStore(storage, now, ids);
     const session = new SessionStore();
     const vault = new SignedRouteVault();
     const routes = new RouteCoordinator(clock, session, settings, restrictions, evidence, vault, ids);
@@ -15804,12 +15439,7 @@ ${label2}備用路線：${row.plannedHost}｜${stage}` + (row.responseHost ? `�
       ids,
       (host, kind) => evidence.readCurrentControl(host, kind)
     );
-    const content = new PlayurlController(
-      session,
-      vault,
-      routes,
-      () => measurement.notePlaybackInfo()
-    );
+    const content = new PlayurlController(session, vault, routes);
     const playurl = new PlayurlAdapter(content);
     const visibility = new VisibilityAdapter();
     const player = new PlayerAdapter(playurl, {
@@ -15834,15 +15464,15 @@ ${label2}備用路線：${row.plannedHost}｜${stage}` + (row.responseHost ? `�
         scheduler,
         monotonicNow,
         captureRoute: /* @__PURE__ */ __name(() => {
-          const revision2 = network.revision();
-          const owns = network.grouped() && transport.captureSeekOwnership();
-          return owns ? () => owns() && revision2 === network.revision() : null;
+          const revision2 = evidence.networkRevision;
+          const owns = transport.captureSeekOwnership();
+          return owns ? () => owns() && revision2 === evidence.networkRevision : null;
         }, "captureRoute"),
         onSeekRoute: /* @__PURE__ */ __name((intent) => routes.offerSeekRoute(intent), "onSeekRoute"),
         captureQuiet: /* @__PURE__ */ __name(() => {
-          const revision2 = network.revision();
+          const revision2 = evidence.networkRevision;
           const quiet = transport.captureSeekQuiet();
-          return quiet ? () => quiet() && revision2 === network.revision() : null;
+          return quiet ? () => quiet() && revision2 === evidence.networkRevision : null;
         }, "captureQuiet")
       }
     );
@@ -15859,12 +15489,7 @@ ${label2}備用路線：${row.plannedHost}｜${stage}` + (row.responseHost ? `�
       monotonicNow,
       ids,
       () => player.readStartupSeeking(),
-      () => visibility.isActuallyVisible(),
-      {
-        reader: new ZoneReader(nativeFetch),
-        groups: network,
-        allowed: /* @__PURE__ */ __name(() => settings.networkQueryAllowed(), "allowed")
-      }
+      () => visibility.isActuallyVisible()
     );
     const transport = new TransportAdapter(
       session,
@@ -15931,17 +15556,13 @@ ${label2}備用路線：${row.plannedHost}｜${stage}` + (row.responseHost ? `�
       monotonicNow
     );
     const webRtc = new WebRtcAdapter(settings);
-    const commands = new ControlCommands(settings, restrictions, evidence, meta, routes, {
-      setEnabled: /* @__PURE__ */ __name((enabled) => network.setEnabled(enabled), "setEnabled"),
-      hold: /* @__PURE__ */ __name(() => measurement.holdNetworkQuery(), "hold")
-    });
+    const commands = new ControlCommands(settings, restrictions, evidence, meta, routes);
     const version = GM_info?.script?.version ?? "未知";
     const center = new ControlCenter({
       version,
       commands,
       now,
       model: createControlReadModel({
-        network,
         settings,
         restrictions,
         session,
@@ -15954,22 +15575,17 @@ ${label2}備用路線：${row.plannedHost}｜${stage}` + (row.responseHost ? `�
       })
     });
     const panel = new PlayerPanel(center, settings, session, monitor);
-    const noteConnectivity = /* @__PURE__ */ __name((online) => {
-      routes.noteConnectivity(online);
-      measurement.noteConnectivity(online);
-    }, "noteConnectivity");
     const connection = /* @__PURE__ */ __name((event) => {
-      if (event.isTrusted) noteConnectivity(event.type === "online");
+      if (!event.isTrusted) return;
+      evidence.networkChanged();
+      routes.networkChanged();
+      routes.noteConnectivity(event.type === "online");
+      measurement.networkChanged();
+      recovery.cancelSeekKick();
+      buffer.reset();
     }, "connection");
     try {
-      network.subscribeRevision(() => {
-        routes.networkChanged();
-        measurement.networkChanged();
-        recovery.cancelSeekKick();
-        buffer.reset();
-      });
-      network.subscribe(() => measurement.networkPreferenceChanged());
-      noteConnectivity(typeof navigator === "undefined" || navigator.onLine !== false);
+      routes.noteConnectivity(typeof navigator === "undefined" || navigator.onLine !== false);
       window.addEventListener("online", connection);
       window.addEventListener("offline", connection);
       transport.install();
@@ -15990,7 +15606,6 @@ ${label2}備用路線：${row.plannedHost}｜${stage}` + (row.responseHost ? `�
         () => player.reset(),
         () => visibility.dispose(),
         () => evidence.dispose(),
-        () => network.dispose(),
         () => restrictions.dispose(),
         () => settings.dispose()
       ]) {

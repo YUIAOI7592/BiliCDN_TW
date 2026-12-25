@@ -8,15 +8,10 @@ import { type EvidencePort } from '../state/evidence-ports.ts'
 import { type MeasurementMetaPort } from '../state/measurement-meta-ports.ts'
 import { type RouteCoordinatorPort } from './routing/route-contracts.ts'
 export interface ControlCommandPort {
-  setNetworkEnabled(enabled: boolean): Promise<void>
   updateSettings(change: SettingsChange): Promise<SettingsState>
   setCatalogEnabled(host: string, enabled: boolean): Promise<SettingsState>
   clearLearning(): Promise<void>
   resetSettings(): Promise<void>
-}
-export interface ControlNetworkPort {
-  setEnabled(enabled: boolean): Promise<boolean>
-  hold(): () => void
 }
 export interface ControlSettingsPort extends Pick<
   SettingsPort,

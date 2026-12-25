@@ -2,6 +2,7 @@ import { test, type TestContext } from 'node:test'
 import assert from 'node:assert/strict'
 import { setImmediate as nextTurn } from 'node:timers/promises'
 import { fixture, dash, media } from '../routing-fixture.ts'
+import { finish, start } from '../../../support/route-dispatch.ts'
 import { SharedEvidenceStorage } from '../../../support/shared-evidence-storage.ts'
 import { testScope } from '../../../support/scope.ts'
 import {
@@ -509,6 +510,135 @@ const directHealthProbe = (bytes: number): RangeProbeResult => ({
   directRange: true,
   reason: 'sample-complete',
 })
+
+async function createDemandRound(t: TestContext, bytes = 1024) {
+  const scope = testScope(t),
+    storage = new SharedEvidenceStorage(),
+    f = fixture(scope, storage)
+  const url = media('health-demand', 'video.m4s')
+  assert.equal(f.adapter.transform(dash(url)).accepted, true)
+  f.routes.observePlaybackRate(1)
+  await finish(f, start(f, url, 1))
+  await finish(f, start(f, url, 2))
+  const affinity = f.session.get().affinity
+  assert.ok(affinity)
+  const [backup, due] = TRUSTED_CATALOG.filter((host) => host !== affinity.host)
+  assert.ok(backup && due)
+  const meta = new MeasurementMetaStore(storage, f.clock.now, createRuntimeIds(), (host, kind) =>
+    f.evidence.readCurrentControl(host, kind),
+  )
+  const calls: string[] = []
+  const controller = scope.own(
+    new MeasurementController(
+      f.routes,
+      meta,
+      {
+        read: async (input) => {
+          calls.push(input.host!)
+          assert.equal(input.limit, 384 * 1024)
+          return directHealthProbe(bytes)
+        },
+      },
+      f.clock.now,
+      f.clock,
+      undefined,
+      undefined,
+      f.settings,
+      f.clock.monotonicNow,
+      createRuntimeIds(),
+    ),
+  )
+  const record = (host: string, success: boolean) =>
+    f.evidence.record(host, 'video', {
+      requestId: (success ? 'ok-' : 'failure-') + host,
+      at: f.clock.now(),
+      source: 'transport',
+      outcome: success ? 'success' : 'failure',
+      throughputMbps: success ? 10 : null,
+      ttfbMs: success ? 10 : null,
+      failureKind: success ? null : 'network',
+    })
+  const tick = async (rate = 1) => {
+    f.routes.observePlaybackRate(rate)
+    controller.tick({
+      generationActive: true,
+      representation: f.session.get().representation,
+      demand: { kind: 'video', requiredMbps: 5 * rate, highDemand: false },
+      stableProgressTicks: 25,
+      stableProgressMs: 25_000,
+      progressObservation: 'progress',
+      playableBufferSec: 40,
+      visible: true,
+      seeking: false,
+      recovering: false,
+      disabled: false,
+    })
+    await nextTurn()
+    assert.strictEqual(f.session.get().affinity, affinity)
+    assert.equal(f.clock.pendingCount, 0)
+  }
+  return { ...f, backup, due, meta, calls, record, tick }
+}
+
+test('V244 health: adequate standby skips exploration without spending cursor or cooldown', async (t) => {
+  const f = await createDemandRound(t)
+  await f.record(f.backup, true)
+  await f.tick()
+  assert.deepEqual(f.calls, [])
+  assert.equal(f.meta.get().catalogCursor, 0)
+  assert.equal(f.meta.get().lastChallengeAt, 0)
+  // One 10 Mbps sample yields 7 Mbps conservative capacity. 2x needs 10 Mbps.
+  await f.tick(2)
+  assert.equal(f.calls.length, 3)
+  assert.equal(f.meta.get().catalogCursor, 1)
+  assert.equal(f.meta.get().lastChallengeAt, f.clock.now())
+})
+
+test('V244 health: only a due isolation is revalidated when another standby is adequate', async (t) => {
+  const f = await createDemandRound(t)
+  await f.record(f.due, false)
+  f.clock.advance(600_000)
+  await f.record(f.backup, true)
+  await f.tick()
+  assert.deepEqual(f.calls, [f.due])
+  await f.meta.withLock((lock) => {
+    assert.deepEqual(
+      f.meta.coordination(lock)!.claims.map((claim) => claim.host),
+      [f.due],
+    )
+  })
+  assert.equal(f.meta.get().catalogCursor, 1)
+  assert.equal(f.meta.get().lastChallengeAt, f.clock.now())
+})
+
+test('V244 health: a fast primary alone starts exploration and the first adequate sample stops it', async (t) => {
+  const f = await createDemandRound(t, 384 * 1024)
+  await f.tick()
+  assert.equal(f.calls.length, 1)
+  assert.equal(f.evidence.get(f.calls[0]!, 'video')?.samples.at(-1)?.source, 'challenge')
+  assert.equal(f.meta.get().catalogCursor, 1)
+  assert.equal(f.meta.get().lastChallengeAt, f.clock.now())
+})
+
+for (const reason of ['stale', 'forbidden', 'isolated', 'invalid'] as const)
+  test(`V244 health: fast standby cannot stop exploration when ${reason}`, async (t) => {
+    const f = await createDemandRound(t)
+    await f.record(f.backup, true)
+    if (reason === 'stale') f.clock.advance(300_001)
+    if (reason === 'forbidden')
+      await f.restrictions.add({
+        host: f.backup,
+        type: 'black',
+        kind: 'video',
+        reason: 'controlled',
+        expireAt: f.clock.now() + 60_000,
+      })
+    if (reason === 'isolated') await f.record(f.backup, false)
+    if (reason === 'invalid') f.vault.invalidate(f.session.get().representation!, f.backup)
+    await f.tick()
+    assert.equal(f.calls.length, 3)
+    assert.ok(!f.calls.includes(f.backup))
+  })
 
 for (const ordinal of [1, 2]) {
   test(`V2221 health source: reservation ${ordinal} is rechecked immediately before dispatch`, async (t) => {

@@ -273,7 +273,13 @@ export class SignedRouteVault implements SignedRouteVaultPort {
   }
 
   mpdEntry(identity: RouteIdentity, url: string): ReturnType<SignedRouteVaultPort['mpdEntry']> {
-    if (!this.mpdRevision(identity) || this.#byUrl.get(url)?.size !== 1) return null
+    return this.mpdRevision(identity) ? this.exactEntry(identity, url) : null
+  }
+
+  exactEntry(identity: RouteIdentity, url: string): ReturnType<SignedRouteVaultPort['exactEntry']> {
+    if (!this.isCurrentIdentity(identity) || this.#byUrl.get(url)?.size !== 1) return null
+    if (!this.mpdRevision(identity) && this.source(identity.representation) !== 'trusted-api')
+      return null
     const route = this.#groups.get(identity.representation)?.routes.find((row) => row.url === url)
     return route?.selectable
       ? Object.freeze({ handle: route.handle, role: route.order === 0 ? 'primary' : 'backup' })

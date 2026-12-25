@@ -19,8 +19,6 @@ import { RestrictionStore } from '../../../src-v2/state/restriction-store.ts'
 import { SignedRouteVault } from '../../../src-v2/state/signed-route-vault.ts'
 import { createRuntimeIds } from '../../../src-v2/platform/runtime-ids.ts'
 import { deferred } from '../../support/deferred.ts'
-import { NetworkStore } from '../../../src-v2/state/network-store.ts'
-import { SharedEvidenceStorage } from '../../support/shared-evidence-storage.ts'
 import { bufferTarget } from '../../../src-v2/domain/dynamic-buffer.ts'
 
 function dragFixture(
@@ -78,8 +76,8 @@ function dragFixture(
     active: true,
     protected: false,
     eligible: true,
-    grouped: true,
-    groupRevision: 0,
+    ownsTransport: true,
+    networkRevision: 0,
     route: null as SeekRouteIntent | null,
     offers: [] as SeekRouteIntent[],
     bufferedTo: 20,
@@ -153,8 +151,10 @@ function dragFixture(
         monotonicNow: clock.monotonicNow,
         captureQuiet,
         captureRoute: () => {
-          const revision = state.groupRevision
-          return state.grouped ? () => state.grouped && state.groupRevision === revision : null
+          const revision = state.networkRevision
+          return state.ownsTransport
+            ? () => state.ownsTransport && state.networkRevision === revision
+            : null
         },
         onSeekRoute: (intent) => {
           state.route = intent
@@ -264,7 +264,7 @@ for (const change of [
     assert.equal(intent.current(), false)
     if (change === 'new seek') f.seeking(90)
     if (change === 'core') f.state.core = { state: { initialized: true } }
-    if (change === 'network') f.state.groupRevision++
+    if (change === 'network') f.state.networkRevision++
     if (change === 'rate') f.video.playbackRate = 2
     if (change === 'another gesture') f.send('pointerdown')
     assert.equal(intent.owned?.() === true, change === 'normal')
@@ -302,7 +302,7 @@ for (const first of ['release', 'seeking']) {
       if (first === 'release') f.send('pointerup')
       else f.seeking()
       if (condition === 'expired') f.clock.advance(100)
-      else f.state.groupRevision++
+      else f.state.networkRevision++
       if (first === 'release') f.seeking()
       else f.send('pointerup')
       assert.equal(f.state.offers.length, 0)
@@ -325,14 +325,14 @@ test('V241 SeekRoute outlives the timer until a second seek or network change', 
   const second = f.state.offers[1]
   assert.ok(second)
   assert.equal(second.current(), true)
-  f.state.groupRevision++
+  f.state.networkRevision++
   assert.equal(second.current(), false)
   assert.equal(f.state.offers.length, 2)
 })
 
-test('V241 SeekRoute group absence cannot prevent the ordinary wake', (t) => {
+test('V241 SeekRoute missing transport ownership cannot prevent the ordinary wake', (t) => {
   const f = dragFixture(t)
-  f.state.grouped = false
+  f.state.ownsTransport = false
   f.drag()
   f.video.addEventListener('seeking', () => f.state.wakes++)
   f.clock.advance(100)
@@ -424,17 +424,14 @@ for (const rate of [1, 2]) {
 }
 
 test('V240 integration switching networks revokes the waiting drag without touching site traffic', (t) => {
-  const scope = testScope(t)
   const traffic = trafficFixture(t)
   const f = dragFixture(t, traffic.quiet)
-  const network = scope.own(new NetworkStore(new SharedEvidenceStorage(), f.clock.now))
-  scope.defer(network.subscribeRevision(() => f.recovery.cancelSeekKick()))
-  assert.equal(network.select('a'.repeat(64)), true)
   f.drag()
   f.video.addEventListener('seeking', () => f.state.wakes++)
   f.clock.advance(99)
   assert.equal(f.clock.pendingCount, 1)
-  assert.equal(network.select('b'.repeat(64)), true)
+  f.state.networkRevision++
+  f.recovery.cancelSeekKick()
   const xhr = traffic.open(audioUrl)
   xhr.send()
   f.clock.advance(200)

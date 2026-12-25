@@ -49,6 +49,7 @@ export interface AppliedRouteDecision {
   readonly attributionSource?: AttributionSource
   readonly mediaRangeEligible?: true
   readonly mpdRange?: RequestContext['mpdRange']
+  readonly lockedEntry?: RequestContext['lockedEntry']
   readonly playurlHostChanged?: boolean
   readonly playurlOutput?: PlayurlOutputSummary
 }
@@ -216,7 +217,7 @@ export interface RouteSessionPort extends Pick<
 export interface RouteRestrictionsPort extends Pick<RestrictionPort, 'snapshot'> {}
 export interface RouteEvidencePort extends Pick<
   EvidencePort,
-  'get' | 'grouped' | 'list' | 'record' | 'control' | 'commit' | 'tryDowngrade' | 'tryReconnect'
+  'get' | 'list' | 'record' | 'control' | 'commit' | 'tryDowngrade' | 'tryReconnect'
 > {}
 export interface RouteVaultPort extends Pick<
   SignedRouteVaultPort,
@@ -238,6 +239,7 @@ export interface RouteVaultPort extends Pick<
   | 'source'
   | 'sourceURLs'
   | 'mpdEntry'
+  | 'exactEntry'
   | 'mpdRevision'
   | 'wasPlayerOutput'
 > {}

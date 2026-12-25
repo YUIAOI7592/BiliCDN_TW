@@ -29,6 +29,7 @@ export function prepare(
   const identity = applied.context
   const request: RequestContext = {
     ...(applied.mediaRangeEligible && { mediaRangeEligible: true }),
+    ...(applied.lockedEntry && { lockedEntry: applied.lockedEntry }),
     ...(applied.mpdRange && { mpdRange: applied.mpdRange }),
     ...(timingBasis ? { timingBasis } : {}),
     expectedBytes,

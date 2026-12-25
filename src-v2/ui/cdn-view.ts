@@ -44,14 +44,6 @@ export function renderCdn(
     initialModel,
     '預設啟用。自動模式可使用 B 站當次授權的來源。嚴格固定時只使用指定節點。',
   )
-  const grouping = settingToggle(
-    '依網路環境分組學習',
-    (m) => m.networkEnabled,
-    (enabled) => commands.setNetworkEnabled(enabled),
-    actions,
-    initialModel,
-    '預設啟用。播放時向 B 站查詢地區與網路業者，本機只保存分組代號與效能紀錄。關閉後停止查詢，使用未分組紀錄。',
-  )
   const list = document.createElement('div')
   list.className = 'grid'
   const nodes = TRUSTED_CATALOG.map((host) => {
@@ -83,7 +75,6 @@ export function renderCdn(
     status,
     createRow('CDN 選擇方式', mode, '嚴格固定時，節點過慢或斷線也不換站。指定節點受限時會等待。'),
     native.row,
-    grouping.row,
     list,
   )
   const refresh: ControlViewBinding['refresh'] = (model) => {
@@ -102,7 +93,6 @@ export function renderCdn(
     measurement.textContent = display.measurement
     if (!pending) mode.value = model.settings.fixedHost ?? ''
     native.refresh(model)
-    grouping.refresh(model)
     for (const node of nodes) {
       node.toggle.refresh(model)
       const rows = model.restrictions.filter((row) => row.host === node.host)

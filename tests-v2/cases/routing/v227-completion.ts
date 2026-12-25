@@ -171,7 +171,6 @@ test('V227 completion: unknown body timing cannot acquire an early retry assessm
 function seekFacts() {
   const input = facts(false, 0, 1_000_000)
   return {
-    grouped: true,
     now,
     timingBasis: 'xhr-terminal' as const,
     requestBytes: 1_000_000,
@@ -226,10 +225,10 @@ test('V241 seek route requires two recent real transfers per video host', () => 
   }
 })
 
-test('V241 seek route compares only grouped video transfers with the same timing basis', () => {
+test('V244 seek route compares shared video transfers with the same timing basis', () => {
   const input = seekFacts()
   const { current, candidate } = input
-  assert.equal(seekRouteCompletion({ ...input, grouped: false }), null)
+  assert.equal(seekRouteCompletion(input), 400)
   assert.equal(seekRouteCompletion({ ...input, current: null }), null)
   assert.equal(seekRouteCompletion({ ...input, candidate: null }), null)
   for (const row of [

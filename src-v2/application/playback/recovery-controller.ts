@@ -159,7 +159,7 @@ export class RecoveryController implements RecoveryPort {
       if ((!wakeable && !routable) || this.#kick !== owner || !intent.current()) return
       if (routable && route && seek.onSeekRoute && allowed() && route()) {
         // The first request itself invalidates quiet(). Its route must instead
-        // remain bound to the same pending seek, group and playback policy.
+        // remain bound to the same pending seek, connection and playback policy.
         if (delay() !== null && this.#kick === owner) {
           const valid = () =>
             this.#seekRoute === offer && allowed() && route() && this.#seekRoute === offer

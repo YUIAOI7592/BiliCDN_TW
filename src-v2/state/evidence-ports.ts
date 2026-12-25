@@ -27,7 +27,6 @@ export type CircuitDowngradeResult = EvidenceResult<
 >
 
 export interface EvidencePort {
-  grouped?(): boolean
   tryReconnect?(
     host: string,
     kind: MediaKind,

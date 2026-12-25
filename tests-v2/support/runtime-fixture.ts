@@ -7,7 +7,6 @@ import { FakeStorage } from './storage.ts'
 import { testScope } from './scope.ts'
 import { SessionStore } from '../../src-v2/state/session-store.ts'
 import { RestrictionStore } from '../../src-v2/state/restriction-store.ts'
-import { NetworkStore } from '../../src-v2/state/network-store.ts'
 import { EvidenceStore } from '../../src-v2/state/evidence-store.ts'
 import { MeasurementMetaStore } from '../../src-v2/state/measurement-meta-store.ts'
 import { MeasurementController } from '../../src-v2/application/measurement/measurement-controller.ts'
@@ -78,8 +77,7 @@ export function fixture(
     clock = scope.own(new FakeClock())
   const settings = scope.own(new CatalogSettingsStore(storage, clock.now))
   const restrictions = scope.own(new RestrictionStore(storage, clock.now))
-  const network = scope.own(new NetworkStore(storage, clock.now))
-  const evidence = scope.own(new EvidenceStore(storage, clock.now, undefined, network))
+  const evidence = scope.own(new EvidenceStore(storage, clock.now))
   const meta = new MeasurementMetaStore(storage, clock.now)
   const session = new SessionStore(),
     vault = new SignedRouteVault()
@@ -141,7 +139,6 @@ export function fixture(
         ),
       )
     : {
-        holdNetworkQuery: () => () => undefined,
         reset: () => undefined,
         cancel: () => undefined,
         tick: () => undefined,
@@ -204,10 +201,7 @@ export function fixture(
   )
   runtime.install()
   lifecycle.start()
-  const commands = new ControlCommands(settings, restrictions, evidence, meta, routes, {
-    setEnabled: (enabled) => network.setEnabled(enabled),
-    hold: () => measurement.holdNetworkQuery(),
-  })
+  const commands = new ControlCommands(settings, restrictions, evidence, meta, routes)
   const transport = {
     snapshot: (): TransportSnapshot => ({
       enteredFetch: 0,
@@ -227,7 +221,6 @@ export function fixture(
     }),
   }
   const deps = {
-    network,
     settings,
     restrictions,
     evidence,

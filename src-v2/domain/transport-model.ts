@@ -7,6 +7,7 @@ import {
   type RepresentationId,
   type DecisionId,
   type RequestId,
+  type SignedRouteHandle,
   type MediaKind,
 } from './model.ts'
 import { type PlayurlEndpointKind, type PlayurlTransformResult } from './playurl-model.ts'
@@ -74,6 +75,8 @@ export interface PlayurlOutputSummary {
 export interface RequestContext {
   readonly timingBasis?: TimingBasis
   readonly mediaRangeEligible?: true
+  /** Only the vault can revalidate the website's exact entry after a Catalog refusal. */
+  readonly lockedEntry?: { readonly handle: SignedRouteHandle; readonly role: 'primary' | 'backup' }
   /** Exact video Range in the current player list. Does not grant Range fault handling. */
   readonly mpdRange?: { readonly revision: number; readonly temporary: boolean }
   /** Assigned by the route owner at dispatch preparation; absent before dispatch. */

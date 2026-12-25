@@ -1,13 +1,5 @@
 import assert from 'node:assert/strict'
-import { createHash } from 'node:crypto'
-import {
-  ArtifactPage,
-  PageEvent,
-  PageNode,
-  type ArtifactCase,
-  type Artifact,
-  zoneUrl,
-} from './fixture.mts'
+import { ArtifactPage, PageEvent, PageNode, type ArtifactCase, type Artifact } from './fixture.mts'
 import {
   acceptManifest,
   alternative,
@@ -35,15 +27,6 @@ function click(center: PageNode, text: string) {
   button.dispatchEvent(new PageEvent('click', { trusted: true }))
 }
 
-function grouping(center: PageNode) {
-  click(center, 'CDN')
-  const input = center
-    .querySelectorAll('input')
-    .find((node) => node.getAttribute('aria-label') === '依網路環境分組學習')
-  assert.ok(input && 'checked' in input)
-  return input
-}
-
 async function websiteRead(page: ArtifactPage, url: string) {
   const body = websiteRequest(page, url)
   await page.clock.advance(100)
@@ -57,14 +40,14 @@ function websiteRequest(page: ArtifactPage, url: string) {
   )
 }
 
-async function loadManifest(page: ArtifactPage, artifact: Artifact, expected: 0 | 1) {
+async function loadManifest(page: ArtifactPage, artifact: Artifact) {
   // Keep the monitor fallback inactive while testing the playurl path.
   page.video.seeking = true
   page.start(artifact)
   await page.clock.advance(0)
   assert.equal(page.zoneRequests.length, 0, 'installation alone must not start a lookup')
   await websiteRead(page, api)
-  assert.equal(page.zoneRequests.length, expected, 'check the decision before media progress')
+  assert.equal(page.zoneRequests.length, 0, 'check the decision before media progress')
 }
 
 async function play(page: ArtifactPage) {
@@ -88,127 +71,89 @@ async function progressPlayback(page: ArtifactPage, ticks = 3) {
   )
 }
 
-async function preference(artifact: Artifact) {
-  const saved = new Map<string, unknown>()
+interface StoredTransfer {
+  readonly source: string
+  readonly outcome: string
+  readonly timingBasis: string
+  readonly elapsedMs: number
+  readonly ttfbMs: number
+}
+
+function videoSamples(page: ArtifactPage, host: string): readonly StoredTransfer[] {
+  const saved = page.memory.get(evidence) as {
+    records: Record<string, { host: string; kind: string; samples: StoredTransfer[] }>
+  }
+  const row = saved.records['video:' + host]
+  if (!row) return []
+  assert.equal(row.host, host)
+  assert.equal(row.kind, 'video')
+  return row.samples
+}
+
+async function sharedHistory(artifact: Artifact, enabled?: boolean) {
   await onPage(async (page) => {
-    page.start(artifact)
-    const center = page.openCenter()
-    const input = grouping(center)
-    assert.equal(input.checked, true)
-    input.checked = false
-    input.dispatchEvent(new PageEvent('change'))
-    await page.clock.advance(0)
-    assert.equal(input.checked, true, 'an untrusted change must roll back')
-    assert.equal(page.memory.has(network), false)
-    input.checked = false
-    input.dispatchEvent(new PageEvent('change', { trusted: true }))
-    await page.clock.advance(0)
-    assert.equal(input.checked, false)
-    assert.equal((page.memory.get(network) as { enabled: boolean }).enabled, false)
-    for (const [key, value] of page.memory) saved.set(key, structuredClone(value))
-  })
-  await onPage(async (page) => {
-    for (const [key, value] of saved) page.memory.set(key, value)
-    await loadManifest(page, artifact, 0)
+    const legacy =
+      enabled === undefined
+        ? undefined
+        : {
+            schema: 1,
+            enabled,
+            generation: 7,
+            groups: [
+              {
+                id: 'a'.repeat(64),
+                rows: [
+                  {
+                    host: page.hosts[0],
+                    kind: 'video',
+                    recordId: null,
+                    samples: [
+                      {
+                        requestId: 'legacy-only',
+                        source: 'transport',
+                        outcome: 'success',
+                        at: page.clock.now(),
+                        throughputMbps: 9999,
+                        ttfbMs: 1,
+                      },
+                    ],
+                  },
+                ],
+              },
+            ],
+          }
+    if (legacy) page.memory.set(network, structuredClone(legacy))
+    await loadManifest(page, artifact)
     await play(page)
-    assert.equal(page.zoneRequests.length, 0)
+    assert.deepEqual(page.memory.get(network), legacy)
+    assert.equal(
+      videoSamples(page, page.hosts[0]!).length,
+      2,
+      'record only this page’s two transfers',
+    )
     const center = page.openCenter()
-    assert.equal(grouping(center).checked, false)
-    for (const [tool, expected] of [
-      ['清除紀錄', false],
-      ['還原預設', true],
-    ] as const) {
+    const checkCdn = () => {
+      click(center, 'CDN')
+      const inputs = center.querySelectorAll('input')
+      assert.ok(inputs.length, 'the CDN controls must render')
+      assert.ok(inputs.every((input) => input.getAttribute('aria-label') !== '依網路環境分組學習'))
+    }
+    checkCdn()
+    for (const tool of ['還原預設', '清除紀錄']) {
       click(center, '維護工具')
       click(center, tool)
       click(center, '確認執行')
       await page.clock.advance(0)
       assert.match(center.querySelector('.tool-status')?.textContent ?? '', /^已/)
-      assert.equal(grouping(center).checked, expected)
-      assert.equal((page.memory.get(network) as { enabled: boolean }).enabled, expected)
+      checkCdn()
+      assert.deepEqual(
+        page.memory.get(network),
+        legacy && tool === '清除紀錄'
+          ? { schema: 1, enabled: false, generation: 8, groups: [] }
+          : legacy,
+      )
     }
-  })
-}
-
-function installZone(page: ArtifactPage, valid: boolean) {
-  // Use the real hash with deterministic completion under the virtual page clock.
-  const digests: string[] = []
-  Object.assign(page.window.crypto as object, {
-    subtle: {
-      digest: async (algorithm: string, bytes: Uint8Array) => {
-        digests.push(algorithm + ' ' + new TextDecoder().decode(bytes))
-        return Uint8Array.from(createHash(algorithm).update(bytes).digest()).buffer
-      },
-    },
-  })
-  page.zoneHandler = async (request) =>
-    Object.defineProperty(
-      Response.json({
-        code: 0,
-        data: {
-          country_code: 'TW',
-          province: 'TestRegion',
-          isp: valid ? 'TestISP' : '',
-          ip: '192.0.2.16',
-        },
-      }),
-      'url',
-      { value: request.url },
-    )
-  return digests
-}
-
-async function lookup(artifact: Artifact, valid: boolean) {
-  await onPage(async (page) => {
-    const digests = installZone(page, valid)
-    await loadManifest(page, artifact, 1)
-    await play(page)
-    assert.equal(page.zoneRequests.length, 1)
-    const request = page.zoneRequests[0]!
-    assert.equal(request.url, zoneUrl)
-    assert.equal(request.method, 'GET')
-    assert.equal(request.credentials, 'omit')
-    assert.equal(request.redirect, 'error')
-    assert.equal(request.cache, 'no-store')
-    assert.equal(request.referrerPolicy, 'no-referrer')
-    assert.equal(request.body, null)
-    assert.deepEqual([...request.headers], [])
-    const saved = page.memory.get(network) as
-      { groups: { id: string; rows: { kind: string; samples: unknown[] }[] }[] } | undefined
-    assert.doesNotMatch(JSON.stringify([...page.memory]), /testisp|testregion|192\.0\.2\.16/i)
-    assert.ok(page.memory.has(evidence))
-    if (valid) {
-      const labels = '["tw","testregion","testisp"]'
-      assert.deepEqual(digests, ['SHA-256 ' + labels])
-      assert.equal(saved?.groups.length, 1)
-      const group = saved.groups[0]!
-      assert.equal(group.id, createHash('sha256').update(labels).digest('hex'))
-      assert.equal(group.rows[0]?.kind, 'video')
-      assert.equal(group.rows[0]?.samples.length, 2)
-    } else {
-      assert.deepEqual(digests, [])
-      assert.equal(saved?.groups.length ?? 0, 0)
-    }
-  })
-}
-
-async function cancelLookup(artifact: Artifact) {
-  await onPage(async (page) => {
-    page.zoneHandler = async (request) =>
-      new Promise<Response>((_, reject) => {
-        request.signal.addEventListener('abort', () => reject(request.signal.reason), {
-          once: true,
-        })
-      })
-    await loadManifest(page, artifact, 1)
-    const signal = page.zoneRequests[0]!.signal
-    assert.equal(signal.aborted, false)
-    const input = grouping(page.openCenter())
-    input.checked = false
-    input.dispatchEvent(new PageEvent('change', { trusted: true }))
-    assert.equal(signal.aborted, true)
-    await page.clock.advance(4000)
-    assert.equal(page.zoneRequests.length, 1)
-    assert.equal((page.memory.get(network) as { enabled: boolean }).enabled, false)
+    assert.equal(page.zoneRequests.length, 0)
   })
 }
 
@@ -278,7 +223,7 @@ async function seekKick(artifact: Artifact, rate: number, condition: DragConditi
     const { video, clock } = page
     const { progress, pointer } = progressBar(page)
     video.playbackRate = rate
-    await loadManifest(page, artifact, 1)
+    await loadManifest(page, artifact)
     await play(page)
     assert.equal(page.requests.size, 0)
     const baseline = page.observations.length
@@ -351,7 +296,13 @@ async function seekKick(artifact: Artifact, rate: number, condition: DragConditi
 const seekBytes = 128 * 1024
 const seekRange = (part: number) => 'bytes=' + part * seekBytes + '-' + ((part + 1) * seekBytes - 1)
 
-function segmentWire(page: ArtifactPage, fast: string, result?: SeekResult, primaryMs = 350) {
+function segmentWire(
+  page: ArtifactPage,
+  fast: string,
+  result?: SeekResult,
+  primaryMs = 350,
+  rejectStartup = false,
+) {
   const wire: { host: string; range: string | null; at: number }[] = []
   const cancelled: unknown[] = []
   const signals: AbortSignal[] = []
@@ -388,11 +339,15 @@ function segmentWire(page: ArtifactPage, fast: string, result?: SeekResult, prim
     }
     wire.push({ host, range, at: clock.relative() })
     signals.push(request.signal)
-    assert.equal(request.url, page.mediaUrl('video', host))
+    assert.ok(request.url === page.mediaUrl('video', host))
     assert.equal(request.headers.get('x-comparison-role'), 'website')
     assert.equal(request.method, 'GET')
     assert.ok(range && range.startsWith('bytes='))
     await new Promise<void>((resolve) => clock.set(resolve, 5))
+    if (rejectStartup && range === seekRange(9))
+      return Object.defineProperty(new Response(null, { status: 403 }), 'url', {
+        value: request.url,
+      })
     let timer: number
     const body = new ReadableStream<Uint8Array>({
       start(controller) {
@@ -430,10 +385,10 @@ function segmentWire(page: ArtifactPage, fast: string, result?: SeekResult, prim
     const website = page.window.fetch as typeof fetch
     return website(url, { headers: { Range: seekRange(part), 'x-comparison-role': 'website' } })
   }
-  const read = async (part: number, url: string) => {
+  const read = async (part: number, url: string, allowance = 350) => {
     const [read, time] = await Promise.allSettled([
       send(part, url).then(consumeSegment),
-      clock.advance(350),
+      clock.advance(allowance),
     ])
     if (time.status === 'rejected') throw time.reason
     if (read.status === 'rejected') throw read.reason
@@ -446,6 +401,36 @@ async function consumeSegment(response: Response) {
   assert.equal((await response.arrayBuffer()).byteLength, seekBytes)
 }
 
+function playerManifest(page: ArtifactPage, rate: number, origin = first, native = false) {
+  page.video.playbackRate = rate
+  page.video.currentTime = 900
+  page.remoteSettings({
+    disabled: false,
+    considerNativeSources: native,
+    fixedHost: null,
+    catalogOverrides: catalogOverrides([first, alternative, origin]),
+  })
+  const entry = {
+    id: 80,
+    height: 720,
+    codecid: 7,
+    codecs: 'avc1.640028',
+    bandwidth: 4_000_000,
+    base_url: page.mediaUrl('video', origin),
+    backup_url: [page.mediaUrl('video', alternative)],
+  }
+  page.manualXhr = true
+  let reads = 0
+  page.core = {
+    state: { initialized: true },
+    getMpd: () => {
+      reads++
+      return { video: [entry], audio: [] }
+    },
+  }
+  return { entry, reads: () => reads }
+}
+
 async function mpdPlayback(
   page: ArtifactPage,
   artifact: Artifact,
@@ -453,52 +438,24 @@ async function mpdPlayback(
   source: SeekSource,
   result: SeekResult,
 ) {
-  const url = page.mediaUrl('video', first)
+  const { entry, reads } = playerManifest(page, rate)
+  const url = entry.base_url
   const stable = source === 'mpd-stable'
   const transfers = segmentWire(page, alternative, result, stable ? 100 : 350)
   const { video, clock } = page
-  installZone(page, true)
-  video.playbackRate = rate
-  video.currentTime = 900
-  // Stable playback exercises regular startup first. The seeking cases skip preflight.
-  video.seeking = !stable
-  page.remoteSettings({
-    disabled: false,
-    considerNativeSources: false,
-    fixedHost: null,
-    catalogOverrides: catalogOverrides([first, alternative]),
-  })
-  page.manualXhr = true
-  let reads = 0
-  page.core = {
-    state: { initialized: true },
-    getMpd: () => {
-      reads++
-      return {
-        video: [
-          {
-            id: 80,
-            height: 720,
-            codecid: 7,
-            codecs: 'avc1.640028',
-            bandwidth: 4_000_000,
-            base_url: url,
-            backup_url: [page.mediaUrl('video', alternative)],
-          },
-        ],
-        audio: [],
-      }
-    },
-  }
+  // Shared history already informs the first dispatch. Use a fast startup result for the
+  // primary to test whether the previous page’s standby observations still inform a later seek.
+  const preflight = stable || source === 'mpd-history'
+  video.seeking = !preflight
   page.start(artifact)
   await clock.advance(1200)
-  assert.ok(reads > 0, 'the player supplied the only manifest')
-  for (const part of [10, 11]) await transfers.read(part, url)
+  assert.ok(reads() > 0, 'the player supplied the only manifest')
+  for (const part of [10, 11]) await transfers.read(part, url, source === 'mpd-history' ? 500 : 350)
   const startup = transfers.probes()
-  if (stable) assert.ok(startup > 0 && startup <= 2)
+  if (preflight) assert.ok(startup > 0 && startup <= 2)
   else assert.equal(startup, 0)
   await progressPlayback(page)
-  assert.equal(page.zoneRequests.length, 1)
+  assert.equal(page.zoneRequests.length, 0)
   video.seeking = true
   for (const part of [12, 13]) await transfers.read(part, url)
   assert.deepEqual(
@@ -533,7 +490,7 @@ async function mpdPlayback(
     )
   }
   await progressPlayback(page)
-  assert.equal(page.zoneRequests.length, 1)
+  assert.equal(page.zoneRequests.length, 0)
   assert.equal(page.wire.length, 0)
   assert.equal(transfers.probes(), startup)
   return transfers
@@ -541,7 +498,6 @@ async function mpdPlayback(
 
 async function mpdHistory(page: ArtifactPage, artifact: Artifact, rate: number) {
   // Reuse only successful downloads recorded by the same IIFE on an earlier page.
-  // The grouped samples and their matching evidence record IDs must travel together.
   await onPage(async (prior) => {
     await apiPlayback(prior, artifact, rate)
     const transfers = segmentWire(prior, alternative)
@@ -553,19 +509,46 @@ async function mpdHistory(page: ArtifactPage, artifact: Artifact, rate: number) 
     )
     assert.equal(prior.wire.length, 0)
     await page.clock.advance(prior.clock.relative())
-    for (const key of [network, evidence]) {
-      assert.ok(prior.memory.has(key), key)
-      page.memory.set(key, structuredClone(prior.memory.get(key)))
-    }
+    assert.ok(prior.memory.has(evidence))
+    assert.equal(prior.memory.has(network), false)
+    page.memory.set(evidence, structuredClone(prior.memory.get(evidence)))
   })
 }
 
-type SeekResult = 'complete' | 'cancel' | 'untrusted' | 'shifted' | 'redirected' | 'buffered'
+async function immediateHistory(artifact: Artifact) {
+  await onPage(async (page) => {
+    await mpdHistory(page, artifact, 2)
+    const { entry } = playerManifest(page, 2)
+    const transfers = segmentWire(page, alternative)
+    page.video.seeking = true
+    page.start(artifact)
+    await page.clock.advance(1200)
+    await transfers.read(10, entry.base_url)
+    assert.deepEqual(
+      transfers.wire.map(({ host, range }) => [host, range]),
+      [[alternative, seekRange(10)]],
+    )
+    assert.equal(transfers.probes(), 0)
+    assert.equal(page.wire.length, 0)
+    assert.equal(page.zoneRequests.length, 0)
+  })
+}
+
+type SeekResult =
+  | 'complete'
+  | 'cancel'
+  | 'untrusted'
+  | 'shifted'
+  | 'redirected'
+  | 'buffered'
+  | 'reconnect'
+  | 'rate-change'
+  | 'content'
+  | 'authority'
 type SeekSource = 'playurl' | 'mpd-history' | 'mpd-backup' | 'mpd-stable'
 
 async function apiPlayback(page: ArtifactPage, artifact: Artifact, rate: number) {
   const { clock, video } = page
-  installZone(page, true)
   video.playbackRate = rate
   video.currentTime = 900
   video.seeking = true
@@ -574,7 +557,7 @@ async function apiPlayback(page: ArtifactPage, artifact: Artifact, rate: number)
   await clock.advance(0)
   await acceptManifest(page, primary, false)
   await clock.advance(0)
-  assert.equal(page.zoneRequests.length, 1)
+  assert.equal(page.zoneRequests.length, 0)
   return primary
 }
 
@@ -592,6 +575,36 @@ async function apiHistory(page: ArtifactPage, artifact: Artifact, rate: number) 
   return transfers
 }
 
+async function replaceManifest(page: ArtifactPage, change: 'content' | 'authority') {
+  // Keep the representation and URLs identical when changing the content id. For
+  // the authority-only case change the exact URL set but keep the id and paths.
+  const endpoint = change === 'content' ? api.replace('100001', '100002') : api
+  const suffix = change === 'authority' ? '?revision=2' : ''
+  const primary = page.mediaUrl('video', first) + suffix
+  const backup = page.mediaUrl('video', alternative) + suffix
+  const handler = page.fetchHandler
+  page.fetchHandler = async (request) => {
+    assert.ok(request.url === endpoint)
+    const entry = {
+      id: 80,
+      height: 720,
+      codecid: 7,
+      codecs: 'avc1.640028',
+      bandwidth: 4_000_000,
+      base_url: primary,
+      backup_url: [backup],
+    }
+    return Response.json({ code: 0, data: { dash: { video: [entry], audio: [] } } })
+  }
+  const fetch = page.window.fetch as typeof globalThis.fetch
+  const response = await fetch(endpoint)
+  assert.equal(response.status, 200)
+  const output = (await response.json()) as { data: { dash: { video: { base_url: string }[] } } }
+  const next = output.data.dash.video[0]?.base_url
+  assert.ok(next === primary || next === backup)
+  page.fetchHandler = handler
+}
+
 async function seekRoute(artifact: Artifact, rate: number, result: SeekResult, source: SeekSource) {
   await onPage(async (page) => {
     const { clock, video } = page
@@ -606,19 +619,16 @@ async function seekRoute(artifact: Artifact, rate: number, result: SeekResult, s
     const before = wire.length
     const beforeProbes = probes()
     const url = page.mediaUrl('video', current)
-    type Sample = { source: string; timingBasis: string; elapsedMs: number; ttfbMs: number }
-    const saved = page.memory.get(network) as {
-      groups: { rows: { host: string; kind: string; samples: Sample[] }[] }[]
-    }
-    assert.equal(saved.groups.length, 1)
+    assert.ok(!page.memory.has(network))
     for (const host of [first, alternative]) {
-      const row = saved.groups[0]!.rows.find(
-        (entry) => entry.host === host && entry.kind === 'video',
-      )
-      assert.ok(row)
+      const samples = videoSamples(page, host)
       const stable = source === 'mpd-stable'
-      const bodies = stable ? row.samples.filter((s) => s.source === 'transport') : row.samples
-      const primaryCount = stable ? 4 : source === 'mpd-backup' ? 3 : 2
+      const bodies =
+        stable || source === 'mpd-history'
+          ? samples.filter((s) => s.source === 'transport')
+          : samples
+      // Shared history includes the two earlier MPD transfers before the first progress tick.
+      const primaryCount = wire.slice(0, before).filter((row) => row.host === first).length
       assert.equal(bodies.length, host === first ? primaryCount : 2)
       for (const sample of bodies) {
         assert.equal(sample.source, 'transport')
@@ -667,8 +677,47 @@ async function seekRoute(artifact: Artifact, rate: number, result: SeekResult, s
     await clock.advance(dispatch - (mpd ? seekDelay : 25))
     const [response] = await Promise.all([send(3, url), clock.advance(16)])
     const parallel = send(4, url).then(consumeSegment)
+    // Revoke an accepted trial while its body and a parallel primary transfer are in flight.
+    const finalRate = result === 'rate-change' ? (rate === 1 ? 2 : 1) : rate
+    if (result === 'rate-change') {
+      video.playbackRate = finalRate
+      video.dispatchEvent(new PageEvent('ratechange', { trusted: true }))
+    }
+    if (result === 'reconnect') {
+      for (const type of ['offline', 'online']) {
+        Object.assign(page.window.navigator as object, { onLine: type === 'online' })
+        page.window.dispatchEvent(new PageEvent(type, { trusted: true }))
+      }
+    }
+    const replaced = result === 'content' || result === 'authority'
+    if (replaced) {
+      // Both original transfers have started. Neither body is available yet.
+      await clock.advance(6)
+      await replaceManifest(page, result)
+    }
+    const saved = replaced ? structuredClone(page.memory.get(evidence)) : null
     const delivery = result === 'cancel' ? response.body!.cancel('site') : consumeSegment(response)
     await Promise.all([delivery, parallel, clock.advance(350)])
+    if (replaced) {
+      assert.deepEqual(wire.slice(before), [
+        { host: fast, range: seekRange(3), at: at + dispatch },
+        { host: current, range: seekRange(4), at: at + dispatch + 16 },
+      ])
+      assert.equal(probes(), beforeProbes)
+      assert.equal(page.wire.length, 0)
+      assert.equal(page.zoneRequests.length, 0)
+      assert.deepEqual(cancelled, [])
+      assert.ok(signals.every((s) => !s.aborted))
+      assert.deepEqual(
+        page.memory.get(evidence),
+        saved,
+        'late responses cannot teach the replacement',
+      )
+      const details = page.details()
+      assert.ok(details.includes('最近播放資料：Fetch｜已接納'))
+      assert.ok(details.includes('選定路線：' + (result === 'content' ? '尚未確認' : current)))
+      return
+    }
     // A website retry after cancellation has the same full range but no second trial.
     const nextPart = result === 'cancel' && source === 'mpd-stable' ? 3 : 5
     await read(nextPart, url)
@@ -687,9 +736,9 @@ async function seekRoute(artifact: Artifact, rate: number, result: SeekResult, s
       false,
     )
     assert.equal(video.currentTime, 240)
-    assert.equal(video.playbackRate, rate)
+    assert.equal(video.playbackRate, finalRate)
     assert.equal(page.wire.length, 0)
-    assert.equal(page.zoneRequests.length, 1)
+    assert.equal(page.zoneRequests.length, 0)
     assert.deepEqual(
       page.observations
         .slice(baseline)
@@ -705,15 +754,221 @@ function seekCases(source: SeekSource, label: string) {
   const version = source === 'playurl' ? 'V241' : source === 'mpd-stable' ? 'V243' : 'V242'
   const results: SeekResult[] = ['complete', 'cancel', 'untrusted']
   if (source === 'mpd-backup') results.push('shifted', 'redirected', 'buffered')
+  if (source === 'mpd-stable') results.push('reconnect', 'rate-change')
+  if (source === 'playurl') results.push('content', 'authority')
   return [1, 2].flatMap((rate) =>
     results.map((result) => ({
-      name: version + ' SeekRoute at ' + rate + 'x with ' + label + 'Fetch ' + result,
+      name:
+        (['reconnect', 'rate-change', 'content', 'authority'].includes(result) ? 'V244' : version) +
+        ' SeekRoute at ' +
+        rate +
+        'x with ' +
+        label +
+        'Fetch ' +
+        result,
       run: (artifact: Artifact) => seekRoute(artifact, rate, result, source),
     })),
   )
 }
 
+async function lockedTransfers(page: ArtifactPage, origin: string, backup: string) {
+  // The same byte count at a different offset must not train either transport.
+  const previous = videoSamples(page, alternative)
+  const shifted = segmentWire(page, alternative, 'shifted')
+  await shifted.read(3, backup)
+  assert.deepEqual(
+    shifted.wire.map(({ host, range }) => [host, range]),
+    [[alternative, seekRange(3)]],
+  )
+  assert.equal(shifted.probes(), 0)
+  assert.deepEqual(videoSamples(page, alternative), previous)
+
+  // An explicit retry of the refused alias still goes back to the origin.
+  const alias = page.mediaUrl('video', first)
+  for (const [url, part, returned] of [
+    [backup, 5, 5],
+    [alias, 6, 6],
+    [backup, 7, 8],
+  ] as const) {
+    const xhr = page.xhr()
+    xhr.open('GET', url)
+    xhr.setRequestHeader('Range', seekRange(part))
+    xhr.send()
+    await page.clock.advance(5)
+    assert.ok(page.wire.at(-1)?.url === (url === alias ? origin : backup))
+    xhr.receiveHeaders(206, {
+      'Content-Length': String(seekBytes),
+      'Content-Range': 'bytes ' + seekRange(returned).slice(6) + '/' + 32 * seekBytes,
+    })
+    await page.clock.advance(45)
+    xhr.finish('x'.repeat(seekBytes))
+    await page.clock.advance(0)
+    assert.equal(xhr.status, 206)
+    const saved = videoSamples(page, alternative).filter((s) => s.timingBasis === 'xhr-terminal')
+    assert.equal(saved.length, 1, 'only the exact response can supply standby speed')
+    assert.equal(saved[0]?.outcome, 'success')
+    assert.equal(saved[0]?.elapsedMs, 50)
+  }
+  assert.deepEqual(
+    page.wire.map(({ range }) => range),
+    [seekRange(5), seekRange(6), seekRange(7)],
+  )
+}
+
+// A second representation in playurl used to start network detection before the first
+// media transfer. The current 720p representation is supplied only by the player's MPD.
+// With v2.4.3 use installZone(page, true/false) here to separate grouping from a direct 403.
+async function startupSeek(artifact: Artifact, denied: boolean, backups: 0 | 1 | 2) {
+  await onPage(async (page) => {
+    const { video, clock } = page
+    const { pointer } = progressBar(page)
+    const origin = page.hosts[0]!
+    const { entry } = playerManifest(page, 2, origin, true)
+    const url = entry.base_url
+    const backup = entry.backup_url[0]!
+    video.buffer = 90
+    const transfers = segmentWire(page, alternative, undefined, 90, denied)
+    page.start(artifact)
+    const handler = page.fetchHandler
+    page.fetchHandler = async (request) => {
+      assert.equal(request.url, api)
+      const other = {
+        ...entry,
+        id: 120,
+        height: 2160,
+        bandwidth: 8_000_000,
+        base_url: url.replace('30080', '30120'),
+        backup_url: [],
+      }
+      return Response.json({ code: 0, data: { dash: { video: [other], audio: [] } } })
+    }
+    await websiteRead(page, api)
+    page.fetchHandler = handler
+    await progressPlayback(page, 3)
+    await Promise.all([
+      transfers.send(9, url).then(async (response) => {
+        assert.equal(response.status, denied ? 403 : 206)
+        if (!denied) await consumeSegment(response)
+      }),
+      clock.advance(350),
+    ])
+    assert.equal(transfers.probes(), 3)
+    assert.equal(transfers.wire[0]?.host, first, 'startup chose the generated catalog route')
+    const primary = denied ? origin : first
+    for (const part of [10, 11]) await transfers.read(part, url)
+    const details = page.details()
+    assert.ok(
+      !details.includes('表示選擇：待確認'),
+      'exact original deliveries must confirm the selected video',
+    )
+    assert.ok(details.includes('選定路線：' + primary), 'retain the confirmed primary')
+    await progressPlayback(page, 12)
+    for (const part of [15, 16]) await transfers.read(part, url)
+    await progressPlayback(page, 2)
+    const parts = [12, 13].slice(0, backups)
+    for (const part of parts) {
+      video.currentTime += 0.7
+      video.frames += 20
+      await transfers.read(part, backup)
+    }
+    await transfers.read(14, url)
+    await progressPlayback(page, 1)
+    const recorded = videoSamples(page, alternative).filter((s) => s.source === 'transport')
+    assert.equal(recorded.length, backups)
+    assert.ok(recorded.every((s) => s.outcome === 'success' && s.elapsedMs === 50))
+    const start = clock.relative()
+    pointer('pointerdown')
+    pointer('pointerup')
+    await clock.advance(6)
+    video.buffered.length = 0
+    video.readyState = 1
+    video.currentTime = 240
+    video.seeking = true
+    video.dispatchEvent(new PageEvent('seeking', { trusted: true }))
+    await clock.advance(36)
+    await transfers.read(3, url)
+    await transfers.read(4, url)
+    // Authorizing a website-selected backup never permits rewriting the locked origin.
+    const after = !denied && backups === 2 ? alternative : primary
+    assert.equal(transfers.wire.at(-2)?.at, start + 42)
+    assert.deepEqual(
+      transfers.wire.map(({ host, range }) => [host, range]),
+      [
+        [first, seekRange(9)],
+        ...[10, 11, 15, 16].map((part) => [primary, seekRange(part)]),
+        ...parts.map((part) => [alternative, seekRange(part)]),
+        [primary, seekRange(14)],
+        [after, seekRange(3)],
+        [after, seekRange(4)],
+      ],
+    )
+    assert.equal(page.wire.length, 0)
+    if (denied) await lockedTransfers(page, url, backup)
+    assert.equal(transfers.probes(), 3)
+    assert.equal(page.zoneRequests.length, 0)
+    assert.equal(page.memory.has(network), false)
+  })
+}
+
+async function standbyHealth(artifact: Artifact, sufficient: boolean) {
+  await onPage(async (page) => {
+    page.video.seeking = true
+    page.video.buffer = 80
+    const primary = setup(page, artifact, false)
+    const untested = page.hosts[0]!
+    page.remoteSettings({ catalogOverrides: catalogOverrides([first, alternative, untested]) })
+    await acceptManifest(page, primary, false)
+    const backup = page.mediaUrl('video', alternative)
+    // First is retained as the standby once the player selects its advertised backup.
+    const transfers = segmentWire(page, alternative, undefined, sufficient ? 80 : 350)
+    for (const part of [12, 13, 14, 15]) await transfers.read(part, part < 14 ? primary : backup)
+    assert.deepEqual(
+      transfers.wire.map((row) => row.host),
+      [first, first, alternative, alternative],
+    )
+    assert.equal(transfers.probes(), 0)
+    const probes: string[] = []
+    page.fetchHandler = async (request) => {
+      probes.push(new URL(request.url).hostname)
+      return Object.defineProperty(new Response(null, { status: 503 }), 'url', {
+        value: request.url,
+      })
+    }
+    await progressPlayback(page, 25)
+    const details = page.details()
+    assert.ok(details.includes('選定路線：' + alternative), 'website backup became primary')
+    assert.match(details, /穩定進度：2\d 次/)
+    const meta = page.memory.get('bilicdn.v2.meta') as
+      | {
+          lastChallengeAt?: number
+          catalogCursor?: number
+        }
+      | undefined
+    assert.deepEqual(probes, sufficient ? [] : [untested])
+    assert.equal(!!meta?.lastChallengeAt, !sufficient)
+    assert.equal(meta?.catalogCursor ?? 0, sufficient ? 0 : 1)
+    assert.equal(page.wire.length, 0)
+    assert.equal(page.zoneRequests.length, 0)
+  })
+}
+
 export const v240Cases: readonly ArtifactCase[] = [
+  {
+    name: 'V244 common history informs the first MPD dispatch before any playback tick',
+    run: immediateHistory,
+  },
+  ...[true, false].map((sufficient) => ({
+    name: 'V244 ordinary health with ' + (sufficient ? 'adequate' : 'inadequate') + ' standby',
+    run: (artifact: Artifact) => standbyHealth(artifact, sufficient),
+  })),
+  {
+    name: 'V244 direct catalog 403 confirms the origin and preserves exact native MPD backups',
+    run: (artifact) => startupSeek(artifact, true, 2),
+  },
+  ...([0, 1, 2] as const).map((count) => ({
+    name: 'V244 startup and first seek with ' + count + ' authorized standby transfers',
+    run: (artifact: Artifact) => startupSeek(artifact, false, count),
+  })),
   ...seekCases('mpd-stable', 'MPD-only stable playback '),
   ...seekCases('mpd-history', 'MPD-only '),
   ...seekCases('mpd-backup', 'MPD-only player backup '),
@@ -724,33 +979,24 @@ export const v240Cases: readonly ArtifactCase[] = [
       run: (artifact: Artifact) => seekKick(artifact, rate, condition),
     })),
   ),
+  ...[undefined, true, false].map((enabled) => ({
+    name: 'V244 common history without zone lookup or switch, legacy grouping ' + String(enabled),
+    run: (artifact: Artifact) => sharedHistory(artifact, enabled),
+  })),
   {
-    name: 'V240 grouping defaults on, persists opt-out through reload and clear, and resets explicitly',
-    run: preference,
-  },
-  {
-    name: 'V240 playback lookup saves only grouped performance under an opaque key',
-    run: (artifact) => lookup(artifact, true),
-  },
-  {
-    name: 'V240 incomplete zone data keeps playback ungrouped',
-    run: (artifact) => lookup(artifact, false),
-  },
-  { name: 'V240 grouping opt-out aborts the pending lookup immediately', run: cancelLookup },
-  {
-    name: 'V240 rejected playurl does not trigger a lookup or consume the next valid opportunity',
+    name: 'V244 rejected and accepted playurl never trigger network detection',
     run: (artifact) =>
       onPage(async (page) => {
         page.fetchHandler = async () => Response.json({ code: -1, data: null })
-        await loadManifest(page, artifact, 0)
+        await loadManifest(page, artifact)
         page.fetchHandler = null
         await websiteRead(page, api)
-        assert.equal(page.zoneRequests.length, 1)
+        assert.equal(page.zoneRequests.length, 0)
       }),
   },
   ...(['script disabled', 'invalid preference', 'missing lock', 'offline'] as const).map(
     (reason) => ({
-      name: 'V240 playback skips zone lookup with ' + reason,
+      name: 'V244 playback skips zone lookup with ' + reason,
       run: (artifact: Artifact) =>
         onPage(async (page) => {
           if (reason === 'script disabled') page.remoteSettings({ disabled: true })
@@ -760,7 +1006,7 @@ export const v240Cases: readonly ArtifactCase[] = [
             Reflect.deleteProperty(page.window.navigator as object, 'locks')
           if (reason === 'offline')
             Object.assign(page.window.navigator as object, { onLine: false })
-          await loadManifest(page, artifact, 0)
+          await loadManifest(page, artifact)
           await play(page)
           assert.equal(page.zoneRequests.length, 0)
         }),

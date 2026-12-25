@@ -1,5 +1,4 @@
 import { storedHost } from './stored-host.ts'
-import { networkHost, type NetworkStore } from './network-store.ts'
 import { lastNetworkFailure } from '../domain/connection-policy.ts'
 import {
   addEvidenceSample,
@@ -58,6 +57,37 @@ const parseControl = (value: unknown): CircuitRecordControl | undefined => {
   })
 }
 
+const parseSample = (rawSample: unknown, now: number): EvidenceSample | null => {
+  if (!rawSample || typeof rawSample !== 'object') return null
+  const sample = rawSample as Record<string, unknown>,
+    at = Number(sample.at)
+  if (!Number.isFinite(at) || at > now + 5 * 60_000 || now - at > EVIDENCE_TTL_MS) return null
+  const outcome =
+    sample.outcome === 'failure' ? 'failure' : sample.outcome === 'success' ? 'success' : null
+  if (!outcome) return null
+  const timing =
+    outcome === 'success' ? sampleTiming(sample.bytes, sample.elapsedMs, sample.ttfbMs) : null
+  return Object.freeze({
+    requestId: String(sample.requestId ?? '').slice(0, 64),
+    at,
+    source: sample.source === 'challenge' ? 'challenge' : 'transport',
+    outcome,
+    throughputMbps: Number.isFinite(sample.throughputMbps)
+      ? Math.min(100_000, Math.max(0, Number(sample.throughputMbps)))
+      : null,
+    ttfbMs: Number.isFinite(sample.ttfbMs)
+      ? Math.min(120_000, Math.max(0, Number(sample.ttfbMs)))
+      : null,
+    failureKind: ['network', 'body', 'timeout', 'http-5xx', 'native-invalid'].includes(
+      String(sample.failureKind),
+    )
+      ? (sample.failureKind as EvidenceSample['failureKind'])
+      : null,
+    ...(timing ?? {}),
+    ...(timingBasis(sample.timingBasis) ? { timingBasis: timingBasis(sample.timingBasis)! } : {}),
+  })
+}
+
 const parsePayload = (value: unknown, now: number): EvidencePayload => {
   const raw = value && typeof value === 'object' ? (value as Record<string, unknown>) : {}
   const source =
@@ -73,38 +103,8 @@ const parsePayload = (value: unknown, now: number): EvidencePayload => {
     for (const rawSample of (Array.isArray(row.samples) ? row.samples : []).slice(
       -MAX_EVIDENCE_SAMPLES,
     )) {
-      if (!rawSample || typeof rawSample !== 'object') continue
-      const sample = rawSample as Record<string, unknown>,
-        at = Number(sample.at)
-      if (!Number.isFinite(at) || at > now + 5 * 60_000 || now - at > EVIDENCE_TTL_MS) continue
-      const outcome =
-        sample.outcome === 'failure' ? 'failure' : sample.outcome === 'success' ? 'success' : null
-      if (!outcome) continue
-      const timing =
-        outcome === 'success' ? sampleTiming(sample.bytes, sample.elapsedMs, sample.ttfbMs) : null
-      samples.push(
-        Object.freeze({
-          requestId: String(sample.requestId ?? '').slice(0, 64),
-          at,
-          source: sample.source === 'challenge' ? 'challenge' : 'transport',
-          outcome,
-          throughputMbps: Number.isFinite(sample.throughputMbps)
-            ? Math.min(100_000, Math.max(0, Number(sample.throughputMbps)))
-            : null,
-          ttfbMs: Number.isFinite(sample.ttfbMs)
-            ? Math.min(120_000, Math.max(0, Number(sample.ttfbMs)))
-            : null,
-          failureKind: ['network', 'body', 'timeout', 'http-5xx', 'native-invalid'].includes(
-            String(sample.failureKind),
-          )
-            ? (sample.failureKind as EvidenceSample['failureKind'])
-            : null,
-          ...(timing ?? {}),
-          ...(timingBasis(sample.timingBasis)
-            ? { timingBasis: timingBasis(sample.timingBasis)! }
-            : {}),
-        }),
-      )
+      const sample = parseSample(rawSample, now)
+      if (sample) samples.push(sample)
     }
     const updatedAt = Math.min(now + 5 * 60_000, Math.max(0, Number(row.updatedAt) || 0))
     const control = parseControl(row.circuitControl)
@@ -136,13 +136,13 @@ export class EvidenceStore implements EvidencePort, CurrentCircuitControlReader 
   #payload: EvidencePayload
   #stopRemote: () => void
   #readable = true
+  #networkRevision = 0
   #writes = new WeakMap<object, Map<string, Promise<EvidenceWriteResult>>>()
   #downgrades = new WeakSet<CircuitControlStamp>()
   constructor(
     private readonly storage: StoragePort,
     private readonly now: () => number,
     private readonly ids?: RuntimeIdPort,
-    private readonly network?: NetworkStore,
   ) {
     this.#payload = parsePayload(null, now())
     this.#refresh()
@@ -256,19 +256,20 @@ export class EvidenceStore implements EvidencePort, CurrentCircuitControlReader 
     return { confirmed, ...(error !== undefined ? { error } : {}) }
   }
 
-  grouped(): boolean {
-    return this.network?.grouped() === true
+  get networkRevision(): number {
+    return this.#networkRevision
+  }
+
+  networkChanged(): void {
+    this.#networkRevision++
   }
 
   get(host: string, kind: MediaKind): RouteEvidence | null {
-    const row = this.#payload.records[recordKey(host, kind)]
-    return row ? (this.network?.project(row) ?? row) : null
+    return this.#payload.records[recordKey(host, kind)] ?? null
   }
   list(kind?: MediaKind): readonly RouteEvidence[] {
     return Object.freeze(
-      Object.values(this.#payload.records)
-        .filter((row) => !kind || row.kind === kind)
-        .map((row) => this.network?.project(row) ?? row),
+      Object.values(this.#payload.records).filter((row) => !kind || row.kind === kind),
     )
   }
 
@@ -300,37 +301,29 @@ export class EvidenceStore implements EvidencePort, CurrentCircuitControlReader 
     }
     if (operations.size >= MAX_VIDEO_HOSTS + MAX_AUDIO_HOSTS)
       return this.#result('invalid', host, kind)
-    const network = this.network,
-      revision = network?.revision()
+    const revision = this.#networkRevision
     const current = () =>
-      valid() && (sample.outcome === 'failure' || network?.revision() === revision)
+      valid() && (sample.outcome === 'failure' || this.#networkRevision === revision)
     // Register before invoking storage: native callbacks/storage doubles can synchronously reenter.
     const pending = Promise.resolve()
       .then(() =>
-        this.storage.withLock('routeEvidence', (lock) => {
+        this.storage.withLock('routeEvidence', () => {
           const latest = this.#refresh()
           if (!latest) return this.#result('unconfirmed', host, kind)
-          const grouped = network && network.grouped()
-          if (grouped && !networkHost(host)) return this.#result('invalid', host, kind)
-          if (
-            grouped &&
-            sample.outcome === 'success' &&
-            (network.readEnabled() !== true || !lock?.exclusive)
-          )
+          const clean = parseSample(sample, this.now())
+          if (!clean || host.length > 253 || !/^[a-z0-9.-]+\.[a-z]{2,63}$/.test(host) || !current())
             return this.#result('invalid', host, kind)
-          if (!current()) return this.#result('invalid', host, kind)
           const prior = latest.records[recordKey(host, kind)] ?? emptyEvidence(host, kind)
           const deduped = {
             ...prior,
-            samples: prior.samples.filter((row) => row.requestId !== sample.requestId),
+            samples: prior.samples.filter((row) => row.requestId !== clean.requestId),
           }
-          const shared =
-            grouped && sample.outcome === 'failure' ? { ...sample, ttfbMs: null } : sample
-          let updated = addEvidenceSample(deduped, shared, this.now())
-          // The shared record still owns circuit state and the six-hour challenge gate.
-          // Never persist grouped speeds in the legacy key or evict its ungrouped history.
-          if (grouped && sample.outcome === 'success')
-            updated = { ...updated, samples: prior.samples }
+          let updated = addEvidenceSample(deduped, clean, this.now())
+          if (
+            clean.outcome === 'success' &&
+            !updated.samples.some((row) => row.requestId === clean.requestId)
+          )
+            return this.#result('invalid', host, kind)
           if (this.ids) {
             const old = prior.circuitControl
             const rotate = !old || old.revision === Number.MAX_SAFE_INTEGER
@@ -348,11 +341,22 @@ export class EvidenceStore implements EvidencePort, CurrentCircuitControlReader 
           }
           if (!current()) return this.#result('invalid', host, kind)
           const saved = this.#save(this.#updatedPayload(latest, updated))
-          if (grouped && sample.outcome === 'success' && saved.confirmed) {
-            if (!current()) return this.#result('invalid', host, kind)
+          if (clean.outcome === 'success' && saved.confirmed) {
+            if (this.#networkRevision !== revision) return this.#result('invalid', host, kind)
+            // A revision alone cannot supply a transfer for a subsequent seek decision.
             if (
-              (sample.throughputMbps !== null || sample.ttfbMs !== null) &&
-              !network.recordLocked(updated, sample, revision!)
+              !this.#payload.records[key]?.samples.some(
+                (row) =>
+                  row.requestId === clean.requestId &&
+                  row.at === clean.at &&
+                  row.outcome === 'success' &&
+                  row.source === clean.source &&
+                  row.throughputMbps === clean.throughputMbps &&
+                  row.ttfbMs === clean.ttfbMs &&
+                  row.bytes === clean.bytes &&
+                  row.elapsedMs === clean.elapsedMs &&
+                  row.timingBasis === clean.timingBasis,
+              )
             )
               return this.#result('unconfirmed', host, kind)
           }
@@ -441,10 +445,38 @@ export class EvidenceStore implements EvidencePort, CurrentCircuitControlReader 
     }
   }
 
+  // Only an explicit clear touches the retired key. A deletion would re-enable
+  // lookups in older tabs that treat a missing preference as an opt-in.
+  #clearLegacyLearning(): void {
+    const key = 'bilicdn.v2.network'
+    const read = (): unknown => {
+      if (!this.storage.readResult) return this.storage.get(key, null)
+      const result = this.storage.readResult<unknown>(key, null)
+      if (!result.ok) throw Error('Legacy learning unavailable')
+      return result.value
+    }
+    const old = read()
+    if (old === null) return
+    const previous = Object.getOwnPropertyDescriptor(Object(old), 'generation')?.value
+    const generation =
+      Number.isSafeInteger(previous) && previous >= 0 && previous < Number.MAX_SAFE_INTEGER
+        ? previous + 1
+        : 0
+    this.storage.set(key, { schema: 1, enabled: false, generation, groups: [] })
+    const actual = read() as Record<string, unknown> | null
+    if (
+      actual?.schema !== 1 ||
+      actual.enabled !== false ||
+      actual.generation !== generation ||
+      !Array.isArray(actual.groups) ||
+      actual.groups.length
+    )
+      throw Error('Legacy learning clear unconfirmed')
+  }
+
   async clear(): Promise<void> {
     await this.storage.withLock('routeEvidence', () => {
-      if (this.network && !this.network.clearLocked())
-        throw Error('Network learning clear unconfirmed')
+      this.#clearLegacyLearning()
       const empty: EvidencePayload = {
         schema: 2,
         records: Object.freeze({}),
