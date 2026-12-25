@@ -10,7 +10,7 @@
 
 ## 版本
 
-- [v2.4.2 播放器清單選路與備站實傳（2026-12-25）](TEST_REPORT.md#驗收結論)，含[驗證範圍與安裝狀態](TEST_REPORT.md#來源隔離與實際安裝)。
+- [v2.4.2 播放器清單選路與備站實傳（2026-12-25）](TEST_REPORT.md#驗收結論)，含[公開交付核對](TEST_REPORT.md#v242-公開交付核對2026-12-25)及[驗證範圍與安裝狀態](TEST_REPORT.md#來源隔離與實際安裝)。
 - [v2.4.1 緩衝外首筆影片選路與 Fetch 中止（2026-12-25）](../archive/retired/docs/TEST_REPORT_HISTORY.md#v241-完整正文保存2026-12-25)，含[站方跳位及補發調查](../archive/retired/docs/TEST_REPORT_HISTORY.md#v241-investigation)、[公開交付核對](../archive/retired/docs/TEST_REPORT_HISTORY.md#v241-公開交付核對2026-12-25)及[更新後順播、拖曳與選路限制](../archive/retired/docs/TEST_REPORT_HISTORY.md#v241-iab-r2)。
 - [v2.4.0 網路分組、智慧緩衝與拖曳加速（2026-12-25）](../archive/retired/docs/TEST_REPORT_HISTORY.md#v240-完整正文保存2026-12-25)、[公開交付核對](../archive/retired/docs/TEST_REPORT_HISTORY.md#v240-公開交付核對2026-12-25)及[更新後實機驗收](../archive/retired/docs/TEST_REPORT_HISTORY.md#v240-iab-r1)。
 - [v2.3.4 內建節點預設、控制中心簡化與公開交付核對（2026-12-13）](../archive/retired/docs/TEST_REPORT_HISTORY.md#v234-完整正文保存2026-12-25)。
