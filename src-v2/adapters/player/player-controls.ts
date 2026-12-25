@@ -16,8 +16,9 @@ import {
   type RestoreAttempt,
   type RestoreReadback,
   type RestoreReadMode,
-  type SeekKickIntent,
-  type SeekKickWindow,
+  type SeekWake,
+  type SeekRouteOffer,
+  type SeekRouteWindow,
 } from '../../application/playback/recovery-contracts.ts'
 import { playbackTimeAdvanced, playbackFramesAdvanced } from '../../domain/playback-progress.ts'
 export interface PlayerControlEnvironment {
@@ -25,19 +26,21 @@ export interface PlayerControlEnvironment {
   readonly isActuallyVisible: () => boolean
   readonly subscribeControlLoss: (listener: () => void) => () => void
   readonly now?: () => number
-  readonly onSeekRelease?: (intent: SeekKickIntent | null, reason?: 'landed') => void
-  readonly captureSeekStart?: () => SeekKickWindow | null
+  readonly onSeeking?: (wake: SeekWake) => void
+  readonly onSeekEnd?: () => void
+  readonly onSeekRelease?: (intent: SeekRouteOffer | null) => void
+  readonly captureSeekStart?: () => SeekRouteWindow | null
 }
 interface ProgressDrag {
   start?: {
-    window: SeekKickWindow
+    window: SeekRouteWindow
     position: number
     rate: number
     frames: number
     playback: number
   }
   readonly seekRevision: number
-  readonly kickCore: unknown
+  readonly routeCore: unknown
   readonly pointerId: number
   readonly video: HTMLVideoElement
   readonly player: UnknownRecord | null
@@ -104,7 +107,7 @@ export class PlayerControlObserver {
   #released: {
     drag: ProgressDrag
     pointer: number
-    window: SeekKickWindow
+    window: SeekRouteWindow
     rate: number
     user: number
   } | null = null
@@ -543,7 +546,7 @@ export class PlayerControlObserver {
       const lifecycle = this.sources.lifecycleKey()
       const pointerId = progressPointerId(event, region)
       if (pointerId === null) return
-      const kickCore =
+      const routeCore =
         this.environment.captureSeekStart && progressPointerId(event, region, true) === pointerId
           ? safeCall(player, '__core')
           : null
@@ -567,7 +570,7 @@ export class PlayerControlObserver {
         lifecycle,
         position,
         seekRevision: this.#seek.revision,
-        kickCore,
+        routeCore,
       }
     })
     const release: EventListener = (event) => {
@@ -585,8 +588,8 @@ export class PlayerControlObserver {
         if (this.#seek.drag !== drag) return
         this.#seek.drag = null
         this.#seek.pointerRevision++
-        if (event.type !== 'pointerup' || !drag.kickCore) return
-        if (drag.start) return this.#offerSeekKick(drag)
+        if (event.type !== 'pointerup' || !drag.routeCore) return
+        if (drag.start) return this.#offerSeekRoute(drag)
         // Document capture can precede the site's pointerup handler and native seeking.
         const window = this.environment.captureSeekStart?.()
         if (window && drag.seekRevision === this.#seek.revision) {
@@ -603,7 +606,7 @@ export class PlayerControlObserver {
     this.#inputs.pointerRelease(release)
   }
 
-  #startSeekKick(drag: ProgressDrag, position: number, window: SeekKickWindow): void {
+  #startSeekRoute(drag: ProgressDrag, position: number, window: SeekRouteWindow): void {
     const video = drag.video
     try {
       const playback = this.#playbackRevision
@@ -628,7 +631,7 @@ export class PlayerControlObserver {
     }
   }
 
-  #offerSeekKick(drag: ProgressDrag): void {
+  #offerSeekRoute(drag: ProgressDrag): void {
     const goal = this.#seek.goal,
       start = drag.start,
       notify = this.environment.onSeekRelease
@@ -638,8 +641,8 @@ export class PlayerControlObserver {
       start.position !== goal.position ||
       start.playback !== this.#playbackRevision ||
       !notify ||
-      !drag.kickCore ||
-      goal.core !== drag.kickCore ||
+      !drag.routeCore ||
+      goal.core !== drag.routeCore ||
       goal.video !== drag.video ||
       !Number.isFinite(drag.position) ||
       goal.position === drag.position ||
@@ -715,28 +718,14 @@ export class PlayerControlObserver {
           owned()
         )
       }
-      let used = false
       notify({
         window: start.window,
         rate,
         current,
         owned: () => samePlayback() && (video.seeking ? atTarget() : !!goal.baseline) && owned(),
-        wake: (permit) => {
-          if (used || this.#wakeEvent) return
-          used = true
-          const event = new Event('seeking'),
-            dispatch = video.dispatchEvent
-          if (!current() || !permit() || !owned()) return
-          this.#wakeEvent = event
-          try {
-            Reflect.apply(dispatch, video, [event])
-          } finally {
-            this.#wakeEvent = null
-          }
-        },
       })
     } catch {
-      // A missing target or frame reading never justifies a wake.
+      // Keep the ordinary route when the target or frame count is unavailable.
     }
   }
 
@@ -787,15 +776,40 @@ export class PlayerControlObserver {
     this.#inputs.keyboard(observeKeyboard)
   }
 
+  #scheduleSeekKick(video: HTMLVideoElement): void {
+    const lifecycle = this.sources.lifecycleKey()
+    this.environment.onSeeking?.((permit) => {
+      const event = new Event('seeking'),
+        dispatch = video.dispatchEvent
+      if (
+        !video.isConnected ||
+        !video.seeking ||
+        video !== this.sources.video() ||
+        lifecycle !== this.sources.lifecycleKey() ||
+        video !== this.#controlVideo ||
+        !permit()
+      )
+        return
+      this.#wakeEvent = event
+      try {
+        Reflect.apply(dispatch, video, [event])
+      } finally {
+        this.#wakeEvent = null
+      }
+    })
+  }
+
   #bindMediaControls(video: HTMLVideoElement): void {
+    if (this.environment.onSeekEnd) this.#inputs.own(this.environment.onSeekEnd)
     this.#inputs.listen(video, 'seeking', (event) => {
       if (event === this.#wakeEvent) return
+      if (event.isTrusted) this.#scheduleSeekKick(video)
       const released = this.#released
       this.#invalidatePlayback()
       const drag = this.#seek.drag
       if (drag) delete drag.start
       const start =
-        event.isTrusted && (drag?.kickCore || released)
+        event.isTrusted && (drag?.routeCore || released)
           ? this.environment.captureSeekStart?.()
           : null
       const position = Number.isFinite(video.currentTime) ? video.currentTime : null
@@ -826,8 +840,8 @@ export class PlayerControlObserver {
         this.#restores.pendingSeek(position)
       )
         return
-      if (drag?.kickCore && this.#seek.drag === drag) {
-        this.#startSeekKick(drag, position, start)
+      if (drag?.routeCore && this.#seek.drag === drag) {
+        this.#startSeekRoute(drag, position, start)
       } else if (
         released &&
         !this.#seek.drag &&
@@ -839,26 +853,21 @@ export class PlayerControlObserver {
         released.drag.video === video &&
         released.drag.player === this.sources.player() &&
         released.drag.lifecycle === this.sources.lifecycleKey() &&
-        released.drag.kickCore === safeCall(released.drag.player, '__core') &&
+        released.drag.routeCore === safeCall(released.drag.player, '__core') &&
         released.drag.position !== position
       ) {
-        // Both observations must authorize the same action. A quiet native
-        // seek cannot revive a wake that was already blocked at pointerup.
-        const quiet = released.window.quiet?.() ? start.quiet : null
-        const route = released.window.route?.() ? start.route : null
-        if (!quiet && !route) return
-        this.#startSeekKick(released.drag, position, { at: start.at, quiet, route })
+        if (!released.window.route()) return
+        this.#startSeekRoute(released.drag, position, start)
         if (!released.drag.start) return
         this.#setGoal(video, position)
-        this.#offerSeekKick(released.drag)
+        this.#offerSeekRoute(released.drag)
       }
     })
     this.#inputs.listen(video, 'seeked', (event) => {
       this.#released = null
-      this.environment.onSeekRelease?.(
-        null,
-        event.isTrusted && !video.seeking ? 'landed' : undefined,
-      )
+      // A verified route may still be saving a completed delivery after landing.
+      if (event.isTrusted && !video.seeking) this.environment.onSeekEnd?.()
+      else this.environment.onSeekRelease?.(null)
       this.#seek.pending = null
       this.#sampleGoal(video, video.currentTime)
       this.#restores.noteLanding()

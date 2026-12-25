@@ -1,64 +1,62 @@
-# BiliCDN_TW v2.4.4 完整驗證報告
+# BiliCDN_TW v2.4.5 完整驗證報告
 
 ## 驗收結論
 
-**已用前版正式腳本分別重現兩個阻礙。** 即使有有效分組，內建站回傳 403 後，原線四筆成功仍停在 0／2。沒有 403 但缺少分組時，主站可以確認，卻用不到備站。新版只讓精確符合選定原線的請求參與主站確認，移除分組條件，按需安排一般健康測速。
+**本版整合原作者的 [SeekKick](https://github.com/YUIAOI7592/BiliCDN_TW/blob/main/docs/UPSTREAM_MANIFEST.md#v151-與-v240)。** 從最新一次原生 `seeking` 開始計時。100 毫秒後若同一影片仍在尋位，且期間沒有送出影音分段，腳本只補發一次 `seeking`。連續操作只保留最後一次計時。補發與拖曳選路各自判斷。
 
-**實站提速仍需配對。** [前版實站](https://github.com/YUIAOI7592/BiliCDN_TW/blob/main/archive/retired/docs/TEST_REPORT_HISTORY.md#v243-iab-r1)只觀察到鎖定後的結果，沒有捕捉到首次鎖定。1× 與 2× 各次約 4.00 與 5.80 秒的等待不可視為對照組。保留 [v2.4.2 的 2× 外拖超時 FAIL](https://github.com/YUIAOI7592/BiliCDN_TW/blob/main/archive/retired/docs/TEST_REPORT_HISTORY.md#v242-iab-r1)、[站方非手動跳位限制](https://github.com/YUIAOI7592/BiliCDN_TW/blob/main/archive/retired/docs/TEST_REPORT_HISTORY.md#v241-investigation)及掉幀觀察。本次未新增下載中途強制切站、重播或拼接。
+受控測試確認事件觸發和取消時機。網站收到事件後何時請求資料、緩衝外拖曳等待時間及 2× 實際播放表現，均未在本版實測。保留[既有的 2× 非手動跳位調查](https://github.com/YUIAOI7592/BiliCDN_TW/blob/main/archive/retired/docs/TEST_REPORT_HISTORY.md#v241-investigation)及[緩衝外超時紀錄](https://github.com/YUIAOI7592/BiliCDN_TW/blob/main/archive/retired/docs/TEST_REPORT_HISTORY.md#v242-iab-r1)。
 
 ## 自動驗證
 
-基準為 main 的 `9ec7ec8`，前版標籤為 `47bce68`。使用工作區 Node 24.24.0（`C:\Program Files\WindowsApps\OpenAI.CodexPrimaryRuntime.v26-1221-1159-0_26.1221.1159.0_x64__3k8sg7r9htsxt\dependencies\node\bin\node.exe`）、npm CLI 11.21.3（`C:\Program Files\nodejs\node_modules\npm\bin\npm-cli.js`）及封存用 Python 3.12.16（`C:\Program Files\WindowsApps\OpenAI.CodexPrimaryRuntime.v26-1221-1159-0_26.1221.1159.0_x64__3k8sg7r9htsxt\dependencies\python\python.exe`）。只調整當次程序 PATH。初次工具基準在沙箱內的 Windows 子程序退出碼為 3221225794，獨立重驗 337 案通過，完整測試使用可正常啟動子程序的環境。
+開發起點為 main 的 `3317b63`。工作區使用 Node 24.24.0（`C:\Program Files\WindowsApps\OpenAI.CodexPrimaryRuntime.v26-1221-1159-0_26.1221.1159.0_x64__3k8sg7r9htsxt\dependencies\node\bin\node.exe`）和 npm CLI 11.21.3（`C:\Program Files\nodejs\node_modules\npm\bin\npm-cli.js`），只調整當次程序 PATH。
 
-18 套共 **2,888 個正式案例**、**171 條[業務契約](https://github.com/YUIAOI7592/BiliCDN_TW/blob/main/tests-v2/business-contracts.json)** 及 **146 個[成品案例](https://github.com/YUIAOI7592/BiliCDN_TW/blob/main/scripts/testing/artifact/v240-cases.mts)**。發行前以 `npm run verify` 核對型別、架構、正式套件、格式、文件、封存、兩次建置、語法、校驗和暫存封裝。正式封裝另核對五個檔案及保護登記。快照不預判公開下載或實站結果。
-
-### 功能盤點與整合
-
-| 功能與狀態所有者 | 採用的調整與保留理由 |
-| --- | --- |
-| 播放資訊與來源 | Vault 保留精確來源及主備角色，網頁提示、舊簽名與同路徑不增加授權。播放器清單與可信 API 分開驗證 |
-| 選路與傳輸 | 由 RouteCoordinator 提交主方案，傳輸與選路共用四種臨時派送分類。一次排名只估一次原站，保存後重算。Fetch 單讀取器與 XHR 取消、重用維持獨立 |
-| 速度與偏好 | EvidenceStore 管理共用速度，移除地區查詢、分組訂閱和控制中心開關。清除紀錄才處理舊鍵。偵測到連線改變時撤銷晚到工作的資格 |
-| 量測與恢復 | MeasurementController 依需求探索，隔離重驗與慢速救援有不同觸發條件。RecoveryController 保留 100 毫秒喚醒與既有重載上限 |
-| 緩衝、提早重試與網站操作 | 保留 Auto、240 MB 總預算、60 MB 額外預取、原生取消及網站重試。手動設定與停用優先。鍵盤、可見性與 WebRTC 處理各有獨立用途，未併入選路 |
-| 建置、測試與交付 | 正式入口與舊版隔離，替換已撤除功能的契約，保留獨立對照、成品宿主、封存及安裝核對 |
+修改前在無指標操作的案例重現應補發一次、實際零次。修正後，18 套共 **2,892 個正式案例**通過，涵蓋 **171 條[業務契約](https://github.com/YUIAOI7592/BiliCDN_TW/blob/main/tests-v2/business-contracts.json)**。打包腳本的 **152 個成品案例**涵蓋 20 個尋位補發案例、38 個拖曳選路案例及其餘 94 個案例。發行前使用 `npm run verify` 檢查型別、架構、正式測試、格式、文件、公開封存、建置及暫存封裝。
 
 ### 受控案例
 
-固定 v2.4.3 正式成品（SHA-256 `0297978b713e30aee08bace834260fafd9fbbf91564124b961c0a690c6e29700`），原有 132 案通過。另以相同內容的 API 資訊控制分組查詢，當前 720p 走播放器清單。2×、三站、每段 128 KiB、首筆由起播測速選出的內建站處理。之後由網站送原線和兩筆明列備站，最後拖曳並檢查下一筆。伺服器回應與傳輸時間均為模擬值。
+| 情境 | 驗證結果 |
+| --- | --- |
+| 1×、2×，仍在拖曳或放開時才開始尋位 | 以原生事件起算，99 毫秒尚未補發，100 毫秒補發一次，放開後不重複 |
+| 1.5×，沒有指標事件 | 仍可補發，位置與倍速不變 |
+| 目標已在緩衝內 | 已落地不補發，仍在尋位且沒有新分段時補發 |
+| 舊 XHR 在途，或 Fetch 等待派送 | 不會擋住本次提醒 |
+| 開始尋位後送出影音 Fetch 或 XHR | 不再補發，已完成的短請求也算 |
+| 再次尋位、換片、停用或攔截失效 | 舊計時不會送出事件，合成事件不會再排程 |
+| 首筆影片選路 | 保留原有拖曳資格、精確來源限制及交付確認，補發不授予換站權 |
 
-| 前版分組 | 首筆結果 | 主站 | 兩筆網站備站 | 外拖與後續 |
-| --- | --- | --- | --- | --- |
-| 有效 | 206 | 已確認內建站 | 均送備站 | 試用並沿用備站 |
-| 缺失 | 206 | 已確認內建站 | 被導回內建站 | 留在內建站 |
-| 有效 | 403 | 四筆成功後仍 0／2 | 被導回原線 | 留在原線 |
-| 缺失 | 403 | 四筆成功後仍 0／2 | 被導回原線 | 留在原線 |
-
-- **原線與備站。** 修正前，鎖定後每筆精確原線都取得新的放行識別碼。修正後兩筆完整交付可確認主站。網站自行選擇的合法備站可用 Fetch 或 XHR 原樣派送，遭拒配對仍排除，鎖定資源不主動換站。若原線失效或被禁止，不能自動生成另一目標。單次別名放行不能取代有效方案。
-- **錯誤區間與重驗。** 實際重現同長度、不同起點的 206 被多記一筆。修正後兩種傳輸均拒絕這筆速度。取消、截斷、轉址、停用、過期授權、重連、換片及過時世代均有反例。另重現隔離剛到期時備站成功會清掉重驗需求，改為保存前及鎖內都檢查。
-- **比速及沿用。** 未鎖定時，備站零筆或一筆不試用。原站和備站各有兩筆合格實傳、速度及完成時間門檻分別達 25% 和 20% 才試用。1×、2× 在交付中改變內容、授權、倍速或連線後，不採用舊結果。維持緩衝內零補發和原有冷卻限制。
-- **按需測速。** [量測控制器測試](https://github.com/YUIAOI7592/BiliCDN_TW/blob/main/tests-v2/cases/routing/measurement/v2213-health-controller.ts)的三組反例原先都測三站。已有足速備站改為零站，另有一站到期只重驗一站，第一站足速也只測一站。主站足速、備站過期、受禁或隔離不能冒充可用備援。維持每十分鐘最多三站和慢速救援上限。此為請求數對照，不能外推實站流量。
-- **資料與設定。** [共用紀錄](https://github.com/YUIAOI7592/BiliCDN_TW/blob/main/tests-v2/cases/state/v244-shared.ts)驗證舊開關兩種值、歷史保留、影音分離、寫入未確認、清除失敗與重連。全新安裝不建立舊鍵，無地區查詢。即使資料修訂相符，也必須讀回實際成功樣本才確認保存。未收到換線通知時，仍可能短暫採用舊速度。
-
-<a name="估時模型獨立對照"></a>
-
-前版的[估時模型獨立對照](https://github.com/YUIAOI7592/BiliCDN_TW/blob/main/archive/retired/docs/TEST_REPORT_HISTORY.md#v243-完整正文保存2026-12-25)按原版本保存。本版沒有重新校準公式，原站共用計算只限當次候選比較。
+[播放器測試](https://github.com/YUIAOI7592/BiliCDN_TW/blob/main/tests-v2/cases/playback/v240-seek.ts)與[完整腳本測試](https://github.com/YUIAOI7592/BiliCDN_TW/blob/main/scripts/testing/artifact/v240-cases.mts)使用受控時鐘。舊 XHR 案例從尋位開始記錄副作用，排除先前由該筆 XHR 觸發的啟動測速。測試期間沒有由提醒直接發起的下載、重載或播放位置寫入。
 
 ## 安全差異
 
-人工核對[精確來源](https://github.com/YUIAOI7592/BiliCDN_TW/blob/main/src-v2/state/signed-route-vault.ts)、[主站判定](https://github.com/YUIAOI7592/BiliCDN_TW/blob/main/src-v2/application/routing/route-coordinator.ts)、派送前檢查、寫入及取消。無新增端點、持久化鍵、外部依賴、額外下載或獨立授權索引。備站放行不授予故障處置或恢復權，音訊不納入影片學習。依[信任邊界](https://github.com/YUIAOI7592/BiliCDN_TW/blob/main/SECURITY.md#網路權限)保留固定主機、黑名單與原生來源限制。依使用者指示維持 Daybreak 及 Codex Security 掃描停止，人工核對不等同掃描。
+人工核對[播放器事件](https://github.com/YUIAOI7592/BiliCDN_TW/blob/main/src-v2/adapters/player/player-controls.ts)、[計時與取消](https://github.com/YUIAOI7592/BiliCDN_TW/blob/main/src-v2/application/playback/recovery-controller.ts)和[傳輸紀錄](https://github.com/YUIAOI7592/BiliCDN_TW/blob/main/src-v2/adapters/transport/transport-context.ts)。只由可信原生事件啟動。Fetch／XHR 共用記憶體內的派送序號，不保存網址或內容。保留單讀取器、原生取消原因、XHR 重用、整體停用和[網路權限](https://github.com/YUIAOI7592/BiliCDN_TW/blob/main/SECURITY.md#網路權限)。沒有新增端點、權限、儲存鍵或執行期依賴。Daybreak 及 Codex Security 掃描依指示維持停止。
 
 <a name="公開交付與安裝結案"></a>
 
 ## 封存與公開交付
 
-v2.4.3 五份原件共 862,762 bytes，已核對 Git 標籤、四列校驗及保護登記。[公開封存包](https://github.com/YUIAOI7592/BiliCDN_TW/blob/main/archive/retired/bundles/public-release-v2.4.3-2026-12-25.tar.gz)共 202,580 bytes，SHA-256 `527cc79fcefd05d1fd48381c732d0f948f1a2b04e6abbdb7825d7d520e3a81c6`。26 個公開包合計 652 個內容檔及 26 份索引已獨立還原核對。包含上次安裝實測的[完整正文](https://github.com/YUIAOI7592/BiliCDN_TW/blob/main/archive/retired/docs/TEST_REPORT_HISTORY.md#v243-完整正文保存2026-12-25)共 38,496 bytes，逐位元組追加保存。封裝快照截至發行前，公開交付與安裝後續見[現行報告](https://github.com/YUIAOI7592/BiliCDN_TW/blob/main/docs/TEST_REPORT.md)。
+v2.4.4 五個原件共 848,662 bytes，已完成[公開封存](https://github.com/YUIAOI7592/BiliCDN_TW/blob/main/archive/retired/bundles/public-release-v2.4.4-2026-12-25.tar.gz)與獨立還原。壓縮包共 198,623 bytes，SHA-256 `c2477d873987a725b06d2b2911d83bae91f894ad9da9c1e5c735dbaa6a8092e6`。27 個公開包共 657 個內容檔和 27 份索引。[前版完整驗收正文](https://github.com/YUIAOI7592/BiliCDN_TW/blob/main/archive/retired/docs/TEST_REPORT_HISTORY.md#v244-完整正文保存2026-12-25)共 34,897 bytes，已追加保存。
+
+發行快照只記錄封裝前結果。正式交付紀錄見[現行報告](https://github.com/YUIAOI7592/BiliCDN_TW/blob/main/docs/TEST_REPORT.md#封存與公開交付)。
 
 ## 來源隔離與實際安裝
 
-成品宿主與正式安裝分別判定。瀏覽器來源隔離未執行。正式交付後再核對 Codex 內建瀏覽器與 Tampermonkey 載入，沿用 BV1tFZZBQE57 P1、Auto、1× 及 2× 各 60 秒順播與各一次緩衝內外拖曳。分別記錄派送、完整交付、沿用、恢復及未觸發原因。超過十秒未恢復列失敗，不按十秒完成計算。
+本次只使用本專案 v2 來源及受控測試環境。未啟動瀏覽器安裝、實站播放或效能測量。未重開已結束的測試窗口。
 
-等待效益只有在可安全切版、隔離學習並還原時配對。同片、同畫質、同區間，每倍速各緩衝外 20 對、緩衝內 5 對。兩個倍速都須緩衝外中位等待至少縮短 100 毫秒、P90 不惡化、緩衝內零補發。條件不足時配對列未執行，個別恢復不代表提速。
+<a name="v244-iab-r1"></a>
+
+[v2.4.4 安裝與實站驗收原文](https://github.com/YUIAOI7592/BiliCDN_TW/blob/main/archive/retired/docs/TEST_REPORT_HISTORY.md#v244-iab-r1)
+
+<a name="v244-更新查證2026-12-25"></a>
+
+[v2.4.4 更新查證原文](https://github.com/YUIAOI7592/BiliCDN_TW/blob/main/archive/retired/docs/TEST_REPORT_HISTORY.md#v244-更新查證2026-12-25)
+
+<a name="v244-公開交付核對2026-12-25"></a>
+
+[v2.4.4 公開交付核對原文](https://github.com/YUIAOI7592/BiliCDN_TW/blob/main/archive/retired/docs/TEST_REPORT_HISTORY.md#v244-公開交付核對2026-12-25)
+
+<a name="估時模型獨立對照"></a>
+
+[v2.4.3 估時模型紀錄](https://github.com/YUIAOI7592/BiliCDN_TW/blob/main/archive/retired/docs/TEST_REPORT_HISTORY.md#v243-完整正文保存2026-12-25)
 
 <a name="v243-iab-r1"></a>
 

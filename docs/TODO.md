@@ -1,12 +1,14 @@
 # 目前工作
 
-現行版本 **v2.4.4**。本頁只維護工作狀態、未完成項目及停止邊界。驗收結果見 [TEST_REPORT](TEST_REPORT.md)，歷史證據由 [HISTORY](HISTORY.md) 追溯。
+現行版本 **v2.4.5**。本頁只維護工作狀態、未完成項目及停止邊界。驗收結果見 [TEST_REPORT](TEST_REPORT.md)，歷史證據由 [HISTORY](HISTORY.md) 追溯。
 
 <a name="另案處理的產品契約"></a>
 
 ## 目前狀態
 
-**v2.4.4 已正式發布，[公開交付](TEST_REPORT.md#v244-公開交付核對2026-12-25)及[更新後實站驗收 R1](TEST_REPORT.md#v244-iab-r1)已記錄。** 本輪播放窗口結束。兩次外拖的影片請求都只匹配路徑，無法驗證實際比速與沿用。播放器清單只取前四個位置，離線可重現來源排序的影響。實站仍缺當時播放器清單順序與首次 403 的完整時序。保留精確來源限制，不由網頁提示增加授權，不追加窗口。
+**v2.4.5 已整合 SeekKick，待完成正式封裝與發布。** [驗收範圍](TEST_REPORT.md#來源隔離與實際安裝)限於本次實作及自動驗證。
+
+[v2.4.4 實站驗收](../archive/retired/docs/TEST_REPORT_HISTORY.md#v244-iab-r1)已結束。兩次緩衝外拖曳只匹配路徑，未驗證比速與沿用。保留精確來源限制，不追加窗口。
 
 [v2.4.3 安裝實測](../archive/retired/docs/TEST_REPORT_HISTORY.md#v243-iab-r1)的兩次緩衝外首段都受串流鎖限制。新成品可驗證 403 導致的確認問題，不能追認上次首次鎖定的原因。前版窗口維持結束。
 
@@ -14,13 +16,13 @@
 
 **2× 非手動跳位暫緩修復。** [前版 R1](../archive/retired/docs/TEST_REPORT_HISTORY.md#v240-iab-r1) 的失敗保留，[後續調查](../archive/retired/docs/TEST_REPORT_HISTORY.md#v241-investigation)已定位站方沿用舊音訊起點。尚無法在寫入前單獨辨識並撤銷這項校正。未來須先找出能保留正常續播、手動與章節跳轉、重載和半秒救援的專屬入口。
 
-沿用原作者的 100 毫秒檢查，不要求額外的站方排程證明。加速效益仍需安全切換及還原、連續時序和[完整配對](TEST_REPORT.md#來源隔離與實際安裝)。舊版分組開關已移除。自然切網、實機緩衝寫入與還原、資料量與降速效益仍缺證據。先前取消的安全掃描維持停止。
+舊版分組開關已移除。自然切網、實機緩衝寫入與還原、資料量與降速效益仍缺證據。先前取消的安全掃描維持停止。
 
 [v2.3.4 公開交付](../archive/retired/docs/TEST_REPORT_HISTORY.md#v234-完整正文保存2026-12-25)與安裝狀態保留在當版紀錄。[v2.3.1 片頭調查](../archive/retired/docs/TEST_REPORT_HISTORY.md#v231-auto-2x)當時未重現卡頓，使用者現場的成因仍未確認。
 
 先前 [v2.3.2 IAB 安裝查證](../archive/retired/docs/TEST_REPORT_HISTORY.md#v232-installed-auto)載入的仍為 v2.3.1，BV1hNHxzhEDv P1 單次 2× Auto 120 秒窗口未啟動。原案須核對相符版本的完整本體，保留設定和歷史，不注入故障，不為自然未觸發的條件追加窗口。換版不自動重啟或移轉該窗口。
 
-Auto 選到 2160p／60 fps 後的 2× 畫格掉落仍另案調查。先區分解碼、呈現與背景排程，本版見 [R1 順播](TEST_REPORT.md#v244-iab-r1)，前版見 [2× 順播紀錄](../archive/retired/docs/TEST_REPORT_HISTORY.md#v243-iab-r1)，歷史供片判斷見 [R1 報告](TEST_REPORT.md#v2226-r1-安裝驗收與供片調查)。
+Auto 選到 2160p／60 fps 後的 2× 畫格掉落仍另案調查。先區分解碼、呈現與背景排程，見 [v2.4.4 順播](../archive/retired/docs/TEST_REPORT_HISTORY.md#v244-iab-r1)及 [2× 順播紀錄](../archive/retired/docs/TEST_REPORT_HISTORY.md#v243-iab-r1)，歷史供片判斷見 [R1 報告](TEST_REPORT.md#v2226-r1-安裝驗收與供片調查)。
 
 管理器識別、自然健康完整協定、安裝壓力與跨重載保存等未驗證項目保留於原報告。原 FAIL／INVALID 與停止決定保留，低緩衝與提前重試效益研究維持暫緩。
 

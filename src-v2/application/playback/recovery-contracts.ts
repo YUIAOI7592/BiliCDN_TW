@@ -5,11 +5,11 @@ import {
 } from './player-contracts.ts'
 import type { TimeoutSchedulerPort } from '../scheduler-contracts.ts'
 
-// The same gesture can authorize routing even when media activity precludes a wake.
-export interface SeekKickWindow {
+export type SeekWake = (permit: () => boolean) => void
+
+export interface SeekRouteWindow {
   readonly at: number
-  readonly quiet: (() => boolean) | null
-  readonly route: (() => boolean) | null
+  readonly route: () => boolean
 }
 export interface SeekRouteIntent {
   readonly rate: number
@@ -17,15 +17,14 @@ export interface SeekRouteIntent {
   /** Only after a verified delivery, while the evidence write is pending. */
   readonly owned?: () => boolean
 }
-export interface SeekKickIntent extends SeekRouteIntent {
-  readonly window: SeekKickWindow
-  readonly wake: (permit: () => boolean) => void
+export interface SeekRouteOffer extends SeekRouteIntent {
+  readonly window: SeekRouteWindow
 }
 
 export interface SeekKickEnvironment {
   readonly scheduler: TimeoutSchedulerPort
   readonly monotonicNow: () => number | null
-  readonly captureQuiet: () => (() => boolean) | null
+  readonly captureSegmentWindow: () => (() => boolean) | null
   readonly captureRoute?: () => (() => boolean) | null
   readonly onSeekRoute?: (intent: SeekRouteIntent | null) => void
 }

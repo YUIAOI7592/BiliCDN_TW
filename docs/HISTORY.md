@@ -10,7 +10,8 @@
 
 ## 版本
 
-- [v2.4.4 共用速度紀錄、主站確認與按需測速（2026-12-25）](TEST_REPORT.md#驗收結論)，含[公開交付核對](TEST_REPORT.md#v244-公開交付核對2026-12-25)、[首次更新查證](TEST_REPORT.md#v244-更新查證2026-12-25)及[安裝與實站驗收](TEST_REPORT.md#v244-iab-r1)。
+- [v2.4.5 原生尋位與 100 毫秒補發（2026-12-25）](TEST_REPORT.md#驗收結論)。
+- [v2.4.4 共用速度紀錄、主站確認與按需測速（2026-12-25）](../archive/retired/docs/TEST_REPORT_HISTORY.md#v244-完整正文保存2026-12-25)，含[公開交付核對](../archive/retired/docs/TEST_REPORT_HISTORY.md#v244-公開交付核對2026-12-25)、[首次更新查證](../archive/retired/docs/TEST_REPORT_HISTORY.md#v244-更新查證2026-12-25)及[安裝與實站驗收](../archive/retired/docs/TEST_REPORT_HISTORY.md#v244-iab-r1)。
 - [v2.4.3 緩衝外拖曳與順播備站取樣（2026-12-25）](../archive/retired/docs/TEST_REPORT_HISTORY.md#v243-完整正文保存2026-12-25)，含[公開交付核對](../archive/retired/docs/TEST_REPORT_HISTORY.md#v243-公開交付核對2026-12-25)及[安裝與實站驗收](../archive/retired/docs/TEST_REPORT_HISTORY.md#v243-iab-r1)。
 - [v2.4.2 播放器清單選路與備站實傳（2026-12-25）](../archive/retired/docs/TEST_REPORT_HISTORY.md#v242-完整正文保存2026-12-25)，含[公開交付核對](../archive/retired/docs/TEST_REPORT_HISTORY.md#v242-公開交付核對2026-12-25)及[安裝與實站驗收](../archive/retired/docs/TEST_REPORT_HISTORY.md#v242-iab-r1)。
 - [v2.4.1 緩衝外首筆影片選路與 Fetch 中止（2026-12-25）](../archive/retired/docs/TEST_REPORT_HISTORY.md#v241-完整正文保存2026-12-25)，含[站方跳位及補發調查](../archive/retired/docs/TEST_REPORT_HISTORY.md#v241-investigation)、[公開交付核對](../archive/retired/docs/TEST_REPORT_HISTORY.md#v241-公開交付核對2026-12-25)及[更新後順播、拖曳與選路限制](../archive/retired/docs/TEST_REPORT_HISTORY.md#v241-iab-r2)。
@@ -251,7 +252,8 @@
 
 - [起播探測回報缺檔後的備援重選，v2.2.24](../archive/retired/docs/TEST_REPORT_HISTORY.md#v2224-完整正文保存2026-11-22)
 - [尋位期間的首次派送與起播測速，v2.2.25](../archive/retired/docs/TEST_REPORT_HISTORY.md#v2225-完整正文保存2026-11-22)
-- [主站確認、合法原生備站與測速觸發條件，v2.4.4](TEST_REPORT.md#受控案例)。
+- [尋位補發與拖曳選路分開處理，v2.4.5](TEST_REPORT.md#受控案例)。
+- [主站確認、合法原生備站與測速觸發條件，v2.4.4](../archive/retired/docs/TEST_REPORT_HISTORY.md#v244-完整正文保存2026-12-25)。
 - [原站足速時的拖曳選路、備站取樣及估時修正，v2.4.3](../archive/retired/docs/TEST_REPORT_HISTORY.md#v243-完整正文保存2026-12-25)。
 - [播放器影片清單的精確來源、試用與備站紀錄，v2.4.2](../archive/retired/docs/TEST_REPORT_HISTORY.md#v242-完整正文保存2026-12-25)，含[實站補發與選路判斷](../archive/retired/docs/TEST_REPORT_HISTORY.md#v242-iab-r1)。
 - [拖曳後試用、交付確認與取消，v2.4.1](../archive/retired/docs/TEST_REPORT_HISTORY.md#v241-完整正文保存2026-12-25)
@@ -399,7 +401,8 @@
 
 ### 版本安裝紀錄
 
-- [v2.4.4 成品驗證與實站範圍](TEST_REPORT.md#來源隔離與實際安裝)。
+- [v2.4.5 成品驗證與實站範圍](TEST_REPORT.md#來源隔離與實際安裝)。
+- [v2.4.4 成品驗證與實站範圍](../archive/retired/docs/TEST_REPORT_HISTORY.md#v244-完整正文保存2026-12-25)。
 - [v2.4.3 成品與實站驗收界線](../archive/retired/docs/TEST_REPORT_HISTORY.md#v243-完整正文保存2026-12-25)、[順播、拖曳與分組觀察](../archive/retired/docs/TEST_REPORT_HISTORY.md#v243-iab-r1)。
 - [v2.4.2 成品驗證與安裝範圍](../archive/retired/docs/TEST_REPORT_HISTORY.md#v242-完整正文保存2026-12-25)，含[兩種倍速順播與拖曳結果](../archive/retired/docs/TEST_REPORT_HISTORY.md#v242-iab-r1)。
 - [v2.4.1 瀏覽器原生 Fetch 對照與安裝狀態](../archive/retired/docs/TEST_REPORT_HISTORY.md#v241-完整正文保存2026-12-25)。
@@ -472,7 +475,8 @@
 
 ## 日期
 
-- 2026-12-25 的 [v2.4.4 播放核心簡化與測速驗證](TEST_REPORT.md#自動驗證)。
+- 2026-12-25 的 [v2.4.5 SeekKick 驗證](TEST_REPORT.md#自動驗證)。
+- 2026-12-25 的 [v2.4.4 播放核心簡化與測速驗證](../archive/retired/docs/TEST_REPORT_HISTORY.md#v244-完整正文保存2026-12-25)。
 - 2026-12-25 的 [v2.4.3 緩衝外首段選路與估時驗收](../archive/retired/docs/TEST_REPORT_HISTORY.md#v243-完整正文保存2026-12-25)及[安裝後實測](../archive/retired/docs/TEST_REPORT_HISTORY.md#v243-iab-r1)。
 - 2026-12-25 的 [v2.4.2 播放器清單選路修復](../archive/retired/docs/TEST_REPORT_HISTORY.md#v242-完整正文保存2026-12-25)及[安裝後 2× 緩衝外拖曳失敗紀錄](../archive/retired/docs/TEST_REPORT_HISTORY.md#v242-iab-r1)。
 - 2026-12-25 的 [v2.4.1 拖曳與傳輸修復](../archive/retired/docs/TEST_REPORT_HISTORY.md#v241-完整正文保存2026-12-25)、[v2.4.0 播放與網路整合](../archive/retired/docs/TEST_REPORT_HISTORY.md#v240-完整正文保存2026-12-25)及[實機播放結果](../archive/retired/docs/TEST_REPORT_HISTORY.md#v240-iab-r1)。

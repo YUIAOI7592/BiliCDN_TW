@@ -272,18 +272,7 @@ export class XhrHookAdapter {
         !meta.playurl &&
         meta.method === 'GET' &&
         self.routes.recognizesMedia(meta.originalUrl)
-      const current =
-        !meta.playurl && (mediaGet || meta.applied || meta.managedBilibili)
-          ? self.session.get()
-          : null
-      const activity =
-        current &&
-        current.generation === meta.generation &&
-        current.epoch === meta.epoch &&
-        waiting(this, meta)
-          ? self.mediaActivity.begin(current.generation, current.epoch)
-          : null
-      if (activity) meta.cleanup = activity.finish
+      const mediaSend = !meta.playurl && (mediaGet || meta.applied || meta.managedBilibili)
       const range = closedByteRange(
         meta.headers
           .filter(([key]) => key.toLowerCase() === 'range')
@@ -441,17 +430,7 @@ export class XhrHookAdapter {
           meta.onRangeHeaders = noteRangeHeaders
         originalAdd.call(this, 'timeout', timeout, true)
         originalAdd.call(this, 'abort', abort)
-        meta.cleanup = (terminal) => {
-          // An injected terminal at LOADING must not create a false idle proof.
-          // Keep the veto until successful reuse or content retirement if state is uncertain.
-          if (activity) {
-            try {
-              if (!terminal || terminal.isTrusted || nativeReadyState.call(this) === 4)
-                activity.finish()
-            } catch {
-              /* Preserve normal XHR cleanup even if native state is unreadable. */
-            }
-          }
+        meta.cleanup = () => {
           delete meta.onTimeout
           delete meta.onRangeHeaders
           retry.cleanup(this, meta)
@@ -479,7 +458,7 @@ export class XhrHookAdapter {
         self.count('nativeCalled')
         self.noteNativeCall(meta.request)
         meta.phase = 'sent'
-        activity?.dispatch()
+        if (mediaSend) self.noteSegmentSend(meta.generation, meta.epoch)
         if (meta.playurl)
           meta.requestContext = self.apiDispatch(meta.originalUrl, meta.requestContext)
         try {
@@ -524,7 +503,6 @@ export class XhrHookAdapter {
           dispatch()
         } finally {
           // Preparation, reentrant open/abort and a thrown send all retire this owner only.
-          if (!nativeAccepted) activity?.finish()
           if (meta.request && !nativeAccepted) self.noteDispatch(meta.request, false)
         }
       }

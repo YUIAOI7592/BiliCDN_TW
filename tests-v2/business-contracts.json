@@ -104,12 +104,12 @@
     },
     {
       "id": "v241-fetch-termination",
-      "rule": "原生讀取器終止能釋放未再拉取的活動，明確取消須等結算，不得提前確認交付或誤清另一筆傳輸。",
+      "rule": "原生讀取器錯誤能結算未再拉取的請求，明確取消須等結算，不得提前確認交付或誤清另一筆傳輸。",
       "tests": [
-        ["adapters", "V241 Fetch abort releases queued activity without another consumer read"],
-        ["adapters", "V241 Fetch native close releases activity but only consumed EOF confirms success"],
+        ["adapters", "V241 Fetch observes queued abort without another consumer read"],
+        ["adapters", "V241 Fetch native close requires consumed EOF to confirm success"],
         ["adapters", "V241 Fetch pending cancel waits for native rejection and keeps both reasons"],
-        ["adapters", "V241 Fetch concurrent read and reader failure cannot release a parallel request"]
+        ["adapters", "V241 Fetch concurrent read and reader failure preserve a parallel send"]
       ]
     },
     {
@@ -240,17 +240,20 @@
     },
     {
       "id": "v240-seek",
-      "rule": "可信進度條拖曳後從原生 seeking 起計 100 毫秒，只在已放開且目標仍缺資料、沒有待送、在途或期間發生的影音請求時喚醒一次。",
+      "rule": "最新原生 seeking 起計 100 毫秒，仍在尋位且期間沒有送出影音分段時補發一次 seeking。拖曳選路獨立判斷。",
       "tests": [
         ["application", "V240 SeekKick wakes once after 100 ms without a segment request at 1x"],
         ["application", "V240 SeekKick wakes once after 100 ms without a segment request at 2x"],
-        ["application", "V240 SeekKick clocks from native seeking and requires a trusted release"],
+        ["application", "V245 SeekKick starts at native seeking without a pointer or a rate whitelist"],
+        ["application", "V245 SeekKick restarts at the latest native seek even at the same position"],
+        ["application", "V245 SeekKick ignores an older XHR in flight and a Fetch still waiting to send"],
+        ["application", "V240 SeekKick clocks from native seeking without waiting for release"],
         ["application", "V240 SeekKick accepts a native seek just after pointer release"],
-        ["application", "V240 SeekKick blocks parallel Fetch and XHR gates and a reused replacement independently"],
+        ["application", "V240 SeekKick counts dispatched Fetch and XHR but ignores pending gates and reuse"],
         ["application", "V240 SeekKick a segment completed between seeking and release still vetoes the wake"],
         ["application", "V240 integration switching networks revokes the waiting drag without touching site traffic"],
-        ["application", "V240 integration a drag into the filled extra buffer at 1x needs no wake"],
-        ["application", "V240 integration a drag into the filled extra buffer at 2x needs no wake"]
+        ["application", "V240 integration a completed drag into the extra buffer at 1x needs no wake"],
+        ["application", "V240 integration a completed drag into the extra buffer at 2x needs no wake"]
       ]
     }
   ],

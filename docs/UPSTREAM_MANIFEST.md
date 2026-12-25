@@ -12,7 +12,7 @@ SHA-256 清單為 [baseline/SHA256SUMS.txt](../baseline/SHA256SUMS.txt)，內容
 
 ### v1.5.1 與 v2.4.0
 
-v2.4.0 參考[原作者 v1.5.1 的拖曳機制](https://github.com/jiyunshi/Bilibili-CDN-TW/blob/de3362760c18353bae5ee8dd8ea366a5f1a28cbc/bilibili-cdn-tw.user.js#L879-L918)。從可信的原生尋位開始計時，經過 100 毫秒仍在尋位且未觀察到分段請求時，最多補發一次事件。v2 在既有播放器、恢復和傳輸模組內實作，另核對進度條放開、倍速、目標及 Fetch／XHR 狀態，詳見[架構指南](ARCHITECTURE.md)。既有上游原件保持不變。
+v2.4.0 引入、v2.4.5 整合[原作者 v1.5.1 的 SeekKick 機制](https://github.com/jiyunshi/Bilibili-CDN-TW/blob/de3362760c18353bae5ee8dd8ea366a5f1a28cbc/bilibili-cdn-tw.user.js#L879-L918)。從可信的原生尋位開始計時，經過 100 毫秒仍在尋位且未觀察到分段請求時，最多補發一次事件。v2 在既有播放器、恢復和傳輸模組內實作，由 Fetch 與 XHR 共用分段派送紀錄，拖曳選路獨立判定，詳見[架構指南](ARCHITECTURE.md)。既有上游原件保持不變。
 
 ### 後續上游保存
 

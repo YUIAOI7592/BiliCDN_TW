@@ -1,6 +1,5 @@
 import { temporaryRoute } from '../../domain/route-policy.ts'
 import { playurlRequestContext } from '../../domain/playurl-content.ts'
-import { MediaActivity } from './media-activity.ts'
 import {
   type PlayurlRequestContext,
   type PlayurlEndpointKind,
@@ -18,7 +17,7 @@ import {
 } from '../../domain/transport-model.ts'
 import { type PlayurlPort } from '../../application/playurl/playurl-contracts.ts'
 import { isCatalogHost } from '../../domain/catalog.ts'
-import { requestId, type GenerationId } from '../../domain/model.ts'
+import { requestId, type EpochId, type GenerationId } from '../../domain/model.ts'
 import { type FailureKind } from '../../domain/evidence-model.ts'
 import { type RouteType } from '../../domain/route-model.ts'
 import {
@@ -107,7 +106,7 @@ export const copyResponseSurface = (target: Response, source: Response): Respons
 }
 
 export class TransportContext {
-  readonly mediaActivity = new MediaActivity()
+  #segmentRevision = 0
   #requestSerial = 0
   #apiDispatchSerial = 0
   #stats = {
@@ -297,6 +296,15 @@ export class TransportContext {
       status: null,
     }
     return request
+  }
+
+  get segmentRevision(): number {
+    return this.#segmentRevision
+  }
+
+  noteSegmentSend(generation: GenerationId, epoch: EpochId): void {
+    const state = this.session.get()
+    if (generation === state.generation && epoch === state.epoch) this.#segmentRevision++
   }
 
   noteNativeCall(request: RequestContext | null): void {

@@ -195,13 +195,15 @@ async function initializationFailure(artifact: Artifact) {
 const dragConditions = [
   ['held', 'wakes once after 100 ms when seeking before release'],
   ['release', 'wakes once after 100 ms when seeking on release'],
-  ['late', 'never wakes while dragging or on a release past the deadline'],
+  ['late', 'wakes while dragging and stays quiet on a later release'],
   ['untrusted', 'rejects an untrusted seeking event'],
-  ['buffered', 'skips a buffered target'],
-  ['xhr', 'skips an in-flight XHR'],
+  ['buffered', 'wakes if still seeking inside the buffer'],
+  ['settled', 'stays quiet after seeked'],
+  ['old-xhr', 'wakes despite an XHR already in flight before seeking'],
+  ['xhr', 'skips an XHR sent after seeking even when opened earlier'],
   ['fetch', 'skips even a Fetch that finishes before 100 ms'],
 ] as const
-type DragCondition = (typeof dragConditions)[number][0]
+type SeekCondition = (typeof dragConditions)[number][0] | 'native' | 'disabled'
 
 function progressBar(page: ArtifactPage) {
   const progress = new PageNode('DIV', page.nodes)
@@ -218,7 +220,7 @@ function progressBar(page: ArtifactPage) {
   return { progress, pointer }
 }
 
-async function seekKick(artifact: Artifact, rate: number, condition: DragCondition) {
+async function seekKick(artifact: Artifact, rate: number, condition: SeekCondition) {
   await onPage(async (page) => {
     const { video, clock } = page
     const { progress, pointer } = progressBar(page)
@@ -226,12 +228,24 @@ async function seekKick(artifact: Artifact, rate: number, condition: DragConditi
     await loadManifest(page, artifact)
     await play(page)
     assert.equal(page.requests.size, 0)
-    const baseline = page.observations.length
     const events: { trusted: boolean; at: number }[] = []
     video.addEventListener('seeking', (event) => {
       events.push({ trusted: event.isTrusted, at: clock.relative() })
     })
-    pointer('pointerdown')
+    const xhr = condition === 'xhr' || condition === 'old-xhr' ? page.xhr() : null
+    if (xhr) {
+      page.manualXhr = true
+      xhr.open('GET', page.mediaUrl('video'))
+      if (condition === 'old-xhr') {
+        xhr.send()
+        await clock.advance(25)
+        assert.equal(page.wire.length, 1)
+      }
+    }
+    // The earlier XHR can run startup probes before the seek begins.
+    const baseline = page.observations.length
+    const gesture = condition !== 'native' && condition !== 'disabled'
+    if (gesture) pointer('pointerdown')
     const onRelease = condition === 'release'
     const trusted = condition !== 'untrusted'
     const original = { trusted, at: clock.relative() + (onRelease ? 25 : 0) }
@@ -246,31 +260,28 @@ async function seekKick(artifact: Artifact, rate: number, condition: DragConditi
     // after document capture has already observed the release.
     if (onRelease) progress.addEventListener('pointerup', seek, { once: true })
     else seek()
-    const xhr = condition === 'xhr' ? page.xhr() : null
-    if (xhr) {
-      page.manualXhr = true
-      xhr.open('GET', page.mediaUrl('video'))
-      xhr.send()
-    }
-    // A trusted release authorizes the wake. Native seeking starts the 100 ms window.
-    await clock.advance(condition === 'late' ? 125 : 25)
+    if (condition === 'xhr') xhr?.send()
+    await clock.advance(25)
     assert.deepEqual(events, onRelease ? [] : [original])
     if (xhr) assert.equal(page.wire.length, 1)
-    pointer('pointerup')
-    const shortFetch = condition === 'fetch'
-    if (condition !== 'late') {
-      assert.equal(original.at + 100 - clock.relative(), onRelease ? 100 : 75)
-      if (shortFetch) await clock.advance(40)
-      const response = shortFetch ? websiteRequest(page, page.mediaUrl('video')) : null
-      await clock.advance(original.at + 99 - clock.relative())
-      if (response) assert.ok((await response).byteLength)
-      assert.deepEqual(events, [original])
-      await clock.advance(1)
+    if (gesture && condition !== 'late') pointer('pointerup')
+    if (condition === 'settled') {
+      video.seeking = false
+      video.dispatchEvent(new PageEvent('seeked', { trusted: true }))
     }
-    const wake = condition === 'held' || onRelease
+    if (condition === 'disabled') page.remoteSettings({ disabled: true })
+    const shortFetch = condition === 'fetch'
+    if (shortFetch) await clock.advance(40)
+    const response = shortFetch ? websiteRequest(page, page.mediaUrl('video')) : null
+    await clock.advance(original.at + 99 - clock.relative())
+    if (response) assert.ok((await response).byteLength)
+    assert.deepEqual(events, [original])
+    await clock.advance(1)
+    const wake = ['held', 'release', 'late', 'buffered', 'old-xhr', 'native'].includes(condition)
     const expected = wake ? [original, { trusted: false, at: original.at + 100 }] : [original]
     assert.deepEqual(events, expected)
-    pointer('pointerup')
+    if (condition === 'late') await clock.advance(25)
+    if (gesture) pointer('pointerup')
     if (xhr) {
       assert.equal(xhr.readyState, 1)
       xhr.complete('video')
@@ -655,7 +666,10 @@ async function seekRoute(artifact: Artifact, rate: number, result: SeekResult, s
     video.seeking = true
     video.dispatchEvent(new PageEvent('seeking', { trusted }))
     if (result === 'buffered') {
-      await clock.advance(1000)
+      await clock.advance(25)
+      video.seeking = false
+      video.dispatchEvent(new PageEvent('seeked', { trusted: true }))
+      await clock.advance(975)
       assert.deepEqual(events, [true])
       assert.equal(wire.length, before)
       assert.equal(page.wire.length, 0)
@@ -975,10 +989,18 @@ export const v240Cases: readonly ArtifactCase[] = [
   ...seekCases('playurl', ''),
   ...[1, 2].flatMap((rate) =>
     dragConditions.map(([condition, description]) => ({
-      name: 'V240 SeekKick at ' + rate + 'x ' + description,
+      name: 'V245 SeekKick at ' + rate + 'x ' + description,
       run: (artifact: Artifact) => seekKick(artifact, rate, condition),
     })),
   ),
+  {
+    name: 'V245 SeekKick at 1.5x wakes without any pointer event',
+    run: (artifact) => seekKick(artifact, 1.5, 'native'),
+  },
+  {
+    name: 'V245 SeekKick at 1.5x cancels when disabled before 100 ms',
+    run: (artifact) => seekKick(artifact, 1.5, 'disabled'),
+  },
   ...[undefined, true, false].map((enabled) => ({
     name: 'V244 common history without zone lookup or switch, legacy grouping ' + String(enabled),
     run: (artifact: Artifact) => sharedHistory(artifact, enabled),

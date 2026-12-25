@@ -78,19 +78,16 @@ export class TransportAdapter {
     this.#hookState = 'installed'
     this.#hookReason = 'fetch-and-xhr-verified'
   }
-  captureSeekQuiet(): (() => boolean) | null {
-    return this.#captureSeek(true)
+  captureSegmentWindow(): (() => boolean) | null {
+    const revision = this.#context.segmentRevision
+    const current = this.captureSeekOwnership()
+    return current ? () => current() && this.#context.segmentRevision === revision : null
   }
   captureSeekOwnership(): (() => boolean) | null {
-    return this.#captureSeek(false)
-  }
-  #captureSeek(requireQuiet: boolean): (() => boolean) | null {
     const fetch = this.#fetch,
       xhr = this.#xhr
     if (!fetch || !xhr) return null
     const { generation, epoch } = this.#context.session.get()
-    const quiet = requireQuiet ? this.#context.mediaActivity.capture(generation, epoch) : () => true
-    if (!quiet) return null
     const current = () => {
       try {
         if (!fetch.isInstalled() || !xhr.isInstalled() || this.#context.settings.get().disabled)
@@ -101,8 +98,7 @@ export class TransportAdapter {
           state.generation === generation &&
           state.epoch === epoch &&
           fetch === this.#fetch &&
-          xhr === this.#xhr &&
-          quiet()
+          xhr === this.#xhr
         )
       } catch {
         return false

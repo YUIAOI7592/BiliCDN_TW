@@ -23,7 +23,7 @@ import { bufferTarget } from '../../../src-v2/domain/dynamic-buffer.ts'
 
 function dragFixture(
   t: TestContext,
-  captureQuiet: () => (() => boolean) | null = () => () => true,
+  captureSegmentWindow: () => (() => boolean) | null = () => () => true,
 ) {
   const scope = testScope(t)
   const clock = scope.own(new FakeClock())
@@ -71,6 +71,7 @@ function dragFixture(
 
   const state = {
     lifecycle: 'initial',
+    currentVideo: true,
     core: { state: { initialized: true } },
     visible: true,
     active: true,
@@ -113,7 +114,7 @@ function dragFixture(
       return sdk
     }
     override video() {
-      return video as unknown as HTMLVideoElement
+      return state.currentVideo ? (video as unknown as HTMLVideoElement) : null
     }
   }
   const player: Player = new Player(
@@ -134,7 +135,9 @@ function dragFixture(
       now: clock.now,
       isActuallyVisible: () => state.visible,
       subscribeControlLoss: () => () => undefined,
-      onSeekRelease: (intent, reason) => recovery.offerSeekKick(intent, reason),
+      onSeeking: (wake) => recovery.onSeeking(wake),
+      onSeekEnd: () => recovery.cancelSeekWake(),
+      onSeekRelease: (intent) => recovery.offerSeekRoute(intent),
       captureSeekStart: () => recovery.captureSeekStart(),
     },
   )
@@ -149,7 +152,10 @@ function dragFixture(
       {
         scheduler: clock,
         monotonicNow: clock.monotonicNow,
-        captureQuiet,
+        captureSegmentWindow: () => {
+          const current = captureSegmentWindow()
+          return state.active && current ? () => state.active && current() : null
+        },
         captureRoute: () => {
           const revision = state.networkRevision
           return state.ownsTransport
@@ -188,7 +194,7 @@ function dragFixture(
 for (const rate of [1, 2]) {
   test(`V241 SeekRoute busy release admits one early request without a wake at ${rate}x`, (t) => {
     const traffic = trafficFixture(t)
-    const f = dragFixture(t, traffic.quiet)
+    const f = dragFixture(t, traffic.capture)
     f.video.playbackRate = rate
     const old = traffic.open(videoUrl)
     old.send()
@@ -201,7 +207,7 @@ for (const rate of [1, 2]) {
     const route = f.state.route
     assert.ok(route)
     assert.equal(route.rate, rate)
-    assert.equal(f.clock.pendingCount, 0)
+    assert.equal(f.clock.pendingCount, 1)
     f.clock.advance(2)
     old.abort()
     f.clock.advance(32)
@@ -260,7 +266,6 @@ for (const change of [
         }
       })('seeked'),
     )
-    assert.equal(f.clock.pendingCount, 0)
     assert.equal(intent.current(), false)
     if (change === 'new seek') f.seeking(90)
     if (change === 'core') f.state.core = { state: { initialized: true } }
@@ -268,12 +273,14 @@ for (const change of [
     if (change === 'rate') f.video.playbackRate = 2
     if (change === 'another gesture') f.send('pointerdown')
     assert.equal(intent.owned?.() === true, change === 'normal')
+    f.video.addEventListener('seeking', () => f.state.wakes++)
     f.clock.advance(100)
-    assert.equal(f.state.wakes, 0)
+    assert.equal(f.state.wakes, change === 'new seek' ? 1 : 0)
+    assert.equal(f.clock.pendingCount, 0)
   })
 
 for (const first of ['release', 'seeking']) {
-  test(`V241 SeekRoute activity after ${first} only vetoes the wake`, (t) => {
+  test(`V241 SeekRoute activity after ${first} keeps routing and only counts since seeking`, (t) => {
     let revision = 0
     const f = dragFixture(t, () => {
       const captured = revision
@@ -289,9 +296,9 @@ for (const first of ['release', 'seeking']) {
     else f.send('pointerup')
     f.video.addEventListener('seeking', () => f.state.wakes++)
     assert.equal(f.state.route?.current(), true)
-    assert.equal(f.clock.pendingCount, 0)
+    assert.equal(f.clock.pendingCount, 1)
     f.clock.advance(200)
-    assert.equal(f.state.wakes, 0)
+    assert.equal(f.state.wakes, first === 'seeking' ? 0 : 1)
     assert.equal(f.state.offers.length, 1)
   })
 
@@ -330,7 +337,7 @@ test('V241 SeekRoute outlives the timer until a second seek or network change', 
   assert.equal(f.state.offers.length, 2)
 })
 
-test('V241 SeekRoute missing transport ownership cannot prevent the ordinary wake', (t) => {
+test('V241 SeekRoute missing route ownership cannot prevent the ordinary wake', (t) => {
   const f = dragFixture(t)
   f.state.ownsTransport = false
   f.drag()
@@ -340,22 +347,22 @@ test('V241 SeekRoute missing transport ownership cannot prevent the ordinary wak
   assert.equal(f.state.offers.length, 0)
 })
 
-test('V241 SeekRoute a busy release cannot become wakeable when the old request ends', (t) => {
+test('V241 SeekRoute a busy release does not block a later native seek', (t) => {
   const traffic = trafficFixture(t)
-  const f = dragFixture(t, traffic.quiet)
+  const f = dragFixture(t, traffic.capture)
   const old = traffic.open(videoUrl)
   old.send()
   f.send('pointerdown')
   f.send('pointerup')
   old.abort()
-  assert.equal(traffic.quiet()?.(), true)
+  assert.equal(traffic.capture()?.(), true)
   f.clock.advance(5)
   f.seeking()
   f.video.addEventListener('seeking', () => f.state.wakes++)
   assert.equal(f.state.route?.current(), true)
-  assert.equal(f.clock.pendingCount, 0)
+  assert.equal(f.clock.pendingCount, 1)
   f.clock.advance(200)
-  assert.equal(f.state.wakes, 0)
+  assert.equal(f.state.wakes, 1)
 })
 
 test('V241 SeekRoute a rate change during a frame read revokes the trial immediately', (t) => {
@@ -369,7 +376,7 @@ test('V241 SeekRoute a rate change during a frame read revokes the trial immedia
   assert.equal(first.current(), false)
 })
 
-test('V241 SeekRoute a failed release reading cannot be retried to arm the wake', (t) => {
+test('V241 SeekRoute a failed release reading vetoes only the route', (t) => {
   const f = dragFixture(t)
   f.send('pointerdown')
   f.seeking()
@@ -379,7 +386,10 @@ test('V241 SeekRoute a failed release reading cannot be retried to arm the wake'
   }
   f.send('pointerup')
   assert.equal(f.state.offers.length, 0)
-  assert.equal(f.clock.pendingCount, 0)
+  f.video.addEventListener('seeking', () => f.state.wakes++)
+  f.clock.advance(100)
+  assert.equal(f.state.wakes, 1)
+  assert.equal(f.state.offers.length, 0)
 })
 
 test('V241 SeekRoute recovery revokes the previous offer and excludes new drags', (t) => {
@@ -398,6 +408,9 @@ test('V241 SeekRoute recovery revokes the previous offer and excludes new drags'
   f.drag(100)
   assert.equal(f.state.offers.length, 1)
   assert.equal(f.state.route, null)
+  f.video.addEventListener('seeking', () => f.state.wakes++)
+  f.clock.advance(100)
+  assert.equal(f.state.wakes, 1)
   assert.equal(f.clock.pendingCount, 0)
 })
 
@@ -425,7 +438,7 @@ for (const rate of [1, 2]) {
 
 test('V240 integration switching networks revokes the waiting drag without touching site traffic', (t) => {
   const traffic = trafficFixture(t)
-  const f = dragFixture(t, traffic.quiet)
+  const f = dragFixture(t, traffic.capture)
   f.drag()
   f.video.addEventListener('seeking', () => f.state.wakes++)
   f.clock.advance(99)
@@ -444,7 +457,7 @@ test('V240 integration switching networks revokes the waiting drag without touch
 })
 
 for (const rate of [1, 2]) {
-  test(`V240 integration a drag into the filled extra buffer at ${rate}x needs no wake`, (t) => {
+  test(`V240 integration a completed drag into the extra buffer at ${rate}x needs no wake`, (t) => {
     const f = dragFixture(t)
     f.video.playbackRate = rate
     const targets = [20, 20, 20]
@@ -472,7 +485,10 @@ for (const rate of [1, 2]) {
     assert.deepEqual(targets, [35, 35, 35])
     f.state.bufferedTo = f.video.currentTime + targets[0]!
     f.drag(40)
+    assert.equal(f.state.offers.length, 0)
     f.video.addEventListener('seeking', () => f.state.wakes++)
+    f.clock.advance(50)
+    f.video.seeking = false
     f.clock.advance(200)
     assert.equal(f.state.wakes, 0)
     assert.equal(f.state.reloads, 0)
@@ -481,16 +497,18 @@ for (const rate of [1, 2]) {
   })
 }
 
-test('V240 SeekKick clocks from native seeking and requires a trusted release', (t) => {
+test('V240 SeekKick clocks from native seeking without waiting for release', (t) => {
   const f = dragFixture(t)
   f.send('pointerdown')
   f.seeking()
-  f.clock.advance(40)
-  f.send('pointerup')
   f.video.addEventListener('seeking', () => f.state.wakes++)
-  f.clock.advance(59)
+  f.clock.advance(99)
   assert.equal(f.state.wakes, 0)
   f.clock.advance(1)
+  assert.equal(f.state.wakes, 1)
+  f.send('pointerup')
+  f.clock.advance(100)
+  assert.equal(f.state.offers.length, 0)
   assert.equal(f.state.wakes, 1)
 })
 
@@ -507,7 +525,7 @@ test('V240 SeekKick accepts a native seek just after pointer release', (t) => {
   assert.equal(f.state.wakes, 1)
 })
 
-test('V240 SeekKick ignores a late unrelated native seek after release', (t) => {
+test('V240 SeekKick handles a late native seek without reviving the expired route', (t) => {
   const f = dragFixture(t)
   f.send('pointerdown')
   f.send('pointerup')
@@ -515,7 +533,8 @@ test('V240 SeekKick ignores a late unrelated native seek after release', (t) => 
   f.seeking()
   f.video.addEventListener('seeking', () => f.state.wakes++)
   f.clock.advance(200)
-  assert.equal(f.state.wakes, 0)
+  assert.equal(f.state.wakes, 1)
+  assert.equal(f.state.offers.length, 0)
 })
 
 for (const [name, act] of Object.entries({
@@ -551,14 +570,16 @@ for (const [name, act] of Object.entries({
     f.send('pointerup')
   },
 } satisfies Record<string, (f: ReturnType<typeof dragFixture>) => void>)) {
-  test(`V240 SeekKick rejects ${name} before arming`, (t) => {
+  test(`V240 SeekKick follows native seeking when routing rejects ${name}`, (t) => {
     const f = dragFixture(t)
     act(f)
     assert.equal(f.state.offers.length, 0)
     f.video.addEventListener('seeking', () => f.state.wakes++)
-    assert.equal(f.clock.pendingCount, 0)
+    const nativeSeek = !['untrusted', 'noTarget', 'syntheticSeeking'].includes(name)
+    assert.equal(f.clock.pendingCount, nativeSeek ? 1 : 0)
     f.clock.advance(200)
-    assert.equal(f.state.wakes, 0)
+    assert.equal(f.state.wakes, nativeSeek ? 1 : 0)
+    assert.equal(f.clock.pendingCount, 0)
   })
 }
 
@@ -583,6 +604,9 @@ for (const [name, act] of Object.entries({
   },
   content: (f) => {
     f.state.lifecycle = 'replaced'
+  },
+  video: (f) => {
+    f.state.currentVideo = false
   },
   core: (f) => {
     f.state.core = { state: { initialized: true } }
@@ -627,7 +651,7 @@ for (const [name, act] of Object.entries({
     }
   },
 } satisfies Record<string, (f: ReturnType<typeof dragFixture>) => void>)) {
-  test(`V240 SeekKick withdraws after ${name} while waiting`, (t) => {
+  test(`V240 SeekKick is independent of route withdrawal after ${name}`, (t) => {
     const f = dragFixture(t)
     f.drag()
     const route = f.state.route
@@ -636,9 +660,11 @@ for (const [name, act] of Object.entries({
     assert.equal(f.clock.pendingCount, 1)
     f.clock.advance(99)
     act(f)
+    assert.equal(route.current(), false)
     f.clock.advance(200)
     assert.equal(route.current(), false)
-    assert.equal(f.state.wakes, 0)
+    const cancelled = ['seeked', 'content', 'video', 'disabled', 'reset', 'disposed', 'reentrant']
+    assert.equal(f.state.wakes, cancelled.includes(name) ? 0 : 1)
     assert.equal(f.clock.pendingCount, 0)
     assert.equal(f.state.reloads, 0)
   })
@@ -695,8 +721,8 @@ function trafficFixture(t: TestContext, response?: () => Promise<Response>) {
     ),
   )
   transport.install()
-  const quiet = () => transport.captureSeekQuiet()
-  assert.equal(quiet()?.(), true)
+  const capture = () => transport.captureSegmentWindow()
+  assert.equal(capture()?.(), true)
   const open = (url: string) => {
     const xhr = new FakeXhr()
     xhr.holdAtLoading = true
@@ -704,14 +730,15 @@ function trafficFixture(t: TestContext, response?: () => Promise<Response>) {
     xhr.open('GET', url)
     return xhr
   }
-  return { session, fakeWindow, gate, control, open, quiet, transport }
+  return { session, fakeWindow, gate, control, open, capture, transport }
 }
 
 for (const at of [99, 100, 101]) {
   test(`V240 SeekKick native media work at ${at} ms obeys submission order`, (t) => {
     const traffic = trafficFixture(t)
     const xhr = traffic.open(audioUrl)
-    const f = dragFixture(t, traffic.quiet)
+    const f = dragFixture(t, traffic.capture)
+    const before = traffic.capture()
     const seen: string[] = []
     f.clock.timeout(() => {
       seen.push('request')
@@ -723,38 +750,42 @@ for (const at of [99, 100, 101]) {
     assert.deepEqual(seen, at > 100 ? ['wake', 'request'] : ['request'])
     assert.equal(xhr.nativeSends, 1)
     assert.equal(xhr.sent, true)
-    assert.equal(traffic.quiet(), null)
+    assert.equal(before?.(), false)
+    const after = traffic.capture()
     xhr.abort()
-    assert.equal(traffic.quiet()?.(), true)
+    assert.equal(after?.(), true)
   })
 }
 
-test('V240 SeekKick blocks parallel Fetch and XHR gates and a reused replacement independently', async (t) => {
+test('V240 SeekKick counts dispatched Fetch and XHR but ignores pending gates and reuse', async (t) => {
   const f = trafficFixture(t)
-  const before = f.quiet()
+  const before = f.capture()
   const xhr = f.open(audioUrl)
   f.control.waiting = true
   const request = f.fakeWindow.fetch(videoUrl)
-  assert.equal(f.quiet(), null)
+  assert.equal(before?.(), true)
   xhr.send()
   assert.equal(xhr.nativeSends, 0)
   xhr.abort()
-  assert.equal(f.quiet(), null)
+  assert.equal(before?.(), true)
   xhr.open('GET', audioUrl)
   xhr.send()
   xhr.open('GET', videoUrl)
+  assert.equal(before?.(), true)
   f.control.waiting = false
   xhr.send()
+  assert.equal(before?.(), false)
+  const afterXhr = f.capture()
+  assert.equal(afterXhr?.(), true)
   f.gate.resolve()
   await request
   assert.equal(xhr.nativeSends, 1)
-  assert.equal(f.quiet(), null)
+  assert.equal(afterXhr?.(), false)
   xhr.abort()
-  assert.equal(before?.(), false)
-  assert.equal(f.quiet()?.(), true)
+  assert.equal(f.capture()?.(), true)
 })
 
-test('V240 SeekKick keeps the Fetch reader busy through cancellation and ignores retired generations', async (t) => {
+test('V240 SeekKick ignores an old Fetch reader and its cancellation across generations', async (t) => {
   const cancel = deferred<void>()
   const f = trafficFixture(
     t,
@@ -765,54 +796,60 @@ test('V240 SeekKick keeps the Fetch reader busy through cancellation and ignores
         }),
       ),
   )
+  const before = f.capture()
   const response = await f.fakeWindow.fetch(videoUrl)
-  assert.equal(f.quiet(), null)
+  assert.equal(before?.(), false)
+  const during = f.capture()
   const cancelled = response.body!.cancel()
-  assert.equal(f.quiet(), null)
+  assert.equal(during?.(), true)
   f.session.beginGeneration()
-  const old = f.quiet()
+  assert.equal(during?.(), false)
+  const old = f.capture()
   assert.equal(old?.(), true)
   const active = f.open(audioUrl)
   active.send()
+  const current = f.capture()
   cancel.resolve()
   await cancelled
   assert.equal(old?.(), false)
-  assert.equal(f.quiet(), null)
+  assert.equal(current?.(), true)
   active.abort()
-  const last = f.quiet()
+  const last = f.capture()
   f.transport.dispose()
   assert.equal(last?.(), false)
-  assert.equal(f.quiet(), null)
+  assert.equal(f.capture(), null)
 })
 
-test('V240 SeekKick short media delivery invalidates the release even before the 100 ms check', async (t) => {
+test('V240 SeekKick short media delivery vetoes the wake even before the 100 ms check', async (t) => {
   const traffic = trafficFixture(t, async () => new Response(new Uint8Array(12)))
-  const f = dragFixture(t, traffic.quiet)
+  const f = dragFixture(t, traffic.capture)
+  const before = traffic.capture()
   f.drag()
   f.video.addEventListener('seeking', () => f.state.wakes++)
   f.clock.advance(99)
   const response = await traffic.fakeWindow.fetch(videoUrl)
-  assert.equal(traffic.quiet(), null)
+  assert.equal(before?.(), false)
+  const after = traffic.capture()
   assert.equal((await response.arrayBuffer()).byteLength, 12)
-  assert.equal(traffic.quiet()?.(), true)
+  assert.equal(after?.(), true)
   f.clock.advance(1)
   assert.equal(f.state.wakes, 0)
 })
 
-test('V240 SeekKick an aborted Fetch gate cannot authorize the previous drag', async (t) => {
+test('V240 SeekKick an aborted Fetch gate leaves the native seek window intact', async (t) => {
   const traffic = trafficFixture(t)
-  const f = dragFixture(t, traffic.quiet)
+  const f = dragFixture(t, traffic.capture)
   traffic.control.waiting = true
   const request = traffic.fakeWindow.fetch(videoUrl)
   f.drag()
   f.video.addEventListener('seeking', () => f.state.wakes++)
-  assert.equal(f.clock.pendingCount, 0)
+  assert.equal(f.clock.pendingCount, 1)
   const reason = new Error('waiter cancelled')
   traffic.gate.reject(reason)
   await assert.rejects(request, (error) => error === reason)
-  assert.equal(traffic.quiet()?.(), true)
+  assert.equal(traffic.capture()?.(), true)
   f.clock.advance(200)
-  assert.equal(f.state.wakes, 0)
+  assert.equal(f.state.wakes, 1)
 })
 
 test('V240 SeekKick only the last consecutive drag may trigger one event', (t) => {
@@ -828,15 +865,16 @@ test('V240 SeekKick only the last consecutive drag may trigger one event', (t) =
   assert.equal(f.video.currentTime, 120)
 })
 
-test('V240 SeekKick network ownership is rechecked after a reentrant frame read', (t) => {
+test('V240 SeekKick observes a segment sent during a reentrant route frame read', (t) => {
   const traffic = trafficFixture(t)
-  const f = dragFixture(t, traffic.quiet)
+  const f = dragFixture(t, traffic.capture)
   const xhr = traffic.open(videoUrl)
   f.drag()
   f.video.addEventListener('seeking', () => f.state.wakes++)
   f.state.onFrameRead = () => {
     if (!xhr.sent) xhr.send()
   }
+  assert.equal(f.state.route?.current(), true)
   f.clock.advance(100)
   assert.equal(xhr.nativeSends, 1)
   assert.equal(f.state.wakes, 0)
@@ -844,35 +882,91 @@ test('V240 SeekKick network ownership is rechecked after a reentrant frame read'
 
 test('V240 SeekKick hook displacement revokes transport observation', (t) => {
   const traffic = trafficFixture(t)
-  const current = traffic.quiet()
+  const f = dragFixture(t, traffic.capture)
+  f.seeking()
+  f.video.addEventListener('seeking', () => f.state.wakes++)
+  const current = traffic.capture()
   traffic.fakeWindow.fetch = async () => new Response(null)
   assert.equal(current?.(), false)
-  assert.equal(traffic.quiet(), null)
+  assert.equal(traffic.capture(), null)
+  f.clock.advance(100)
+  assert.equal(f.state.wakes, 0)
 })
 
-test('V240 SeekKick an untrusted load at LOADING cannot prove that the transport is idle', (t) => {
+test('V240 SeekKick an untrusted load at LOADING cannot erase an observed send', (t) => {
   const f = trafficFixture(t)
+  const before = f.capture()
   const xhr = f.open(videoUrl)
   xhr.send()
+  const after = f.capture()
   assert.equal(xhr.readyState, 3)
   xhr.dispatchEvent(new Event('load'))
-  assert.equal(f.quiet(), null)
+  assert.equal(before?.(), false)
   xhr.open('GET', audioUrl)
-  assert.equal(f.quiet()?.(), true)
+  assert.equal(after?.(), true)
 })
 
 test('V240 SeekKick a segment completed between seeking and release still vetoes the wake', (t) => {
   const traffic = trafficFixture(t)
-  const f = dragFixture(t, traffic.quiet)
+  const f = dragFixture(t, traffic.capture)
   const xhr = traffic.open(videoUrl)
   f.send('pointerdown')
   f.seeking()
   xhr.send()
   xhr.abort()
-  assert.equal(traffic.quiet()?.(), true)
+  assert.equal(traffic.capture()?.(), true)
   f.send('pointerup')
   f.video.addEventListener('seeking', () => f.state.wakes++)
   f.clock.advance(100)
   assert.equal(f.state.wakes, 0)
   assert.equal(xhr.nativeSends, 1)
+})
+
+test('V245 SeekKick starts at native seeking without a pointer or a rate whitelist', (t) => {
+  const f = dragFixture(t)
+  f.video.playbackRate = 1.5
+  f.seeking()
+  f.video.addEventListener('seeking', () => f.state.wakes++)
+  f.clock.advance(99)
+  assert.equal(f.state.wakes, 0)
+  f.clock.advance(1)
+  assert.equal(f.state.wakes, 1)
+  f.clock.advance(500)
+  assert.equal(f.state.wakes, 1)
+  assert.equal(f.state.offers.length, 0)
+  assert.equal(f.state.reloads, 0)
+  assert.equal(f.video.currentTime, 75)
+})
+
+test('V245 SeekKick ignores an older XHR in flight and a Fetch still waiting to send', async (t) => {
+  const traffic = trafficFixture(t)
+  const f = dragFixture(t, traffic.capture)
+  const old = traffic.open(audioUrl)
+  old.send()
+  f.seeking()
+  f.video.addEventListener('seeking', () => f.state.wakes++)
+  traffic.control.waiting = true
+  const pending = traffic.fakeWindow.fetch(videoUrl)
+  f.clock.advance(100)
+  assert.equal(f.state.wakes, 1)
+  assert.equal(old.readyState, 3)
+  assert.equal(old.nativeSends, 1)
+  traffic.gate.resolve()
+  await pending
+  f.clock.advance(100)
+  assert.equal(f.state.wakes, 1)
+})
+
+test('V245 SeekKick restarts at the latest native seek even at the same position', (t) => {
+  const f = dragFixture(t)
+  f.seeking(12)
+  f.clock.advance(75)
+  f.seeking(12)
+  f.video.addEventListener('seeking', () => f.state.wakes++)
+  assert.equal(f.clock.pendingCount, 1)
+  f.clock.advance(99)
+  assert.equal(f.state.wakes, 0)
+  f.clock.advance(1)
+  assert.equal(f.state.wakes, 1)
+  assert.equal(f.clock.pendingCount, 0)
 })

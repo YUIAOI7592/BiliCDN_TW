@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Bilibili CDN 台灣優化
 // @namespace    BiliCDN_TW
-// @version      2.4.4
+// @version      2.4.5
 // @description  台灣 CDN 與播放整合：自動選路、香港節點、起播與健康量測、慢請求重試及三頁控制中心
 // @author       jiyunshi <chocosensei214@gmail.com>
 // @license      MIT
@@ -8666,6 +8666,7 @@
       __name(this, "RecoveryController");
     }
     #kick = null;
+    #routeRevision = 0;
     #seekRoute = null;
     #pauseAt = 0;
     #hadHealthy = false;
@@ -8688,16 +8689,45 @@
       source: null,
       reloadCount: 0
     });
-    #cancelWake() {
+    cancelSeekWake() {
       const pending = this.#kick;
       this.#kick = null;
       pending?.cancel?.();
     }
     cancelSeekKick() {
-      this.#cancelWake();
+      this.cancelSeekWake();
+      this.#cancelRoute();
+    }
+    #cancelRoute() {
+      this.#routeRevision++;
       if (this.#seekRoute) {
         this.#seekRoute = null;
         this.seek?.onSeekRoute?.(null);
+      }
+    }
+    // SeekKick (v1.5.1) starts on native seeking, independently of a drag or route offer.
+    onSeeking(wake) {
+      this.cancelSeekWake();
+      const seek = this.seek;
+      if (!seek) return;
+      const owner = {};
+      this.#kick = owner;
+      try {
+        const noSegment = seek.captureSegmentWindow();
+        if (!noSegment || this.#kick !== owner) return;
+        const permit = /* @__PURE__ */ __name(() => this.#kick === owner && noSegment() && this.#kick === owner, "permit");
+        owner.cancel = seek.scheduler.timeout(() => {
+          try {
+            if (permit()) wake(permit);
+          } catch {
+          } finally {
+            if (this.#kick === owner) this.#kick = null;
+          }
+        }, 100);
+        if (this.#kick !== owner) owner.cancel();
+      } catch {
+      } finally {
+        if (this.#kick === owner && !owner.cancel) this.#kick = null;
       }
     }
     captureSeekStart() {
@@ -8705,75 +8735,43 @@
       if (!seek || this.#token) return null;
       try {
         const at = seek.monotonicNow();
-        const quiet = seek.captureQuiet();
         const route = seek.onSeekRoute ? seek.captureRoute?.() ?? null : null;
-        if (at === null || !Number.isFinite(at) || at < 0 || !quiet && !route || !this.isActive() || this.networkProtected() || this.#token)
+        if (at === null || !Number.isFinite(at) || at < 0 || !route || !this.isActive() || this.networkProtected() || this.#token)
           return null;
-        return { at, quiet, route };
+        return { at, route };
       } catch {
         return null;
       }
     }
-    offerSeekKick(intent, reason) {
-      if (reason === "landed") return this.#cancelWake();
-      this.cancelSeekKick();
+    offerSeekRoute(intent) {
+      this.#cancelRoute();
       const seek = this.seek;
-      if (!intent || !seek || this.#token) return;
-      const owner = {};
-      this.#kick = owner;
+      if (!intent || !seek?.onSeekRoute || this.#token) return;
+      const revision2 = this.#routeRevision;
       try {
-        const { at: start2, quiet, route } = intent.window;
+        const { at, route } = intent.window;
         const eligible = this.captureEligibility();
         const allowed = /* @__PURE__ */ __name(() => !this.#token && this.isActive() && !this.networkProtected() && eligible() && !this.#token, "allowed");
-        const delay = /* @__PURE__ */ __name(() => {
-          const now = seek.monotonicNow();
-          return now !== null && Number.isFinite(now) && now >= start2 && now - start2 < 100 ? Math.ceil(100 - (now - start2)) : null;
-        }, "delay");
-        if (this.#kick !== owner || !allowed()) return;
-        const wakeable = quiet?.() === true;
-        const routable = route?.() === true;
-        if (!wakeable && !routable || this.#kick !== owner || !intent.current()) return;
-        if (routable && route && seek.onSeekRoute && allowed() && route()) {
-          if (delay() !== null && this.#kick === owner) {
-            const valid = /* @__PURE__ */ __name(() => this.#seekRoute === offer && allowed() && route() && this.#seekRoute === offer, "valid");
-            const check2 = /* @__PURE__ */ __name((read) => () => {
-              try {
-                return valid() && read() && valid();
-              } catch {
-                return false;
-              }
-            }, "check");
-            const offer = {
-              rate: intent.rate,
-              current: check2(intent.current),
-              owned: check2(intent.owned ?? intent.current)
-            };
-            this.#seekRoute = offer;
-            seek.onSeekRoute(offer);
-          }
-        }
-        if (!wakeable || !quiet) return;
-        const active = /* @__PURE__ */ __name(() => this.#kick === owner && allowed() && quiet() && this.#kick === owner && !this.#token, "active");
-        if (!active()) return;
-        const check = /* @__PURE__ */ __name(() => {
+        if (!allowed() || !route() || !intent.current() || !allowed() || !route()) return;
+        const now = seek.monotonicNow();
+        if (now === null || !Number.isFinite(now) || now < at || now - at >= 100 || this.#routeRevision !== revision2)
+          return;
+        const valid = /* @__PURE__ */ __name(() => this.#seekRoute === offer && allowed() && route() && this.#seekRoute === offer, "valid");
+        const check = /* @__PURE__ */ __name((read) => () => {
           try {
-            const permit = /* @__PURE__ */ __name(() => {
-              const now = seek.monotonicNow();
-              return now !== null && now - start2 >= 100 && now - start2 < 200 && active();
-            }, "permit");
-            if (permit() && intent.current()) intent.wake(permit);
+            return valid() && read() && valid();
           } catch {
-          } finally {
-            if (this.#kick === owner) this.#kick = null;
+            return false;
           }
         }, "check");
-        const remaining = delay();
-        if (remaining === null) return;
-        owner.cancel = seek.scheduler.timeout(check, remaining);
-        if (this.#kick !== owner) owner.cancel();
+        const offer = {
+          rate: intent.rate,
+          current: check(intent.current),
+          owned: check(intent.owned ?? intent.current)
+        };
+        this.#seekRoute = offer;
+        seek.onSeekRoute(offer);
       } catch {
-      } finally {
-        if (this.#kick === owner && !owner.cancel) this.#kick = null;
       }
     }
     snapshot() {
@@ -10792,7 +10790,7 @@
         const lifecycle = this.sources.lifecycleKey();
         const pointerId = progressPointerId(event, region);
         if (pointerId === null) return;
-        const kickCore = this.environment.captureSeekStart && progressPointerId(event, region, true) === pointerId ? safeCall(player, "__core") : null;
+        const routeCore = this.environment.captureSeekStart && progressPointerId(event, region, true) === pointerId ? safeCall(player, "__core") : null;
         const position = video.currentTime;
         const current = video === this.sources.video() && player === this.sources.player() && lifecycle === this.sources.lifecycleKey() && this.environment.isActuallyVisible();
         if (!current || video !== this.#controlVideo || player !== this.#seekOwner || revision2 !== this.#seek.pointerRevision)
@@ -10804,7 +10802,7 @@
           lifecycle,
           position,
           seekRevision: this.#seek.revision,
-          kickCore
+          routeCore
         };
       });
       const release = /* @__PURE__ */ __name((event) => {
@@ -10816,8 +10814,8 @@
           if (this.#seek.drag !== drag) return;
           this.#seek.drag = null;
           this.#seek.pointerRevision++;
-          if (event.type !== "pointerup" || !drag.kickCore) return;
-          if (drag.start) return this.#offerSeekKick(drag);
+          if (event.type !== "pointerup" || !drag.routeCore) return;
+          if (drag.start) return this.#offerSeekRoute(drag);
           const window2 = this.environment.captureSeekStart?.();
           if (window2 && drag.seekRevision === this.#seek.revision) {
             this.#released = {
@@ -10832,7 +10830,7 @@
       }, "release");
       this.#inputs.pointerRelease(release);
     }
-    #startSeekKick(drag, position, window2) {
+    #startSeekRoute(drag, position, window2) {
       const video = drag.video;
       try {
         const playback = this.#playbackRevision;
@@ -10843,9 +10841,9 @@
       } catch {
       }
     }
-    #offerSeekKick(drag) {
+    #offerSeekRoute(drag) {
       const goal = this.#seek.goal, start2 = drag.start, notify = this.environment.onSeekRelease;
-      if (!goal || !start2 || start2.position !== goal.position || start2.playback !== this.#playbackRevision || !notify || !drag.kickCore || goal.core !== drag.kickCore || goal.video !== drag.video || !Number.isFinite(drag.position) || goal.position === drag.position || this.#seek.revision === drag.seekRevision || this.#seek.targetSec !== goal.position)
+      if (!goal || !start2 || start2.position !== goal.position || start2.playback !== this.#playbackRevision || !notify || !drag.routeCore || goal.core !== drag.routeCore || goal.video !== drag.video || !Number.isFinite(drag.position) || goal.position === drag.position || this.#seek.revision === drag.seekRevision || this.#seek.targetSec !== goal.position)
         return;
       const pointer = this.#seek.pointerRevision, revision2 = this.#seek.revision, playback = this.#playbackRevision, video = drag.video;
       const owned = /* @__PURE__ */ __name(() => this.#seek.goal === goal && !this.#seek.drag && this.#seek.pending === null && !this.#seek.internalDepth && pointer === this.#seek.pointerRevision && revision2 === this.#seek.revision && playback === this.#playbackRevision && goal.userRevision === this.#userRevision, "owned");
@@ -10865,24 +10863,11 @@
           }
           return ranges.length === count && owned() && this.#goalCurrent(goal) && atTarget() && !goal.completed && owned();
         }, "current");
-        let used = false;
         notify({
           window: start2.window,
           rate,
           current,
-          owned: /* @__PURE__ */ __name(() => samePlayback() && (video.seeking ? atTarget() : !!goal.baseline) && owned(), "owned"),
-          wake: /* @__PURE__ */ __name((permit) => {
-            if (used || this.#wakeEvent) return;
-            used = true;
-            const event = new Event("seeking"), dispatch = video.dispatchEvent;
-            if (!current() || !permit() || !owned()) return;
-            this.#wakeEvent = event;
-            try {
-              Reflect.apply(dispatch, video, [event]);
-            } finally {
-              this.#wakeEvent = null;
-            }
-          }, "wake")
+          owned: /* @__PURE__ */ __name(() => samePlayback() && (video.seeking ? atTarget() : !!goal.baseline) && owned(), "owned")
         });
       } catch {
       }
@@ -10922,14 +10907,30 @@
       }, "observeKeyboard");
       this.#inputs.keyboard(observeKeyboard);
     }
+    #scheduleSeekKick(video) {
+      const lifecycle = this.sources.lifecycleKey();
+      this.environment.onSeeking?.((permit) => {
+        const event = new Event("seeking"), dispatch = video.dispatchEvent;
+        if (!video.isConnected || !video.seeking || video !== this.sources.video() || lifecycle !== this.sources.lifecycleKey() || video !== this.#controlVideo || !permit())
+          return;
+        this.#wakeEvent = event;
+        try {
+          Reflect.apply(dispatch, video, [event]);
+        } finally {
+          this.#wakeEvent = null;
+        }
+      });
+    }
     #bindMediaControls(video) {
+      if (this.environment.onSeekEnd) this.#inputs.own(this.environment.onSeekEnd);
       this.#inputs.listen(video, "seeking", (event) => {
         if (event === this.#wakeEvent) return;
+        if (event.isTrusted) this.#scheduleSeekKick(video);
         const released = this.#released;
         this.#invalidatePlayback();
         const drag = this.#seek.drag;
         if (drag) delete drag.start;
-        const start2 = event.isTrusted && (drag?.kickCore || released) ? this.environment.captureSeekStart?.() : null;
+        const start2 = event.isTrusted && (drag?.routeCore || released) ? this.environment.captureSeekStart?.() : null;
         const position = Number.isFinite(video.currentTime) ? video.currentTime : null;
         if (!this.#seek.internalDepth && position !== this.#seek.pending && !this.#restores.pendingSeek(position))
           this.#seek.revision++;
@@ -10941,24 +10942,20 @@
           this.#seek.goal = null;
         if (!start2 || position === null || this.#seek.internalDepth || this.#seek.pending !== null || this.#reload.owner() || this.#restores.pendingSeek(position))
           return;
-        if (drag?.kickCore && this.#seek.drag === drag) {
-          this.#startSeekKick(drag, position, start2);
-        } else if (released && !this.#seek.drag && released.pointer === this.#seek.pointerRevision && released.user === this.#userRevision && released.rate === video.playbackRate && start2.at >= released.window.at && start2.at - released.window.at < 100 && released.drag.video === video && released.drag.player === this.sources.player() && released.drag.lifecycle === this.sources.lifecycleKey() && released.drag.kickCore === safeCall(released.drag.player, "__core") && released.drag.position !== position) {
-          const quiet = released.window.quiet?.() ? start2.quiet : null;
-          const route = released.window.route?.() ? start2.route : null;
-          if (!quiet && !route) return;
-          this.#startSeekKick(released.drag, position, { at: start2.at, quiet, route });
+        if (drag?.routeCore && this.#seek.drag === drag) {
+          this.#startSeekRoute(drag, position, start2);
+        } else if (released && !this.#seek.drag && released.pointer === this.#seek.pointerRevision && released.user === this.#userRevision && released.rate === video.playbackRate && start2.at >= released.window.at && start2.at - released.window.at < 100 && released.drag.video === video && released.drag.player === this.sources.player() && released.drag.lifecycle === this.sources.lifecycleKey() && released.drag.routeCore === safeCall(released.drag.player, "__core") && released.drag.position !== position) {
+          if (!released.window.route()) return;
+          this.#startSeekRoute(released.drag, position, start2);
           if (!released.drag.start) return;
           this.#setGoal(video, position);
-          this.#offerSeekKick(released.drag);
+          this.#offerSeekRoute(released.drag);
         }
       });
       this.#inputs.listen(video, "seeked", (event) => {
         this.#released = null;
-        this.environment.onSeekRelease?.(
-          null,
-          event.isTrusted && !video.seeking ? "landed" : void 0
-        );
+        if (event.isTrusted && !video.seeking) this.environment.onSeekEnd?.();
+        else this.environment.onSeekRelease?.(null);
         this.#seek.pending = null;
         this.#sampleGoal(video, video.currentTime);
         this.#restores.noteLanding();
@@ -11876,44 +11873,6 @@
     }
   };
 
-  // src-v2/adapters/transport/media-activity.ts
-  var MediaActivity = class {
-    static {
-      __name(this, "MediaActivity");
-    }
-    #current = null;
-    begin(generation, epoch) {
-      const value = this.#get(generation, epoch);
-      value.waiting++;
-      value.revision++;
-      let phase = "waiting";
-      return {
-        dispatch() {
-          if (phase !== "waiting") return;
-          value.waiting--;
-          value.sent++;
-          phase = "sent";
-        },
-        finish() {
-          if (phase === "finished") return;
-          value[phase]--;
-          phase = "finished";
-        }
-      };
-    }
-    capture(generation, epoch) {
-      const value = this.#get(generation, epoch);
-      if (value.waiting || value.sent) return null;
-      const revision2 = value.revision;
-      return () => this.#current === value && value.revision === revision2;
-    }
-    #get(generation, epoch) {
-      if (this.#current?.generation !== generation || this.#current.epoch !== epoch)
-        this.#current = { generation, epoch, waiting: 0, sent: 0, revision: 0 };
-      return this.#current;
-    }
-  };
-
   // src-v2/adapters/transport/transport-context.ts
   var hostOf = /* @__PURE__ */ __name((value) => {
     try {
@@ -11983,7 +11942,7 @@
     static {
       __name(this, "TransportContext");
     }
-    mediaActivity = new MediaActivity();
+    #segmentRevision = 0;
     #requestSerial = 0;
     #apiDispatchSerial = 0;
     #stats = {
@@ -12126,6 +12085,13 @@
         status: null
       };
       return request;
+    }
+    get segmentRevision() {
+      return this.#segmentRevision;
+    }
+    noteSegmentSend(generation, epoch) {
+      const state = this.session.get();
+      if (generation === state.generation && epoch === state.epoch) this.#segmentRevision++;
     }
     noteNativeCall(request) {
       if (request && this.#lastMedia?.requestId === request.requestId)
@@ -12312,18 +12278,18 @@
       const wrapped = /* @__PURE__ */ __name(async function(input, init) {
         self.count("enteredFetch");
         let activeRequest = null;
-        const observeResponse = /* @__PURE__ */ __name(async (pending) => {
-          const response = await pending;
+        const observeResponse = /* @__PURE__ */ __name(async (pending2) => {
+          const response2 = await pending2;
           self.count("responseObserved");
-          self.noteResponse(activeRequest, response.status);
-          return response;
+          self.noteResponse(activeRequest, response2.status);
+          return response2;
         }, "observeResponse");
         const native = /* @__PURE__ */ __name((source, originalInit = true) => {
           self.count("nativeCalled");
           self.noteNativeCall(activeRequest);
-          const pending = Reflect.apply(original, this, originalInit ? [source, init] : [source]);
+          const pending2 = Reflect.apply(original, this, originalInit ? [source, init] : [source]);
           if (activeRequest) self.noteDispatch(activeRequest, true);
-          return observeResponse(pending);
+          return observeResponse(pending2);
         }, "native");
         if (self.settings.get().disabled) return await native(input);
         const sourceRequest = new Request(input, init);
@@ -12334,38 +12300,38 @@
         if (endpoint) {
           const generation2 = self.session.get().generation, responseKey = self.nextResponseKey("api-fetch");
           const requestContext = self.apiDispatch(originalUrl);
-          const response = await native(sourceRequest, false);
-          if (self.settings.get().disabled) return response;
-          if (requestContext.auxiliary && !self.routes.isCatalogOnly()) return response;
+          const response2 = await native(sourceRequest, false);
+          if (self.settings.get().disabled) return response2;
+          if (requestContext.auxiliary && !self.routes.isCatalogOnly()) return response2;
           const catalogOnly = /* @__PURE__ */ __name(() => !self.settings.get().disabled && self.routes.isCatalogOnly(), "catalogOnly");
           const blocked = /* @__PURE__ */ __name(() => copyResponseSurface(
             new Response(blockedPlayurlText(), {
               status: 503,
               headers: { "content-type": "application/json; charset=utf-8" }
             }),
-            response
+            response2
           ), "blocked");
           const unreadable = /* @__PURE__ */ __name(() => {
             self.notePlayurl(
               "fetch",
-              response.status,
+              response2.status,
               rejectedPlayurl(
                 self.session.isGeneration(generation2) && !self.settings.get().disabled ? "malformed-payload" : "inactive"
               ),
               endpoint
             );
-            return catalogOnly() ? blocked() : response;
+            return catalogOnly() ? blocked() : response2;
           }, "unreadable");
-          if (response.body === null) return unreadable();
+          if (response2.body === null) return unreadable();
           let text3;
           try {
-            text3 = await response.text();
+            text3 = await response2.text();
           } catch {
             return unreadable();
           }
           return rewritePlayurlBody(
             self,
-            response,
+            response2,
             text3,
             { endpoint, generation: generation2, responseKey, requestContext },
             catalogOnly,
@@ -12379,209 +12345,187 @@
         const requestBytes = range?.length ?? null;
         const mediaRange = range && !sourceRequest.headers.has("If-Range") ? range : null;
         const { generation, epoch } = self.session.get();
-        const activity = self.mediaActivity.begin(generation, epoch);
-        let bodyOwnsActivity = false;
-        try {
-          if (method === "GET") {
-            if (self.measurement.willGateStartup(originalUrl)) {
-              await self.measurement.prepareStartup(originalUrl, sourceRequest.signal, requestBytes);
-            } else self.measurement.noteUnpreflighted("no-safe-startup-candidate");
-          }
-          if (self.settings.get().disabled) return await native(sourceRequest, false);
-          if (!self.session.isGeneration(generation)) {
-            if (self.routes.isCatalogOnly()) {
-              self.blocked(method, originalUrl, "catalog-unavailable");
-              throw new TypeError("BiliCDN blocked stale media request: catalog-unavailable");
-            }
-            const original2 = self.routes.inspectOriginal(originalUrl);
-            if (original2.decision.action === "block" || !original2.url) {
-              self.blocked(method, originalUrl, original2.decision.reason);
-              throw new TypeError(`BiliCDN blocked media request: ${original2.decision.reason}`);
-            }
-            return await native(sourceRequest, false);
-          }
-          const applied = method === "GET" ? self.routes.apply(
-            originalUrl,
-            null,
-            void 0,
-            false,
-            requestBytes,
-            "fetch-consumer",
-            mediaRange
-          ) : self.routes.inspectOriginal(originalUrl);
-          const reason = self.dispatchFailure({
-            generation,
-            applied,
-            targetUrl: applied.url ?? "",
-            managedMedia: true
-          });
-          if (reason || !applied.url) {
-            self.blocked(method, originalUrl, reason ?? "catalog-unavailable");
-            throw new TypeError(`BiliCDN blocked media request: ${reason}`);
-          }
-          const targetInput = applied.url === originalUrl ? sourceRequest : new Request(applied.url, sourceRequest);
-          const outbound = self.routes.isCatalogOnly() ? new Request(targetInput, { redirect: "error" }) : targetInput;
-          const startedAt = self.now();
-          const request = self.request(
-            applied,
-            originalUrl,
-            applied.url,
-            startedAt,
-            method,
-            requestBytes,
-            "fetch-consumer"
-          );
-          activeRequest = request;
-          let startedTick, pending;
-          try {
-            self.routes.requestStarted(request);
-            startedTick = self.tick();
-            if (!self.fixedDispatchCurrent(request, applied)) {
-              self.blocked(method, originalUrl, "host-lock");
-              throw new TypeError("BiliCDN blocked media request: host-lock");
-            }
-            activity.dispatch();
-            pending = native(outbound, false);
-          } catch (error) {
-            self.noteDispatch(request, false);
-            self.observeInBackground(
-              self.observeFetch(request, applied, applied.url, null, startedAt, 0, 0, "abort")
-            );
-            throw error;
-          }
-          let response;
-          try {
-            response = await pending;
-          } catch (error) {
-            const signal = sourceRequest.signal;
-            const aborted = signal?.aborted === true || error instanceof DOMException && error.name === "AbortError";
-            self.observeInBackground(
-              self.observeFetch(
-                request,
-                applied,
-                applied.url,
-                null,
-                startedAt,
-                0,
-                0,
-                aborted ? "abort" : "failure",
-                aborted ? void 0 : "network",
-                self.freezeMeasurement(startedTick, null, "fetch-consumer")
-              )
-            );
-            throw error;
-          }
-          const responseAt = self.now();
-          const responseTick = self.tick();
-          const segment = mediaRangeResponse(self.routes, request, mediaRange);
-          const checkRange = /* @__PURE__ */ __name((delivered = 0) => {
-            if (!segment || segment.reported) return;
-            try {
-              const status = response.status;
-              if (status !== 200 && status !== 206) return;
-              if (response.redirected || !applied.url || !sameUrl(response.url, applied.url)) return;
-              const length = response.headers.get("Content-Length");
-              const interval = status === 206 ? response.headers.get("Content-Range") : null;
-              segment.read(status, length, interval, delivered);
-            } catch {
-            }
-          }, "checkRange");
-          const nativeBody = response.body;
-          checkRange();
-          if (!nativeBody) {
-            self.observeInBackground(
-              self.observeFetch(
-                request,
-                applied,
-                applied.url,
-                response,
-                startedAt,
-                responseAt,
-                0,
-                response.ok ? "success" : "failure",
-                responseFailure(applied.decision.routeType, response.status),
-                self.freezeMeasurement(startedTick, responseTick, "fetch-consumer"),
-                segment?.issue(response.status)
-              )
-            );
-            return response;
-          }
-          const reader = nativeBody.getReader();
-          let bytes = 0, settled = false;
-          const settle = /* @__PURE__ */ __name((outcome, failure) => {
-            if (settled) return;
-            const measurement = self.freezeMeasurement(startedTick, responseTick, "fetch-consumer");
-            settled = true;
-            if (outcome !== "abort") activity.finish();
-            if (outcome === "success") checkRange(bytes);
-            self.observeInBackground(
-              self.observeFetch(
-                request,
-                applied,
-                applied.url ?? originalUrl,
-                response,
-                startedAt,
-                responseAt,
-                bytes,
-                outcome,
-                failure,
-                measurement,
-                segment?.issue(response.status)
-              )
-            );
-          }, "settle");
-          const failBody = /* @__PURE__ */ __name((controller, error) => {
-            if (settled) return;
-            if (sourceRequest.signal.aborted) {
-              settle("abort");
-              activity.finish();
-            } else settle("failure", "body");
-            controller.error(error);
-          }, "failBody");
-          const body = new ReadableStream({
-            start(controller) {
-              self.observeInBackground(
-                reader.closed.then(
-                  () => {
-                    if (!settled) activity.finish();
-                  },
-                  (error) => failBody(controller, error)
-                )
-              );
-            },
-            async pull(controller) {
-              try {
-                const result2 = await reader.read();
-                if (settled) return;
-                if (result2.done) {
-                  settle(
-                    response.ok ? "success" : "failure",
-                    responseFailure(applied.decision.routeType, response.status)
-                  );
-                  controller.close();
-                  return;
-                }
-                bytes += result2.value.byteLength;
-                controller.enqueue(result2.value);
-              } catch (error) {
-                failBody(controller, error);
-              }
-            },
-            async cancel(reason2) {
-              try {
-                settle("abort");
-                await reader.cancel(reason2);
-              } finally {
-                activity.finish();
-              }
-            }
-          });
-          const result = rebuildResponse(response, body);
-          bodyOwnsActivity = true;
-          return result;
-        } finally {
-          if (!bodyOwnsActivity) activity.finish();
+        if (method === "GET") {
+          if (self.measurement.willGateStartup(originalUrl)) {
+            await self.measurement.prepareStartup(originalUrl, sourceRequest.signal, requestBytes);
+          } else self.measurement.noteUnpreflighted("no-safe-startup-candidate");
         }
+        if (self.settings.get().disabled) return await native(sourceRequest, false);
+        if (!self.session.isGeneration(generation)) {
+          if (self.routes.isCatalogOnly()) {
+            self.blocked(method, originalUrl, "catalog-unavailable");
+            throw new TypeError("BiliCDN blocked stale media request: catalog-unavailable");
+          }
+          const original2 = self.routes.inspectOriginal(originalUrl);
+          if (original2.decision.action === "block" || !original2.url) {
+            self.blocked(method, originalUrl, original2.decision.reason);
+            throw new TypeError(`BiliCDN blocked media request: ${original2.decision.reason}`);
+          }
+          return await native(sourceRequest, false);
+        }
+        const applied = method === "GET" ? self.routes.apply(
+          originalUrl,
+          null,
+          void 0,
+          false,
+          requestBytes,
+          "fetch-consumer",
+          mediaRange
+        ) : self.routes.inspectOriginal(originalUrl);
+        const reason = self.dispatchFailure({
+          generation,
+          applied,
+          targetUrl: applied.url ?? "",
+          managedMedia: true
+        });
+        if (reason || !applied.url) {
+          self.blocked(method, originalUrl, reason ?? "catalog-unavailable");
+          throw new TypeError(`BiliCDN blocked media request: ${reason}`);
+        }
+        const targetInput = applied.url === originalUrl ? sourceRequest : new Request(applied.url, sourceRequest);
+        const outbound = self.routes.isCatalogOnly() ? new Request(targetInput, { redirect: "error" }) : targetInput;
+        const startedAt = self.now();
+        const request = self.request(
+          applied,
+          originalUrl,
+          applied.url,
+          startedAt,
+          method,
+          requestBytes,
+          "fetch-consumer"
+        );
+        activeRequest = request;
+        let startedTick, pending;
+        try {
+          self.routes.requestStarted(request);
+          startedTick = self.tick();
+          if (!self.fixedDispatchCurrent(request, applied)) {
+            self.blocked(method, originalUrl, "host-lock");
+            throw new TypeError("BiliCDN blocked media request: host-lock");
+          }
+          self.noteSegmentSend(generation, epoch);
+          pending = native(outbound, false);
+        } catch (error) {
+          self.noteDispatch(request, false);
+          self.observeInBackground(
+            self.observeFetch(request, applied, applied.url, null, startedAt, 0, 0, "abort")
+          );
+          throw error;
+        }
+        let response;
+        try {
+          response = await pending;
+        } catch (error) {
+          const signal = sourceRequest.signal;
+          const aborted = signal?.aborted === true || error instanceof DOMException && error.name === "AbortError";
+          self.observeInBackground(
+            self.observeFetch(
+              request,
+              applied,
+              applied.url,
+              null,
+              startedAt,
+              0,
+              0,
+              aborted ? "abort" : "failure",
+              aborted ? void 0 : "network",
+              self.freezeMeasurement(startedTick, null, "fetch-consumer")
+            )
+          );
+          throw error;
+        }
+        const responseAt = self.now();
+        const responseTick = self.tick();
+        const segment = mediaRangeResponse(self.routes, request, mediaRange);
+        const checkRange = /* @__PURE__ */ __name((delivered = 0) => {
+          if (!segment || segment.reported) return;
+          try {
+            const status = response.status;
+            if (status !== 200 && status !== 206) return;
+            if (response.redirected || !applied.url || !sameUrl(response.url, applied.url)) return;
+            const length = response.headers.get("Content-Length");
+            const interval = status === 206 ? response.headers.get("Content-Range") : null;
+            segment.read(status, length, interval, delivered);
+          } catch {
+          }
+        }, "checkRange");
+        const nativeBody = response.body;
+        checkRange();
+        if (!nativeBody) {
+          self.observeInBackground(
+            self.observeFetch(
+              request,
+              applied,
+              applied.url,
+              response,
+              startedAt,
+              responseAt,
+              0,
+              response.ok ? "success" : "failure",
+              responseFailure(applied.decision.routeType, response.status),
+              self.freezeMeasurement(startedTick, responseTick, "fetch-consumer"),
+              segment?.issue(response.status)
+            )
+          );
+          return response;
+        }
+        const reader = nativeBody.getReader();
+        let bytes = 0, settled = false;
+        const settle = /* @__PURE__ */ __name((outcome, failure) => {
+          if (settled) return;
+          const measurement = self.freezeMeasurement(startedTick, responseTick, "fetch-consumer");
+          settled = true;
+          if (outcome === "success") checkRange(bytes);
+          self.observeInBackground(
+            self.observeFetch(
+              request,
+              applied,
+              applied.url ?? originalUrl,
+              response,
+              startedAt,
+              responseAt,
+              bytes,
+              outcome,
+              failure,
+              measurement,
+              segment?.issue(response.status)
+            )
+          );
+        }, "settle");
+        const failBody = /* @__PURE__ */ __name((controller, error) => {
+          if (settled) return;
+          if (sourceRequest.signal.aborted) settle("abort");
+          else settle("failure", "body");
+          controller.error(error);
+        }, "failBody");
+        const body = new ReadableStream({
+          start(controller) {
+            self.observeInBackground(reader.closed.catch((error) => failBody(controller, error)));
+          },
+          async pull(controller) {
+            try {
+              const result = await reader.read();
+              if (settled) return;
+              if (result.done) {
+                settle(
+                  response.ok ? "success" : "failure",
+                  responseFailure(applied.decision.routeType, response.status)
+                );
+                controller.close();
+                return;
+              }
+              bytes += result.value.byteLength;
+              controller.enqueue(result.value);
+            } catch (error) {
+              failBody(controller, error);
+            }
+          },
+          async cancel(reason2) {
+            settle("abort");
+            await reader.cancel(reason2);
+          }
+        });
+        return rebuildResponse(response, body);
       }, "wrapped");
       try {
         unsafeWindow.fetch = wrapped;
@@ -12846,7 +12790,7 @@
       })();
       if (!current() || meta.settled) return;
       meta.settled = true;
-      meta.cleanup(event);
+      meta.cleanup();
       if (meta.responseAt > 0 || status > 0) {
         self.count("responseObserved");
         self.noteResponse(meta.request, Number(status) || 0);
@@ -13475,9 +13419,7 @@
           throw new DOMException("send invalid state", "InvalidStateError");
         meta.phase = "waiting";
         const mediaGet = meta.async && !meta.playurl && meta.method === "GET" && self.routes.recognizesMedia(meta.originalUrl);
-        const current = !meta.playurl && (mediaGet || meta.applied || meta.managedBilibili) ? self.session.get() : null;
-        const activity = current && current.generation === meta.generation && current.epoch === meta.epoch && waiting(this, meta) ? self.mediaActivity.begin(current.generation, current.epoch) : null;
-        if (activity) meta.cleanup = activity.finish;
+        const mediaSend = !meta.playurl && (mediaGet || meta.applied || meta.managedBilibili);
         const range = closedByteRange(
           meta.headers.filter(([key]) => key.toLowerCase() === "range").map(([, value]) => value).join(",")
         );
@@ -13602,14 +13544,7 @@
             meta.onRangeHeaders = noteRangeHeaders;
           originalAdd.call(this, "timeout", timeout, true);
           originalAdd.call(this, "abort", abort2);
-          meta.cleanup = (terminal) => {
-            if (activity) {
-              try {
-                if (!terminal || terminal.isTrusted || nativeReadyState.call(this) === 4)
-                  activity.finish();
-              } catch {
-              }
-            }
+          meta.cleanup = () => {
             delete meta.onTimeout;
             delete meta.onRangeHeaders;
             retry.cleanup(this, meta);
@@ -13635,7 +13570,7 @@
           self.count("nativeCalled");
           self.noteNativeCall(meta.request);
           meta.phase = "sent";
-          activity?.dispatch();
+          if (mediaSend) self.noteSegmentSend(meta.generation, meta.epoch);
           if (meta.playurl)
             meta.requestContext = self.apiDispatch(meta.originalUrl, meta.requestContext);
           try {
@@ -13676,7 +13611,6 @@
           try {
             dispatch();
           } finally {
-            if (!nativeAccepted) activity?.finish();
             if (meta.request && !nativeAccepted) self.noteDispatch(meta.request, false);
           }
         }, "perform");
@@ -13906,24 +13840,21 @@
       this.#hookState = "installed";
       this.#hookReason = "fetch-and-xhr-verified";
     }
-    captureSeekQuiet() {
-      return this.#captureSeek(true);
+    captureSegmentWindow() {
+      const revision2 = this.#context.segmentRevision;
+      const current = this.captureSeekOwnership();
+      return current ? () => current() && this.#context.segmentRevision === revision2 : null;
     }
     captureSeekOwnership() {
-      return this.#captureSeek(false);
-    }
-    #captureSeek(requireQuiet) {
       const fetch = this.#fetch, xhr = this.#xhr;
       if (!fetch || !xhr) return null;
       const { generation, epoch } = this.#context.session.get();
-      const quiet = requireQuiet ? this.#context.mediaActivity.capture(generation, epoch) : () => true;
-      if (!quiet) return null;
       const current = /* @__PURE__ */ __name(() => {
         try {
           if (!fetch.isInstalled() || !xhr.isInstalled() || this.#context.settings.get().disabled)
             return false;
           const state = this.#context.session.get();
-          return !state.disabled && state.generation === generation && state.epoch === epoch && fetch === this.#fetch && xhr === this.#xhr && quiet();
+          return !state.disabled && state.generation === generation && state.epoch === epoch && fetch === this.#fetch && xhr === this.#xhr;
         } catch {
           return false;
         }
@@ -15445,7 +15376,9 @@ ${label}備用路線：${row.plannedHost}｜${stage}` + (row.responseHost ? `｜
     const player = new PlayerAdapter(playurl, {
       scheduler,
       now,
-      onSeekRelease: /* @__PURE__ */ __name((intent, reason) => recovery.offerSeekKick(intent, reason), "onSeekRelease"),
+      onSeeking: /* @__PURE__ */ __name((wake) => recovery.onSeeking(wake), "onSeeking"),
+      onSeekEnd: /* @__PURE__ */ __name(() => recovery.cancelSeekWake(), "onSeekEnd"),
+      onSeekRelease: /* @__PURE__ */ __name((intent) => recovery.offerSeekRoute(intent), "onSeekRelease"),
       captureSeekStart: /* @__PURE__ */ __name(() => recovery.captureSeekStart(), "captureSeekStart"),
       isActuallyVisible: /* @__PURE__ */ __name(() => visibility.isActuallyVisible(), "isActuallyVisible"),
       subscribeControlLoss: /* @__PURE__ */ __name((listener) => visibility.subscribeControlLoss(listener), "subscribeControlLoss")
@@ -15469,11 +15402,11 @@ ${label}備用路線：${row.plannedHost}｜${stage}` + (row.responseHost ? `｜
           return owns ? () => owns() && revision2 === evidence.networkRevision : null;
         }, "captureRoute"),
         onSeekRoute: /* @__PURE__ */ __name((intent) => routes.offerSeekRoute(intent), "onSeekRoute"),
-        captureQuiet: /* @__PURE__ */ __name(() => {
+        captureSegmentWindow: /* @__PURE__ */ __name(() => {
           const revision2 = evidence.networkRevision;
-          const quiet = transport.captureSeekQuiet();
-          return quiet ? () => quiet() && revision2 === evidence.networkRevision : null;
-        }, "captureQuiet")
+          const noSegment = transport.captureSegmentWindow();
+          return noSegment ? () => noSegment() && revision2 === evidence.networkRevision : null;
+        }, "captureSegmentWindow")
       }
     );
     const nativeFetch = unsafeWindow.fetch.bind(unsafeWindow);

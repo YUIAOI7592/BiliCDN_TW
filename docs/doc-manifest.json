@@ -2971,7 +2971,7 @@
         "verification"
       ],
       "versions": [
-        "v2.4.4"
+        "v2.4.5"
       ],
       "date": "2026-12-25",
       "requiredAnchors": [
@@ -4673,7 +4673,7 @@
       "requiredAnchors": []
     },
     {
-      "path": "Release/v2.4.4/CHANGELOG_v2.4.4.md",
+      "path": "archive/retired/releases/Release/v2.4.4/CHANGELOG_v2.4.4.md",
       "kind": "immutable",
       "topics": [
         "history"
@@ -4685,13 +4685,37 @@
       "requiredAnchors": []
     },
     {
-      "path": "Release/v2.4.4/TEST_REPORT_v2.4.4.md",
+      "path": "archive/retired/releases/Release/v2.4.4/TEST_REPORT_v2.4.4.md",
       "kind": "immutable",
       "topics": [
         "history"
       ],
       "versions": [
         "v2.4.4"
+      ],
+      "date": "2026-12-25",
+      "requiredAnchors": []
+    },
+    {
+      "path": "Release/v2.4.5/CHANGELOG_v2.4.5.md",
+      "kind": "immutable",
+      "topics": [
+        "history"
+      ],
+      "versions": [
+        "v2.4.5"
+      ],
+      "date": "2026-12-25",
+      "requiredAnchors": []
+    },
+    {
+      "path": "Release/v2.4.5/TEST_REPORT_v2.4.5.md",
+      "kind": "immutable",
+      "topics": [
+        "history"
+      ],
+      "versions": [
+        "v2.4.5"
       ],
       "date": "2026-12-25",
       "requiredAnchors": []
@@ -9746,38 +9770,73 @@
       "mode": "exact"
     },
     {
-      "path": "Release/v2.4.4/BUILD_MANIFEST_v2.4.4.json",
+      "path": "archive/retired/releases/Release/v2.4.4/BUILD_MANIFEST_v2.4.4.json",
       "encoding": "raw",
       "bytes": 15478,
       "sha256": "abe5f9dc87a1808a3b0e70593a9681297ec9e72b567339c37b6650ff28ba6fb6",
       "mode": "exact"
     },
     {
-      "path": "Release/v2.4.4/BiliCDN_TW.user.js",
+      "path": "archive/retired/releases/Release/v2.4.4/BiliCDN_TW.user.js",
       "encoding": "raw",
       "bytes": 718468,
       "sha256": "0e1638be2fb92d57e0b8e72de4a8a0a77b9f228a910099c6326956d33f7b01c0",
       "mode": "exact"
     },
     {
-      "path": "Release/v2.4.4/CHANGELOG_v2.4.4.md",
+      "path": "archive/retired/releases/Release/v2.4.4/CHANGELOG_v2.4.4.md",
       "encoding": "raw",
       "bytes": 88898,
       "sha256": "89746c82eac10d0cd6bf3d133baf4db3bfd7738318295ddc1c3bd4374486a5a4",
       "mode": "exact"
     },
     {
-      "path": "Release/v2.4.4/SHA256SUMS_v2.4.4.txt",
+      "path": "archive/retired/releases/Release/v2.4.4/SHA256SUMS_v2.4.4.txt",
       "encoding": "raw",
       "bytes": 412,
       "sha256": "2194a20d6e73755c2dbb119b4b6de59189d313836be1401ba6b2d6abd4aec8ba",
       "mode": "exact"
     },
     {
-      "path": "Release/v2.4.4/TEST_REPORT_v2.4.4.md",
+      "path": "archive/retired/releases/Release/v2.4.4/TEST_REPORT_v2.4.4.md",
       "encoding": "raw",
       "bytes": 25406,
       "sha256": "7e1110c18ac98cb365a25b2a211cb20757f0e6b41e00f9f2aeebaeadf40300dc",
+      "mode": "exact"
+    },
+    {
+      "path": "Release/v2.4.5/BUILD_MANIFEST_v2.4.5.json",
+      "encoding": "raw",
+      "bytes": 15359,
+      "sha256": "6c358240b535ef2a7843b7969d35abf72f093dda66175c49ed9052c9999ca424",
+      "mode": "exact"
+    },
+    {
+      "path": "Release/v2.4.5/BiliCDN_TW.user.js",
+      "encoding": "raw",
+      "bytes": 715736,
+      "sha256": "c2731b52fc94fe67bad0e54cad1455cd4f6c8d611734cd517193226857686601",
+      "mode": "exact"
+    },
+    {
+      "path": "Release/v2.4.5/CHANGELOG_v2.4.5.md",
+      "encoding": "raw",
+      "bytes": 89526,
+      "sha256": "ebffac59f9af5336743469bea49f4d58f01cfec060eb61582b06f1cbf80ec30a",
+      "mode": "exact"
+    },
+    {
+      "path": "Release/v2.4.5/SHA256SUMS_v2.4.5.txt",
+      "encoding": "raw",
+      "bytes": 412,
+      "sha256": "def826a7fad011580899c9b4545c8ac47ccf2a7f6d225743e15f5306214b4eb9",
+      "mode": "exact"
+    },
+    {
+      "path": "Release/v2.4.5/TEST_REPORT_v2.4.5.md",
+      "encoding": "raw",
+      "bytes": 22009,
+      "sha256": "202e53b38d1015befdc4581ba45e57641d119c89b8d7238c4bf9b91d35b73e52",
       "mode": "exact"
     }
   ],

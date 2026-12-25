@@ -56,7 +56,9 @@ export const start = (): void => {
   const player: PlayerAdapter = new PlayerAdapter(playurl, {
     scheduler,
     now,
-    onSeekRelease: (intent, reason) => recovery.offerSeekKick(intent, reason),
+    onSeeking: (wake) => recovery.onSeeking(wake),
+    onSeekEnd: () => recovery.cancelSeekWake(),
+    onSeekRelease: (intent) => recovery.offerSeekRoute(intent),
     captureSeekStart: () => recovery.captureSeekStart(),
     isActuallyVisible: () => visibility.isActuallyVisible(),
     subscribeControlLoss: (listener) => visibility.subscribeControlLoss(listener),
@@ -83,10 +85,10 @@ export const start = (): void => {
         return owns ? () => owns() && revision === evidence.networkRevision : null
       },
       onSeekRoute: (intent) => routes.offerSeekRoute(intent),
-      captureQuiet: () => {
+      captureSegmentWindow: () => {
         const revision = evidence.networkRevision
-        const quiet = transport.captureSeekQuiet()
-        return quiet ? () => quiet() && revision === evidence.networkRevision : null
+        const noSegment = transport.captureSegmentWindow()
+        return noSegment ? () => noSegment() && revision === evidence.networkRevision : null
       },
     },
   )

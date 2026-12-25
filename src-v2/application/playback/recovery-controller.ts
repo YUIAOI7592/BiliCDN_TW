@@ -13,8 +13,9 @@ import {
   type StallRecoveryIntent,
   type RecoverySnapshot,
   type RecoverySource,
-  type SeekKickIntent,
-  type SeekKickWindow,
+  type SeekWake,
+  type SeekRouteOffer,
+  type SeekRouteWindow,
   type SeekKickEnvironment,
   type SeekRouteIntent,
 } from './recovery-contracts.ts'
@@ -64,6 +65,7 @@ interface RestoreProgressObservation {
 
 export class RecoveryController implements RecoveryPort {
   #kick: { cancel?: () => void } | null = null
+  #routeRevision = 0
   #seekRoute: SeekRouteIntent | null = null
   #pauseAt = 0
   #hadHealthy = false
@@ -96,117 +98,116 @@ export class RecoveryController implements RecoveryPort {
     private readonly seek?: SeekKickEnvironment,
   ) {}
 
-  #cancelWake(): void {
+  cancelSeekWake(): void {
     const pending = this.#kick
     this.#kick = null
     pending?.cancel?.()
   }
 
   cancelSeekKick(): void {
-    this.#cancelWake()
+    this.cancelSeekWake()
+    this.#cancelRoute()
+  }
+
+  #cancelRoute(): void {
+    this.#routeRevision++
     if (this.#seekRoute) {
       this.#seekRoute = null
       this.seek?.onSeekRoute?.(null)
     }
   }
 
-  captureSeekStart(): SeekKickWindow | null {
+  // SeekKick (v1.5.1) starts on native seeking, independently of a drag or route offer.
+  onSeeking(wake: SeekWake): void {
+    this.cancelSeekWake()
+    const seek = this.seek
+    if (!seek) return
+    const owner: { cancel?: () => void } = {}
+    this.#kick = owner
+    try {
+      const noSegment = seek.captureSegmentWindow()
+      if (!noSegment || this.#kick !== owner) return
+      const permit = () => this.#kick === owner && noSegment() && this.#kick === owner
+      owner.cancel = seek.scheduler.timeout(() => {
+        try {
+          if (permit()) wake(permit)
+        } catch {
+          // A detached video or a failed dispatch leaves normal seeking to the site.
+        } finally {
+          if (this.#kick === owner) this.#kick = null
+        }
+      }, 100)
+      if (this.#kick !== owner) owner.cancel()
+    } catch {
+      // The transport or scheduler may have been disposed.
+    } finally {
+      if (this.#kick === owner && !owner.cancel) this.#kick = null
+    }
+  }
+
+  captureSeekStart(): SeekRouteWindow | null {
     const seek = this.seek
     if (!seek || this.#token) return null
     try {
       const at = seek.monotonicNow()
-      const quiet = seek.captureQuiet()
       const route = seek.onSeekRoute ? (seek.captureRoute?.() ?? null) : null
       if (
         at === null ||
         !Number.isFinite(at) ||
         at < 0 ||
-        (!quiet && !route) ||
+        !route ||
         !this.isActive() ||
         this.networkProtected() ||
         this.#token
       )
         return null
-      return { at, quiet, route }
+      return { at, route }
     } catch {
       return null
     }
   }
 
-  offerSeekKick(intent: SeekKickIntent | null, reason?: 'landed'): void {
-    // A genuine landing closes the wake window. A verified body may still be saving.
-    if (reason === 'landed') return this.#cancelWake()
-    this.cancelSeekKick()
+  offerSeekRoute(intent: SeekRouteOffer | null): void {
+    this.#cancelRoute()
     const seek = this.seek
-    if (!intent || !seek || this.#token) return
-    const owner: { cancel?: () => void } = {}
-    this.#kick = owner
+    if (!intent || !seek?.onSeekRoute || this.#token) return
+    const revision = this.#routeRevision
     try {
-      const { at: start, quiet, route } = intent.window
+      const { at, route } = intent.window
       const eligible = this.captureEligibility()
       const allowed = () =>
         !this.#token && this.isActive() && !this.networkProtected() && eligible() && !this.#token
-      const delay = () => {
-        const now = seek.monotonicNow()
-        return now !== null && Number.isFinite(now) && now >= start && now - start < 100
-          ? Math.ceil(100 - (now - start))
-          : null
-      }
-      if (this.#kick !== owner || !allowed()) return
-      const wakeable = quiet?.() === true
-      const routable = route?.() === true
-      // Read the target once for both decisions. A failed observation is final.
-      if ((!wakeable && !routable) || this.#kick !== owner || !intent.current()) return
-      if (routable && route && seek.onSeekRoute && allowed() && route()) {
-        // The first request itself invalidates quiet(). Its route must instead
-        // remain bound to the same pending seek, connection and playback policy.
-        if (delay() !== null && this.#kick === owner) {
-          const valid = () =>
-            this.#seekRoute === offer && allowed() && route() && this.#seekRoute === offer
-          const check = (read: () => boolean) => () => {
-            try {
-              return valid() && read() && valid()
-            } catch {
-              return false
-            }
-          }
-          const offer: SeekRouteIntent = {
-            rate: intent.rate,
-            current: check(intent.current),
-            owned: check(intent.owned ?? intent.current),
-          }
-          this.#seekRoute = offer
-          seek.onSeekRoute(offer)
-        }
-      }
-      if (!wakeable || !quiet) return
-      const active = () =>
-        this.#kick === owner && allowed() && quiet() && this.#kick === owner && !this.#token
-      if (!active()) return
-      const check = (): void => {
+      if (!allowed() || !route() || !intent.current() || !allowed() || !route()) return
+      const now = seek.monotonicNow()
+      if (
+        now === null ||
+        !Number.isFinite(now) ||
+        now < at ||
+        now - at >= 100 ||
+        this.#routeRevision !== revision
+      )
+        return
+      const valid = () =>
+        this.#seekRoute === offer && allowed() && route() && this.#seekRoute === offer
+      const check = (read: () => boolean) => () => {
         try {
-          // v1.5.1 uses observed segment activity after seeking, not a private SDK queue.
-          const permit = () => {
-            const now = seek.monotonicNow()
-            return now !== null && now - start >= 100 && now - start < 200 && active()
-          }
-          if (permit() && intent.current()) intent.wake(permit)
+          return valid() && read() && valid()
         } catch {
-          // No fallback action on unknown ownership or an unavailable SDK.
-        } finally {
-          if (this.#kick === owner) this.#kick = null
+          return false
         }
       }
-      const remaining = delay()
-      if (remaining === null) return
-      owner.cancel = seek.scheduler.timeout(check, remaining)
-      if (this.#kick !== owner) owner.cancel()
+      const offer: SeekRouteIntent = {
+        rate: intent.rate,
+        current: check(intent.current),
+        owned: check(intent.owned ?? intent.current),
+      }
+      this.#seekRoute = offer
+      seek.onSeekRoute(offer)
     } catch {
-      // The site owns normal seeking when a precondition cannot be read.
-    } finally {
-      if (this.#kick === owner && !owner.cancel) this.#kick = null
+      // Keep the ordinary route if the drag can no longer be verified.
     }
   }
+
   snapshot(): RecoverySnapshot {
     const restoration = this.#restoration()
     const token = this.#token
