@@ -1,6 +1,6 @@
 import { RetryEvidence } from './retry-evidence.ts'
 import { type SeekRouteIntent } from '../playback/recovery-contracts.ts'
-import { seekRouteCompletion } from '../../domain/seek-route.ts'
+import { missingBackupTransfers, seekRouteCompletion } from '../../domain/seek-route.ts'
 import type { BufferSupply } from '../../domain/dynamic-buffer.ts'
 import { ConnectionRecovery } from './connection-recovery.ts'
 import {
@@ -70,11 +70,13 @@ import {
   type DecisionId,
   type MediaKind,
   type RepresentationId,
+  type SignedRouteHandle,
 } from '../../domain/model.ts'
 import {
   type CatalogCandidate,
   type NativeCandidate,
   type RouteDecision,
+  type RouteCandidate,
   type RouteIdentity,
   type RouteRankingEntry,
 } from '../../domain/route-model.ts'
@@ -128,7 +130,13 @@ import {
 } from './transport-result.ts'
 import { type RuntimeIdPort } from '../../platform/runtime-id-port.ts'
 
+interface RequestRanges {
+  readonly mediaRange?: ClosedByteRange | null
+  readonly mpdRevision?: number
+}
+
 interface SeekTrial {
+  readonly mpdSource?: SignedRouteHandle
   readonly decision: Exclude<RouteDecision, { action: 'block' }>
   readonly revision: number
   request?: RequestContext
@@ -136,7 +144,10 @@ interface SeekTrial {
 }
 
 interface SeekOpportunity {
-  readonly intent: SeekRouteIntent
+  /** Absent only for a website-selected MPD backup. It can never commit a route. */
+  readonly intent: SeekRouteIntent | null
+  readonly mpdRevision: number | null
+  readonly backupRemaining?: number
   readonly origin: RequestContext
   readonly previous: RouteDecision
   readonly identity: RouteIdentity
@@ -216,6 +227,12 @@ export class RouteCoordinator implements RouteCoordinatorPort {
   #acceptedVideo: RequestContext | undefined
   #moves = new Map<DecisionId, CapacityProposal>()
   #seek: SeekOpportunity | null = null
+  #backupBudget: {
+    identity: RouteIdentity
+    host: string
+    basis: TimingBasis
+    remaining: number
+  } | null = null
 
   #resetCapacity(): void {
     this.#seek = null
@@ -242,6 +259,7 @@ export class RouteCoordinator implements RouteCoordinatorPort {
 
   networkChanged(): void {
     this.#seek = null
+    this.#backupBudget = null
     this.#networkWork = new WeakSet()
     this.#challengeProposals = new WeakMap()
     this.#slow.networkChanged()
@@ -257,6 +275,7 @@ export class RouteCoordinator implements RouteCoordinatorPort {
 
   resetEpoch(): void {
     this.#connection.reset(true)
+    this.#backupBudget = null
     this.#resetCapacity()
     this.#mediaRanges.audio.reset()
     this.#mediaRanges.video.reset()
@@ -290,6 +309,7 @@ export class RouteCoordinator implements RouteCoordinatorPort {
   }
   invalidateForUserSetting(): void {
     this.#connection.reset(false)
+    this.#backupBudget = null
     this.#resetCapacity()
     this.#mediaRanges.audio.reset()
     this.#mediaRanges.video.reset()
@@ -319,7 +339,7 @@ export class RouteCoordinator implements RouteCoordinatorPort {
   fixedDispatchCurrent(request: RequestContext, applied: AppliedRouteDecision): boolean {
     const { context, decision } = applied
     if (!this.#decisionAllowed(decision, context, request.kind)) return false
-    if (decision.reason === 'seek-trial') {
+    if (decision.reason === 'seek-trial' || decision.reason === 'mpd-backup') {
       const seek = this.#seek
       const owner = this.#ownership.owner(request)
       return (
@@ -628,11 +648,19 @@ export class RouteCoordinator implements RouteCoordinatorPort {
         if (stamped.selectionRevision !== seek.origin.selectionRevision) this.#seek = null
         else if (
           !seek.trial?.request &&
-          stamped.mediaRangeEligible &&
+          (stamped.mediaRangeEligible || stamped.mpdRange) &&
           (stamped.expectedBytes ?? 0) >= MIN_THROUGHPUT_BYTES
         ) {
-          if (seek.trial?.decision.id === stamped.decisionId) seek.trial.request = stamped
-          else this.#seek = null
+          if (seek.trial?.decision.id === stamped.decisionId) {
+            seek.trial.request = stamped
+            if (!seek.intent && stamped.timingBasis)
+              this.#backupBudget = {
+                identity: seek.identity,
+                host: stamped.targetHost,
+                basis: stamped.timingBasis,
+                remaining: 0,
+              }
+          } else this.#seek = null
         }
       }
       // Reserve the target only during native dispatch. A synchronous rejection rolls it back.
@@ -760,6 +788,7 @@ export class RouteCoordinator implements RouteCoordinatorPort {
             owned.routeRevision === this.#planRevisions.get(request.representation!))))
     return (
       currentOwner &&
+      !request.mpdRange?.temporary &&
       this.#sameNetwork(owned ?? request) &&
       !this.networkProtected('video') &&
       !settings.disabled &&
@@ -981,7 +1010,7 @@ export class RouteCoordinator implements RouteCoordinatorPort {
 
   observePlaybackRate(rate: number): void {
     const next = Number.isFinite(rate) && rate > 0 ? rate : 2
-    if (this.#seek && this.#seek.intent.rate !== next) this.#seek = null
+    if (this.#seek && (this.#seek.intent?.rate ?? this.#effectiveRate) !== next) this.#seek = null
     if (next !== this.#effectiveRate) {
       this.#resetSupply()
       this.#slow.invalidate()
@@ -1665,15 +1694,31 @@ export class RouteCoordinator implements RouteCoordinatorPort {
         streamKey: null,
         sourceHost: null,
       }
-    const eligible =
+    let eligible: RequestRanges = {}
+    if (
       mediaRange &&
       mediaRange.length === requestBytes &&
       (timingBasis === 'xhr-terminal' || timingBasis === 'fetch-consumer') &&
       Number.isSafeInteger(requestBytes) &&
       requestBytes! > 0 &&
-      this.#isTrustedMediaResource(parsed, startupContext)
-        ? mediaRange
-        : null
+      Number.isSafeInteger(mediaRange.start) &&
+      Number.isSafeInteger(mediaRange.end) &&
+      mediaRange.start >= 0 &&
+      mediaRange.end - mediaRange.start + 1 === requestBytes
+    ) {
+      if (this.#isTrustedMediaResource(parsed, startupContext)) eligible = { mediaRange }
+      else if (
+        startupContext?.kind === 'video' &&
+        parsed.kind === 'normal' &&
+        parsed.replaceable &&
+        !this.settings.get().disabled &&
+        !this.session.get().disabled &&
+        this.vault.mpdEntry(startupContext, parsed.url.href)
+      ) {
+        const mpdRevision = this.vault.mpdRevision(startupContext)
+        if (mpdRevision) eligible = { mpdRevision }
+      }
+    }
     if (this.isCatalogOnly() && (trustedPlayurl || this.isBilibiliMedia(url))) {
       return this.#applyCatalogOnly(
         url,
@@ -1755,13 +1800,33 @@ export class RouteCoordinator implements RouteCoordinatorPort {
     )
   }
 
-  #mediaRangeResult(result: AppliedRouteDecision, eligible: boolean): AppliedRouteDecision {
-    if (!eligible || !result.url || !result.context || result.decision.action === 'block')
+  #mediaRangeResult(
+    result: AppliedRouteDecision,
+    eligible: boolean,
+    mpdRevision?: number,
+  ): AppliedRouteDecision {
+    if (
+      (!eligible && !mpdRevision) ||
+      !result.url ||
+      !result.context ||
+      result.decision.action === 'block'
+    )
       return result
     const target = parseMediaUrl(result.url)
-    return target &&
-      target.host === result.decision.host &&
-      this.#isTrustedMediaResource(target, result.context)
+    if (!target || target.host !== result.decision.host || target.kind !== 'normal') return result
+    if (
+      mpdRevision &&
+      result.attributionSource === 'exact' &&
+      this.vault.mpdRevision(result.context) === mpdRevision &&
+      (result.decision.routeType === 'catalog-generated'
+        ? isCatalogHost(target.host)
+        : this.vault.mpdEntry(result.context, target.url.href))
+    ) {
+      const temporary =
+        result.decision.reason === 'seek-trial' || result.decision.reason === 'mpd-backup'
+      return { ...result, mpdRange: Object.freeze({ revision: mpdRevision, temporary }) }
+    }
+    return eligible && this.#isTrustedMediaResource(target, result.context)
       ? { ...result, mediaRangeEligible: true }
       : result
   }
@@ -1813,7 +1878,7 @@ export class RouteCoordinator implements RouteCoordinatorPort {
     demand?: PlaybackDemand,
     requestBytes: number | null = null,
     timingBasis?: TimingBasis,
-    mediaRange: ClosedByteRange | null = null,
+    ranges: RequestRanges = {},
   ): AppliedRouteDecision {
     const match = this.vault.match(url)
     const context = match.status === 'matched' ? match.context : null
@@ -1880,7 +1945,7 @@ export class RouteCoordinator implements RouteCoordinatorPort {
         decision,
         requestBytes,
         timingBasis,
-        { mediaRange },
+        ranges,
       )
     }
     if (
@@ -1898,7 +1963,7 @@ export class RouteCoordinator implements RouteCoordinatorPort {
           undefined,
           requestBytes,
           timingBasis,
-          { mediaRange },
+          ranges,
         )
       else if (!this.settings.get().fixedHost && !this.#hardRestriction(parsed.host, kind)) {
         decision = this.#pass('unattributed-original-no-preflight', parsed.host, kind ?? 'video')
@@ -1936,7 +2001,7 @@ export class RouteCoordinator implements RouteCoordinatorPort {
       match,
       outputRole,
     )
-    return this.#mediaRangeResult(result, !!mediaRange)
+    return this.#mediaRangeResult(result, !!ranges.mediaRange, ranges.mpdRevision)
   }
 
   #applyHostLocked(
@@ -1983,7 +2048,7 @@ export class RouteCoordinator implements RouteCoordinatorPort {
     demand?: PlaybackDemand,
     requestBytes: number | null = null,
     timingBasis?: TimingBasis,
-    mediaRange: ClosedByteRange | null = null,
+    ranges: RequestRanges = {},
   ): AppliedRouteDecision {
     const match = this.vault.match(url),
       context = match.status === 'matched' ? match.context : null
@@ -2061,7 +2126,7 @@ export class RouteCoordinator implements RouteCoordinatorPort {
         decision!,
         requestBytes,
         timingBasis,
-        { mediaRange },
+        ranges,
       )
     if (!allowed(decision)) {
       decision = context
@@ -2074,7 +2139,7 @@ export class RouteCoordinator implements RouteCoordinatorPort {
             undefined,
             requestBytes,
             timingBasis,
-            { mediaRange },
+            ranges,
           )
         : this.#catalogOnly(playbackDemand, parsed.host, kind, url)
     }
@@ -2095,7 +2160,7 @@ export class RouteCoordinator implements RouteCoordinatorPort {
     this.#saveAppliedPlan(decision, context, streamKey)
     if (context) this.vault.registerAlias(context.representation, target)
     const result = appliedRoute(decision, target, context, streamKey, sourceHost, match, outputRole)
-    return this.#mediaRangeResult(result, !!mediaRange)
+    return this.#mediaRangeResult(result, !!ranges.mediaRange, ranges.mpdRevision)
   }
 
   previewCatalogOutput(urls: readonly string[], kind: MediaKind) {
@@ -2831,6 +2896,10 @@ export class RouteCoordinator implements RouteCoordinatorPort {
         return
       const trialCurrent = () =>
         !!seek && !!trial?.request && valid() && this.#trialCurrent(seek, trial.request)
+      // A provisional player list authorizes delivery only. Never turn its failed,
+      // revoked or superseded trial into fault, retry or recovery evidence.
+      const mpdTrial = observation.request?.mpdRange?.temporary === true
+      if (mpdTrial && (result.type !== 'success' || !trialCurrent())) return
       const canReport = () => (seek ? trialCurrent() : controlsCurrent())
       if (result.type === 'catalog-resource-missing') {
         if (!canReport()) return
@@ -2985,6 +3054,7 @@ export class RouteCoordinator implements RouteCoordinatorPort {
         connection.discard(pending)
       const deliveredTrial =
         seek && qualifies && sample.ttfbMs !== null && trialCurrent() ? seek : null
+      if (mpdTrial && !deliveredTrial) return
       const saved = await this.evidence.commit(
         result.host,
         result.kind,
@@ -2993,6 +3063,8 @@ export class RouteCoordinator implements RouteCoordinatorPort {
         () =>
           valid() &&
           catalogObserved() &&
+          (!mpdTrial ||
+            (!!seek && !!trial?.request && this.#trialCurrent(seek, trial.request, true))) &&
           (result.type === 'failure' ||
             (!expired() &&
               (!outage || (connection.current(kind) === outage && controlsCurrent())))),
@@ -3000,8 +3072,28 @@ export class RouteCoordinator implements RouteCoordinatorPort {
       confirmed = saved.status === 'committed'
       this.#circuits.persisted(result.host, result.kind, confirmed)
       if (saved.status === 'unconfirmed') throw saved.error ?? Error('Evidence write unconfirmed')
-      if (deliveredTrial && confirmed && valid() && !expired() && !outage && catalogObserved())
+      if (
+        deliveredTrial &&
+        confirmed &&
+        valid() &&
+        !expired() &&
+        !outage &&
+        catalogObserved() &&
+        (!mpdTrial ||
+          this.#capacityEvidence(host, kind)?.samples.some(
+            (entry) =>
+              entry.requestId === sample.requestId &&
+              entry.at === sample.at &&
+              entry.source === 'transport' &&
+              entry.outcome === 'success',
+          ))
+      )
         this.#commitSeek(deliveredTrial, observation)
+      if (mpdTrial) {
+        if (controlsCurrent() && catalogObserved())
+          this.#confirmObservedTransport(observation, representation)
+        return
+      }
       if (delivered && context && controlsCurrent() && !expired()) {
         if (
           outage &&
@@ -3237,7 +3329,11 @@ export class RouteCoordinator implements RouteCoordinatorPort {
     observation: TransportObservation,
     representation: RepresentationId | null,
   ): void {
-    if (representation && this.vault.hosts(representation).includes(observation.finalHost!)) {
+    if (
+      !observation.request?.mpdRange?.temporary &&
+      representation &&
+      this.vault.hosts(representation).includes(observation.finalHost!)
+    ) {
       this.unlockNative(representation, observation.finalHost!)
     }
     if (observation.kind === 'video') {
@@ -3711,10 +3807,7 @@ export class RouteCoordinator implements RouteCoordinatorPort {
     reuse?: RouteDecision,
     requestBytes: number | null = null,
     timingBasis?: TimingBasis,
-    {
-      preview = false,
-      mediaRange = null,
-    }: { preview?: boolean; mediaRange?: ClosedByteRange | null } = {},
+    { preview = false, mediaRange = null, mpdRevision }: RequestRanges & { preview?: boolean } = {},
   ): RouteDecision {
     const settings = this.settings.get()
     const pool = this.#selectionPool(context, settings.catalogOverrides, sourceUrl)
@@ -3823,7 +3916,7 @@ export class RouteCoordinator implements RouteCoordinatorPort {
         this.networkProtected('video')
       )
         return allowed
-      if (mediaRange && this.#seek && !this.#seek.trial?.request) {
+      if ((mediaRange || mpdRevision) && this.#seek?.intent && !this.#seek.trial?.request) {
         const trial = this.#seekAlternative(
           this.#seek,
           context,
@@ -3831,12 +3924,31 @@ export class RouteCoordinator implements RouteCoordinatorPort {
           input,
           ranking,
           avoided,
-          ranges,
+          mpdRevision ? this.#mediaRanges.video.avoided(context, tick) : ranges,
           allowed,
           tick,
         )
         // The selected host is local to this one request until the body is delivered.
         if (trial) return trial
+      }
+      if (
+        mpdRevision &&
+        !this.#seek?.intent &&
+        !this.#seek?.trial?.request &&
+        !this.#slow.cooldownMs(tick)
+      ) {
+        const backup = this.#playerBackup(
+          context,
+          sourceUrl,
+          mpdRevision,
+          input,
+          ranking,
+          avoided,
+          allowed,
+          last,
+          tick,
+        )
+        if (backup) return backup
       }
       improvement = this.#capacityAlternative(
         context,
@@ -3914,7 +4026,14 @@ export class RouteCoordinator implements RouteCoordinatorPort {
       !this.evidence.grouped?.()
     )
       return
-    this.#seek = { intent, identity, previous, origin }
+    const mpdRevision = this.vault.mpdRevision(identity)
+    if (
+      mpdRevision
+        ? !this.#mpdOrigin(origin, mpdRevision)
+        : this.vault.source(identity.representation) !== 'trusted-api'
+    )
+      return
+    this.#seek = { intent, identity, previous, origin, mpdRevision }
   }
 
   #seekCurrent(seek: SeekOpportunity, delivered = false): boolean {
@@ -3923,7 +4042,8 @@ export class RouteCoordinator implements RouteCoordinatorPort {
     try {
       const { origin, identity, previous } = seek
       return (
-        (delivered && seek.intent.owned ? seek.intent.owned() : seek.intent.current()) &&
+        (!seek.intent ||
+          (delivered && seek.intent.owned ? seek.intent.owned() : seek.intent.current())) &&
         this.#connection.online &&
         !this.networkProtected('video') &&
         !this.settings.get().fixedHost &&
@@ -3931,6 +4051,7 @@ export class RouteCoordinator implements RouteCoordinatorPort {
         this.evidence.grouped?.() === true &&
         this.session.get().representation === identity.representation &&
         this.vault.identity(identity.representation) === identity &&
+        (seek.mpdRevision === null || this.vault.mpdRevision(identity) === seek.mpdRevision) &&
         this.#plans.get(identity.representation) === previous &&
         this.#planRevisions.get(identity.representation) === origin.routeRevision &&
         this.#ownership.selection?.phase === 'confirmed' &&
@@ -3951,7 +4072,11 @@ export class RouteCoordinator implements RouteCoordinatorPort {
       tick !== null &&
       trial?.request === owner &&
       owner.kind === 'video' &&
-      owner.mediaRangeEligible === true &&
+      (seek.mpdRevision === null
+        ? owner.mediaRangeEligible === true
+        : owner.mpdRange?.revision === seek.mpdRevision &&
+          owner.mpdRange.temporary &&
+          owner.attributionSource === 'exact') &&
       owner.attributionStatus === 'matched' &&
       owner.representation === seek.identity.representation &&
       owner.authorityRevision === seek.identity.authorityRevision &&
@@ -3965,7 +4090,8 @@ export class RouteCoordinator implements RouteCoordinatorPort {
       !this.#mediaRanges.video.avoided(seek.identity, tick)?.has(owner.targetHost) &&
       !this.vault.isInvalid(owner.representation, owner.targetHost) &&
       this.#decisionAllowed(trial.decision, seek.identity, 'video') &&
-      this.#seekCurrent(seek, delivered)
+      this.#seekCurrent(seek, delivered) &&
+      (seek.mpdRevision === null || this.#mpdTrialCurrent(seek.identity, trial))
     )
   }
 
@@ -3975,6 +4101,12 @@ export class RouteCoordinator implements RouteCoordinatorPort {
     const tick = this.#circuitTick()
     if (!owner || !trial.accepted || tick === null || !this.#trialCurrent(seek, owner, true)) return
     const { identity, origin } = seek
+    if (!seek.intent) {
+      // A saved website backup is only a measurement. It never owns the plan.
+      if (this.#backupBudget?.identity === identity && this.#backupBudget.host === owner.targetHost)
+        this.#backupBudget.remaining = seek.backupRemaining ?? 0
+      return
+    }
     const comparison = this.#seekComparison(seek, owner.expectedBytes, owner.timingBasis)
     if (
       !comparison ||
@@ -4007,7 +4139,7 @@ export class RouteCoordinator implements RouteCoordinatorPort {
     const demand = observedPlaybackDemand(
       'video',
       this.vault.groupSummary(seek.identity.representation)?.bandwidth,
-      seek.intent.rate,
+      seek.intent?.rate ?? this.#effectiveRate,
     )
     return (
       demand && {
@@ -4019,6 +4151,117 @@ export class RouteCoordinator implements RouteCoordinatorPort {
         current: this.#capacityEvidence(seek.origin.targetHost, 'video'),
       }
     )
+  }
+
+  #mpdOrigin(origin: RequestContext, revision: number): boolean {
+    return (
+      origin.attributionStatus === 'matched' &&
+      origin.attributionSource === 'exact' &&
+      origin.authorityRevision === revision
+    )
+  }
+
+  #mpdTrialCurrent(context: RouteIdentity, trial: SeekTrial): boolean {
+    const original = trial.mpdSource && this.vault.resolve(trial.mpdSource, context)
+    if (!original || !this.vault.mpdEntry(context, original)) return false
+    const decision = trial.decision
+    const candidate =
+      decision.action === 'rewrite'
+        ? decision.candidate
+        : decision.target.type === 'selected-original'
+          ? decision.target.candidate
+          : null
+    return !!candidate && this.#mpdCandidate(context, candidate, original)
+  }
+
+  #mpdCandidate(context: RouteIdentity, candidate: RouteCandidate, source: string): boolean {
+    if (candidate.type === 'catalog-generated') {
+      const equivalent = isCatalogHost(candidate.host) && replaceUrlHost(source, candidate.host)
+      if (!equivalent) return false
+      const match = this.vault.match(equivalent)
+      // A generated host may not borrow an exact URL or alias from another representation.
+      return match.source === 'path-hint' || match.source === 'none' || match.context === context
+    }
+    const exact = candidate.handle && this.vault.resolve(candidate.handle, context)
+    return !!exact && !!this.vault.mpdEntry(context, exact)
+  }
+
+  #playerBackup(
+    identity: RouteIdentity,
+    source: string,
+    mpdRevision: number,
+    input: RankRoutesInput,
+    ranking: readonly RouteRankingEntry[],
+    avoided: ReadonlySet<string> | null,
+    previous: RouteDecision,
+    origin: RequestContext,
+    tick: number,
+  ): RouteDecision | null {
+    const parsed = parseMediaUrl(source)
+    const basis = input.completionBudget?.timingBasis
+    const entry = parsed && this.vault.mpdEntry(identity, parsed.url.href)
+    if (
+      !parsed ||
+      !basis ||
+      !this.#mpdOrigin(origin, mpdRevision) ||
+      entry?.role !== 'backup' ||
+      (this.#effectiveRate !== 1 && this.#effectiveRate !== 2)
+    )
+      return null
+    const host = parsed.host
+    const budget = this.#backupBudget
+    const ranges = this.#mediaRanges.video.avoided(identity, tick)
+    if (
+      host === origin.targetHost ||
+      avoided?.has(host) ||
+      ranges?.has(host) ||
+      ranges?.has(origin.targetHost) ||
+      this.#slow.returning(host, tick) ||
+      (budget &&
+        (budget.identity !== identity ||
+          budget.host !== host ||
+          budget.basis !== basis ||
+          !budget.remaining))
+    )
+      return null
+
+    const prior = this.#seek
+    const seek = { intent: null, mpdRevision, identity, previous, origin }
+    const comparison = this.#seekComparison(seek, input.completionBudget?.requestBytes, basis)
+    if (!comparison) return null
+    const missing = missingBackupTransfers({
+      ...comparison,
+      candidate: this.#capacityEvidence(host, 'video'),
+    })
+    if (!missing) return null
+    // Preserve only a backup URL that the player explicitly requested.
+    const choices = ranking.filter(
+      ({ candidate, eligible }) =>
+        eligible &&
+        candidate.host === host &&
+        this.#mpdCandidate(identity, candidate, source) &&
+        (candidate.type === 'catalog-generated' ||
+          (candidate.handle && this.vault.resolve(candidate.handle, identity) === parsed.url.href)),
+    )
+    if (!choices.length) return null
+    const choice = this.#chooseAlternative(identity, source, input, choices, this.#nextId())
+    if (
+      !choice ||
+      choice.action === 'block' ||
+      this.#materialize(source, choice, identity) !== parsed.url.href ||
+      this.#seek !== prior
+    )
+      return null
+    const decision = { ...choice, reason: 'mpd-backup', ranking }
+    const request: SeekOpportunity = {
+      ...seek,
+      trial: { decision, revision: ++this.#routeSerial, mpdSource: entry.handle },
+      backupRemaining: Math.min(budget?.remaining ?? 2, missing) - 1,
+    }
+    this.#seek = request
+    if (this.#seekCurrent(request)) return decision
+    if (this.#seek === request) this.#seek = null
+    return null
   }
 
   #seekAlternative(
@@ -4033,8 +4276,11 @@ export class RouteCoordinator implements RouteCoordinatorPort {
     tick: number,
   ): RouteDecision | null {
     const from = seek.origin.targetHost
+    const original = seek.mpdRevision && parseMediaUrl(source)?.url.href
+    const entry = original && this.vault.mpdEntry(context, original)
     if (
       context !== seek.identity ||
+      (seek.mpdRevision !== null && !entry) ||
       previous !== seek.previous ||
       this.#slow.cooldownMs(tick) ||
       ranges?.has(from) ||
@@ -4061,7 +4307,9 @@ export class RouteCoordinator implements RouteCoordinatorPort {
         ...comparison,
         candidate: this.#capacityEvidence(host, 'video'),
       })
-      return ms === null ? [] : [{ row, ms }]
+      return ms === null || (entry && !this.#mpdCandidate(context, row.candidate, source))
+        ? []
+        : [{ row, ms }]
     })
     if (!choices.length) return null
     choices.sort((a, b) => a.ms - b.ms || a.row.candidateOrder - b.row.candidateOrder)
@@ -4075,7 +4323,11 @@ export class RouteCoordinator implements RouteCoordinatorPort {
     if (!choice || choice.action === 'block' || !this.#seekCurrent(seek) || seek.trial?.request)
       return null
     const decision = { ...choice, reason: 'seek-trial', ranking }
-    seek.trial = { decision, revision: ++this.#routeSerial }
+    seek.trial = {
+      decision,
+      revision: ++this.#routeSerial,
+      ...(entry && { mpdSource: entry.handle }),
+    }
     return decision
   }
 
@@ -4387,7 +4639,8 @@ export class RouteCoordinator implements RouteCoordinatorPort {
     if (
       decision.reason === 'slow-alternative' ||
       decision.reason === 'range-alternative' ||
-      decision.reason === 'seek-trial'
+      decision.reason === 'seek-trial' ||
+      decision.reason === 'mpd-backup'
     )
       return
     if (context) {

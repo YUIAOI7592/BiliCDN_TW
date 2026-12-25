@@ -169,6 +169,9 @@ test('V2227 F3 player MPD reads only the four original source positions', () => 
   assert.equal(fifthReads, 0)
   assert.ok(JSON.stringify(clone).includes('fourth.m4s'))
   assert.ok(!JSON.stringify(clone).includes('fifth.m4s'))
+  const row = clone?.video[0]
+  assert.equal(row?.base_url, '')
+  assert.deepEqual(row?.backup_url, ['', '', 'https://example.test/fourth.m4s'])
   assert.equal(
     clonePlayerManifest({ video: [{ baseUrl: '', backupUrl: ['', '', '', 'too-late'] }] }),
     null,
@@ -242,9 +245,10 @@ test('CONTROL player: rejected manifests retry while accepted fingerprints follo
     lifecycle = '1:0',
     calls = 0
   const mpd = { video: [{ base_url: 'https://cdn.example.net/synthetic.m4s' }] }
+  const core = { getMpd: () => mpd }
   scope.defineGlobal('unsafeWindow', {
     configurable: true,
-    value: { player: { __core: () => ({ getMpd: () => mpd }) } },
+    value: { player: { __core: () => core } },
   })
   const adapter = new PlayerAdapter(
     {
@@ -315,4 +319,54 @@ test('CONTROL scheduler: cancelling pending timer leaves only the completion sig
   scope.defer(scheduler.timeout(() => done.resolve(), 0))
   await done.promise
   assert.equal(calls, 0)
+})
+
+test('V242 MPD: loss and replacement of the core retire an otherwise identical manifest', (t) => {
+  const scope = testScope(t)
+  const original = { video: [{ base_url: 'https://cdn.example.net/synthetic.m4s' }] }
+  let calls = 0,
+    retired = 0,
+    mpd: unknown = original
+  let core = { getMpd: () => mpd }
+  scope.defineGlobal('unsafeWindow', {
+    configurable: true,
+    value: { player: { __core: () => core } },
+  })
+  const adapter = new PlayerAdapter(
+    {
+      transform: () => {
+        calls++
+        return playurlResult(true)
+      },
+      lifecycleKey: () => '1:0',
+      retirePlayerManifest: () => {
+        retired++
+      },
+    },
+    {
+      scheduler: { timeout: () => () => undefined },
+      isActuallyVisible: () => true,
+      subscribeControlLoss: () => () => undefined,
+    },
+  )
+  scope.defer(() => adapter.reset())
+  assert.ok(adapter.syncManifest())
+  assert.ok(adapter.syncManifest())
+  assert.equal(calls, 1)
+  core = { getMpd: () => mpd }
+  assert.ok(adapter.syncManifest())
+  assert.equal(retired, 1)
+  assert.equal(calls, 2)
+  mpd = { video: [], audio: [] }
+  assert.equal(adapter.syncManifest(), false)
+  assert.equal(retired, 2)
+  mpd = original
+  assert.ok(adapter.syncManifest())
+  assert.equal(calls, 3)
+  mpd = null
+  assert.equal(adapter.syncManifest(), false)
+  assert.equal(retired, 3)
+  mpd = { video: [{ base_url: '', backup_url: ['https://cdn.example.net/backup.m4s'] }] }
+  assert.equal(adapter.syncManifest(), false)
+  assert.equal(calls, 3)
 })

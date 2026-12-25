@@ -19,6 +19,14 @@ async function scene(
   rate = 2,
   grouped = true,
   native = false,
+  options: {
+    source?: 'player-mpd' | 'page-hint'
+    secondary?: number
+    backup?: boolean
+    hinted?: string
+    height?: number
+    codecs?: string
+  } = {},
 ) {
   const scope = testScope(t)
   const f = fixture(scope, new SharedEvidenceStorage(), true)
@@ -28,21 +36,26 @@ async function scene(
   const audio = media('241/001', 'audio.m4s')
   const info = dash(url)
   const next = TRUSTED_CATALOG[2]
-  if (native) {
-    await f.settings.update({ considerNativeSources: true })
-    info.data.dash.video[0]!.backup_url.push(url.replace(new URL(url).hostname, next))
-  }
-  f.adapter.transform({
-    code: 0,
-    data: {
-      dash: {
-        video: info.data.dash.video,
-        audio: [
-          { id: 30280, codecs: 'mp4a.40.2', bandwidth: 192000, base_url: audio, backup_url: [] },
-        ],
+  const backup = url.replace(new URL(url).hostname, next)
+  if (native) await f.settings.update({ considerNativeSources: true })
+  if (native || options.backup) info.data.dash.video[0]!.backup_url.push(backup)
+  if (options.hinted) f.adapter.transform(dash(options.hinted), 'page-hint')
+  if (options.height !== undefined) info.data.dash.video[0]!.height = options.height
+  if (options.codecs !== undefined) info.data.dash.video[0]!.codecs = options.codecs
+  f.adapter.transform(
+    {
+      code: 0,
+      data: {
+        dash: {
+          video: info.data.dash.video,
+          audio: [
+            { id: 30280, codecs: 'mp4a.40.2', bandwidth: 192000, base_url: audio, backup_url: [] },
+          ],
+        },
       },
     },
-  })
+    options.source ?? 'trusted-api',
+  )
   f.routes.observePlaybackRate(rate)
   for (const n of [1, 2]) await finish(f, start(f, url, n))
   const old = f.session.get().affinity!
@@ -64,8 +77,8 @@ async function scene(
       timingBasis,
     })
   }
-  for (const host of [old.host, next])
-    for (const _ of [1, 2]) await sample(host, host === next ? 20 : 3)
+  for (const _ of [1, 2]) await sample(old.host, 3)
+  for (let n = 0; n < (options.secondary ?? 2); n++) await sample(next, 20)
   f.routes.observePlaybackFacts(null)
   const offer = (current = () => true, actualRate = rate) =>
     f.routes.offerSeekRoute({ rate: actualRate, current })
@@ -99,6 +112,7 @@ async function scene(
     ...f,
     network,
     url,
+    backup,
     audio,
     old,
     next,
@@ -416,3 +430,379 @@ test('V241 seek route: a new gesture during storage cannot inherit an earlier de
   f.retained()
   assert.equal(f.dispatch().request.targetHost, f.next)
 })
+
+const mpd = { source: 'player-mpd' } as const
+
+test('V242 MPD: a backup without its primary cannot acquire a trial or renew an old grant', async (t) => {
+  const f = await scene(t, basisFetch, 2, true, true, mpd)
+  const before = f.vault.match(f.url).context
+  assert.ok(before && f.vault.mpdRevision(before))
+  const info = dash('')
+  info.data.dash.video[0]!.backup_url.push('', '', f.url)
+  f.adapter.transform(info, 'player-mpd')
+  assert.equal(f.vault.isCurrentIdentity(before), false)
+  const after = f.vault.match(f.url).context
+  assert.ok(after)
+  assert.equal(f.vault.mpdEntry(after, f.url), null)
+  f.offer()
+  const work = f.dispatch()
+  assert.equal(work.request.mpdRange, undefined)
+  assert.notEqual(work.applied.decision.reason, 'seek-trial')
+})
+
+for (const native of [false, true])
+  test(`V242 MPD: a later page hint cannot replace the playing list or plan native=${native}`, async (t) => {
+    const f = await scene(t, basisFetch, 2, true, native, { ...mpd, backup: true })
+    const other = media('241/001', 'video.m4s', 'other')
+    const hint = dash(other)
+    hint.data.dash.video[0]!.bandwidth = 100_000_000
+    hint.data.dash.video[0]!.backup_url.push(f.backup)
+    f.adapter.transform(hint, 'page-hint')
+    f.retained()
+    assert.ok(f.old.representation)
+    assert.equal(f.vault.source(f.old.representation), 'player-mpd')
+    assert.equal(f.vault.groupSummary(f.old.representation)?.bandwidth, 4_000_000)
+    assert.notEqual(f.vault.match(other).source, 'exact')
+    if (!native)
+      assert.equal(new URL(hint.data.dash.video[0]!.base_url).search, new URL(other).search)
+    f.offer()
+    const work = f.dispatch()
+    assert.equal(work.request.targetHost, f.next)
+    await f.response(work)
+    assert.equal(f.session.get().affinity?.host, f.next)
+  })
+
+for (const change of ['removed', 'renewed'] as const)
+  test(`V242 MPD: ${change} signed backups retire an already promoted Native handle`, async (t) => {
+    const f = await scene(t, basisFetch, 2, true, true, mpd)
+    f.offer()
+    const trial = f.dispatch()
+    assert.equal(trial.request.routeType, 'native-signed')
+    await f.response(trial)
+    assert.equal(f.session.get().affinity?.host, f.next)
+    assert.ok(trial.applied.context)
+    const next = dash(f.url)
+    if (change === 'renewed') next.data.dash.video[0]!.backup_url.push(f.backup + '-new')
+    f.adapter.transform(next, 'player-mpd')
+    assert.equal(f.vault.isCurrentIdentity(trial.applied.context), false)
+    const work = f.dispatch()
+    assert.ok(work.applied.context)
+    assert.ok(!f.vault.sourceURLs(work.applied.context.representation).includes(f.backup))
+    if (work.request.routeType === 'native-signed') assert.notEqual(work.applied.url, f.backup)
+  })
+
+test('V242 MPD: a full prior list cannot push a fresh signature out of the exact slots', async (t) => {
+  const f = await scene(t, basisFetch, 2, true, false, mpd)
+  for (let round = 0; round < 6; round++) {
+    const url = media('241/001', 'video.m4s', 'new-' + round)
+    const info = dash(url)
+    for (const host of TRUSTED_CATALOG.slice(1, 4))
+      info.data.dash.video[0]!.backup_url.push(url.replace(new URL(url).hostname, host))
+    f.adapter.transform(info, 'player-mpd')
+    const { source, context } = f.vault.match(url)
+    assert.equal(source, 'exact')
+    assert.ok(context)
+    assert.equal(f.vault.mpdEntry(context, url)?.role, 'primary')
+    assert.equal(f.vault.sourceURLs(context.representation).length, 4)
+    assert.equal(f.vault.mpdEntry(context, f.url), null)
+  }
+})
+
+for (const basis of [basisFetch, basisXhr] as const)
+  for (const rate of [1, 2])
+    for (const native of [false, true])
+      test(`V242 MPD: ${basis} ${rate}x native=${native} commits only a delivered first video range`, async (t) => {
+        const f = await scene(t, basis, rate, true, native, mpd)
+        f.offer()
+        f.clock.advance(42)
+        const work = f.pending()
+        assert.equal(work.request.targetHost, f.next)
+        assert.equal(work.applied.decision.reason, 'seek-trial')
+        assert.equal(work.applied.url, f.backup)
+        assert.equal(work.request.mediaRangeEligible, undefined)
+        assert.equal(work.request.routeType === 'catalog-generated', !native)
+        assert.ok(f.routes.fixedDispatchCurrent(work.request, work.applied))
+        assert.equal(f.routes.earlyRetryRequestCurrent(work.request), false)
+        f.retained()
+        f.routes.dispatchAccepted(work.request)
+        f.retained()
+        const concurrent = f.dispatch()
+        assert.equal(concurrent.request.targetHost, f.old.host)
+        await f.response(work)
+        assert.equal(f.session.get().affinity?.host, f.next)
+        assert.equal(f.routes.earlyRetryRequestCurrent(work.request), false)
+        await f.response(concurrent)
+        assert.equal(f.dispatch().request.targetHost, f.next)
+      })
+
+for (const count of [0, 1, 2])
+  for (const basis of [basisFetch, basisXhr] as const)
+    test(`V242 MPD: ${basis} preserves website backup ranges for ${2 - count} missing samples only`, async (t) => {
+      const f = await scene(t, basis, 2, true, false, { ...mpd, secondary: count, backup: true })
+      const send = (n: number) => start(f, f.backup, n, 'video', basis, bytes, true)
+      for (let n = count; n < 2; n++) {
+        const work = send(200 + n)
+        assert.equal(work.request.targetHost, f.next)
+        assert.equal(work.applied.url, f.backup)
+        assert.equal(work.request.mediaRangeEligible, undefined)
+        f.retained()
+        assert.equal(send(300 + n).request.targetHost, f.old.host)
+        await f.response(work)
+        f.retained()
+      }
+      assert.equal(send(400).request.targetHost, f.old.host)
+      f.offer()
+      const trial = f.dispatch()
+      assert.equal(trial.request.targetHost, f.next)
+      f.retained()
+      await f.response(trial)
+      assert.equal(f.session.get().affinity?.host, f.next)
+    })
+
+for (const [name, options] of [
+  ['page hint', { source: 'page-hint' }],
+  ['missing height', { ...mpd, height: 0 }],
+  ['unknown codec', { ...mpd, codecs: 'other' }],
+  ['one sample', { ...mpd, secondary: 1 }],
+] as const)
+  test(`V242 MPD: ${name} cannot authorize a switch`, async (t) => {
+    const f = await scene(t, basisFetch, 2, true, false, options)
+    f.offer()
+    const work = f.dispatch()
+    assert.equal(work.request.targetHost, f.old.host)
+    assert.equal(work.request.mediaRangeEligible, undefined)
+    f.retained()
+  })
+
+for (const stale of ['hint', 'alias', 'changed signature', 'retired list'] as const)
+  test(`V242 MPD: ${stale} cannot borrow exact membership`, async (t) => {
+    const hinted = media('241/001', 'video.m4s', 'hint-only')
+    const f = await scene(t, basisFetch, 2, true, false, { ...mpd, hinted })
+    const alias = f.url.replace(new URL(f.url).hostname, TRUSTED_CATALOG[3])
+    assert.ok(f.old.representation)
+    f.vault.registerAlias(f.old.representation, alias)
+    if (stale === 'retired list') {
+      const other = dash(media('241/002', 'other.m4s'))
+      other.data.dash.video[0]!.height = 720
+      f.adapter.transform(other, 'player-mpd')
+    }
+    const input =
+      stale === 'hint'
+        ? hinted
+        : stale === 'alias'
+          ? alias
+          : stale === 'changed signature'
+            ? f.url + 'x'
+            : f.url
+    f.offer()
+    const applied = f.routes.apply(input, 'video', undefined, false, bytes, basisFetch, {
+      start: 0,
+      end: bytes - 1,
+      length: bytes,
+    })
+    assert.notEqual(applied.decision.reason, 'seek-trial')
+    // Unattributed requests follow the independent Catalog-only policy, with no seek permit.
+    assert.equal(applied.mpdRange, undefined)
+    if (stale === 'alias') assert.equal(applied.decision.host, f.old.host)
+    else assert.equal(applied.context, null)
+    assert.equal(f.session.get().affinity?.host, f.old.host)
+    assert.equal(applied.mediaRangeEligible, undefined)
+  })
+
+test('V242 MPD: unchanged first eligible dispatch consumes its comparison', async (t) => {
+  const f = await scene(t, basisFetch, 2, true, false, mpd)
+  f.offer()
+  assert.equal(start(f, f.url, 80, 'video', basisXhr, bytes, true).request.targetHost, f.old.host)
+  assert.equal(f.dispatch().request.targetHost, f.old.host)
+  f.offer()
+  assert.equal(f.dispatch().request.targetHost, f.next)
+})
+
+for (const [name, patch] of [
+  ['abort', { outcome: 'abort' }],
+  ['truncation', { bytes: bytes - 1 }],
+  ['mismatched range', { mediaRangeIssue: 'outside-range' }],
+  ['redirect', { responseUrlMatchesRequest: false }],
+  ['unverified byte count', { circuitVerified: false }],
+  [
+    'timeout',
+    {
+      outcome: 'failure',
+      status: 0,
+      finalHost: null,
+      failureKind: 'timeout',
+      nativeXhrTimeout: true,
+    },
+  ],
+  ['resource denial', { outcome: 'failure', status: 403 }],
+  ['missing resource', { outcome: 'failure', status: 404 }],
+  ['server failure', { outcome: 'failure', status: 503, failureKind: 'http-5xx' }],
+] as const)
+  for (const backup of [false, true])
+    test(`V242 MPD: ${backup ? 'backup' : 'trial'} ${name} cannot change route or supply evidence`, async (t) => {
+      const f = await scene(t, basisXhr, 2, true, false, {
+        ...mpd,
+        backup,
+        secondary: backup ? 0 : 2,
+      })
+      const samples = () => f.evidence.get(f.next, 'video')?.samples.length ?? 0
+      const count = samples()
+      const send = (n: number) =>
+        start(f, backup ? f.backup : f.url, n, 'video', basisXhr, bytes, true)
+      if (!backup) f.offer()
+      const work = send(300)
+      assert.equal(work.request.targetHost, f.next)
+      assert.equal(work.applied.decision.reason, backup ? 'mpd-backup' : 'seek-trial')
+      await f.response(work, patch)
+      assert.equal(samples(), count)
+      f.retained()
+      assert.equal(f.routes.networkProtected('video'), false)
+      assert.equal(f.routes.snapshot().mediaRanges?.length, 0)
+      assert.equal(send(301).request.targetHost, f.old.host)
+    })
+
+for (const change of [
+  'list',
+  'core',
+  'authority',
+  'group',
+  'goal',
+  'fixed',
+  'ban',
+  'rate',
+  'epoch',
+] as const)
+  test(`V242 MPD: ${change} invalidates a trial while saving evidence`, async (t) => {
+    const f = await scene(t, basisFetch, 2, true, false, mpd)
+    let current = true
+    f.offer(() => current)
+    const work = f.dispatch()
+    assert.equal(work.request.targetHost, f.next)
+    const saving = f.response(work)
+    if (change === 'list') f.adapter.transform(dash(f.url + '-fresh'), 'player-mpd')
+    if (change === 'core') f.controller.retirePlayerManifest()
+    if (change === 'authority') f.adapter.transform(dash(f.url))
+    if (change === 'group') {
+      f.network.select(b)
+      f.network.select(a)
+    }
+    if (change === 'goal') current = false
+    if (change === 'fixed') await f.settings.update({ fixedHost: f.old.host })
+    if (change === 'ban') await f.settings.update({ catalogOverrides: { [f.next]: false } })
+    if (change === 'rate') f.routes.observePlaybackRate(1)
+    if (change === 'epoch') {
+      const next = f.session.beginEpoch()
+      f.vault.reset(next.generation, next.epoch)
+      f.routes.resetEpoch()
+    }
+    await saving
+    assert.notEqual(f.session.get().affinity?.decisionId, work.request.decisionId)
+    assert.notEqual(f.routes.snapshot().activePlan?.id, work.request.decisionId)
+    assert.equal(
+      f.evidence.get(f.next, 'video')?.samples.some((s) => s.requestId === work.request.requestId),
+      false,
+    )
+  })
+
+for (const mode of [
+  'unlisted',
+  'disabled',
+  'fixed',
+  'network unavailable',
+  'adequate',
+  'short',
+  'preview',
+] as const)
+  test(`V242 MPD: ${mode} cannot start website backup sampling`, async (t) => {
+    const f = await scene(t, basisFetch, 2, mode !== 'network unavailable', false, {
+      ...mpd,
+      backup: mode !== 'unlisted',
+      secondary: 0,
+    })
+    if (mode === 'disabled') await f.settings.update({ catalogOverrides: { [f.next]: false } })
+    if (mode === 'fixed') await f.settings.update({ fixedHost: f.old.host })
+    if (mode === 'adequate') for (const _ of [1, 2]) await f.sample(f.old.host, 120)
+    const size = mode === 'short' ? 1024 : bytes
+    const result =
+      mode === 'preview'
+        ? f.routes.apply(f.backup)
+        : f.routes.apply(f.backup, 'video', undefined, false, size, basisFetch, {
+            start: 0,
+            end: size - 1,
+            length: size,
+          })
+    if (mode === 'unlisted') assert.equal(result.context, null)
+    assert.notEqual(result.decision.reason, 'mpd-backup')
+    assert.equal(result.mpdRange?.temporary ?? false, false)
+    f.retained()
+  })
+
+test('V242 MPD: trial ownership expires before dispatch even if the replacement list has the same URL', async (t) => {
+  const f = await scene(t, basisFetch, 2, true, false, mpd)
+  f.offer()
+  const work = f.pending()
+  assert.ok(f.routes.fixedDispatchCurrent(work.request, work.applied))
+  f.controller.retirePlayerManifest()
+  f.adapter.transform(dash(f.url), 'player-mpd')
+  assert.equal(f.routes.fixedDispatchCurrent(work.request, work.applied), false)
+  f.routes.dispatchRejected(work.request)
+  await f.response(work)
+  assert.notEqual(f.session.get().affinity?.host, f.next)
+})
+
+test('V242 MPD: rechecking the same video list retains the active identity and switch cooldown', async (t) => {
+  const f = await scene(t, basisFetch, 2, true, false, mpd)
+  f.offer()
+  const work = f.dispatch()
+  await f.response(work)
+  assert.equal(f.session.get().affinity?.host, f.next)
+  f.adapter.transform(dash(f.url), 'player-mpd')
+  assert.ok(work.applied.context)
+  assert.ok(f.vault.isCurrentIdentity(work.applied.context))
+  for (const _ of [1, 2]) {
+    await f.sample(f.next, 3)
+    await f.sample(f.old.host, 120)
+  }
+  f.offer()
+  assert.equal(f.dispatch().request.targetHost, f.next)
+})
+
+test('V242 MPD: only the website can choose to supply a missing backup transfer', async (t) => {
+  const f = await scene(t, basisFetch, 2, true, false, { ...mpd, backup: true, secondary: 0 })
+  for (const _ of [1, 2]) {
+    f.offer()
+    const work = f.dispatch()
+    assert.equal(work.request.targetHost, f.old.host)
+    await f.response(work, { elapsedMs: 2000 })
+  }
+  f.retained()
+  assert.equal(f.evidence.get(f.next, 'video')?.samples.length ?? 0, 0)
+})
+
+for (const collision of ['input', 'target'] as const)
+  for (const timing of ['before dispatch', 'before completion'] as const)
+    test(`V242 MPD: ${collision} shared with another quality ${timing} cannot change affinity`, async (t) => {
+      const f = await scene(t, basisFetch, 2, true, false, mpd)
+      const conflict = () => {
+        const hint = dash(collision === 'input' ? f.url : f.backup)
+        hint.data.dash.video[0]!.height = 720
+        hint.data.dash.video[0]!.id = 64
+        f.adapter.transform(hint, 'page-hint')
+      }
+      f.offer()
+      if (timing === 'before dispatch') {
+        conflict()
+        const applied = f.routes.apply(f.url, 'video', undefined, false, bytes, basisFetch, {
+          start: 0,
+          end: bytes - 1,
+          length: bytes,
+        })
+        assert.notEqual(applied.decision.reason, 'seek-trial')
+      } else {
+        const work = f.dispatch()
+        assert.equal(work.request.targetHost, f.next)
+        conflict()
+        await f.response(work)
+      }
+      f.retained()
+    })

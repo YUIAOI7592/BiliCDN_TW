@@ -10,7 +10,8 @@
 
 ## 版本
 
-- [v2.4.1 緩衝外首筆影片選路與 Fetch 中止（2026-12-25）](TEST_REPORT.md#驗收結論)，含[站方跳位及補發調查](TEST_REPORT.md#v241-investigation)、[公開交付核對](TEST_REPORT.md#v241-公開交付核對2026-12-25)及[更新後順播、拖曳與選路限制](TEST_REPORT.md#v241-iab-r2)。
+- [v2.4.2 播放器清單選路與備站實傳（2026-12-25）](TEST_REPORT.md#驗收結論)，含[驗證範圍與安裝狀態](TEST_REPORT.md#來源隔離與實際安裝)。
+- [v2.4.1 緩衝外首筆影片選路與 Fetch 中止（2026-12-25）](../archive/retired/docs/TEST_REPORT_HISTORY.md#v241-完整正文保存2026-12-25)，含[站方跳位及補發調查](../archive/retired/docs/TEST_REPORT_HISTORY.md#v241-investigation)、[公開交付核對](../archive/retired/docs/TEST_REPORT_HISTORY.md#v241-公開交付核對2026-12-25)及[更新後順播、拖曳與選路限制](../archive/retired/docs/TEST_REPORT_HISTORY.md#v241-iab-r2)。
 - [v2.4.0 網路分組、智慧緩衝與拖曳加速（2026-12-25）](../archive/retired/docs/TEST_REPORT_HISTORY.md#v240-完整正文保存2026-12-25)、[公開交付核對](../archive/retired/docs/TEST_REPORT_HISTORY.md#v240-公開交付核對2026-12-25)及[更新後實機驗收](../archive/retired/docs/TEST_REPORT_HISTORY.md#v240-iab-r1)。
 - [v2.3.4 內建節點預設、控制中心簡化與公開交付核對（2026-12-13）](../archive/retired/docs/TEST_REPORT_HISTORY.md#v234-完整正文保存2026-12-25)。
 - [v2.3.3 影音分段傳輸可靠性改善與公開交付核對（2026-12-13）](../archive/retired/docs/TEST_REPORT_HISTORY.md#v233-完整正文保存2026-12-13)。
@@ -248,7 +249,8 @@
 
 - [起播探測回報缺檔後的備援重選，v2.2.24](../archive/retired/docs/TEST_REPORT_HISTORY.md#v2224-完整正文保存2026-11-22)
 - [尋位期間的首次派送與起播測速，v2.2.25](../archive/retired/docs/TEST_REPORT_HISTORY.md#v2225-完整正文保存2026-11-22)
-- [拖曳後試用、交付確認與取消，v2.4.1](TEST_REPORT.md#自動驗證)
+- [播放器影片清單的精確來源、試用與備站紀錄，v2.4.2](TEST_REPORT.md#自動驗證)
+- [拖曳後試用、交付確認與取消，v2.4.1](../archive/retired/docs/TEST_REPORT_HISTORY.md#v241-完整正文保存2026-12-25)
 - [依網路學習、緩衝預算與原生尋位計時，v2.4.0](../archive/retired/docs/TEST_REPORT_HISTORY.md#v240-完整正文保存2026-12-25)
 - [節點預設、HTTPDNS 放行與設定相容，v2.3.4](../archive/retired/docs/TEST_REPORT_HISTORY.md#v234-完整正文保存2026-12-25)
 - [影音分段超量、短期暫避與緊急回用對照，v2.3.3](../archive/retired/docs/TEST_REPORT_HISTORY.md#v233-完整正文保存2026-12-13)
@@ -393,7 +395,8 @@
 
 ### 版本安裝紀錄
 
-- [v2.4.1 瀏覽器原生 Fetch 對照與安裝狀態](TEST_REPORT.md#來源隔離與實際安裝)。
+- [v2.4.2 成品驗證與安裝範圍](TEST_REPORT.md#來源隔離與實際安裝)。
+- [v2.4.1 瀏覽器原生 Fetch 對照與安裝狀態](../archive/retired/docs/TEST_REPORT_HISTORY.md#v241-完整正文保存2026-12-25)。
 - [v2.4.0 正式腳本核身、分組、4K 雙倍速播放與拖曳](../archive/retired/docs/TEST_REPORT_HISTORY.md#v240-iab-r1)。
 
 - [v2.2.17 R1 採樣、尋位後解除抑制與未出現分支](../archive/retired/docs/TEST_REPORT_HISTORY.md#v2217-r1-採樣與抑制專項2026-11-11)。
@@ -463,7 +466,8 @@
 
 ## 日期
 
-- 2026-12-25 的 [v2.4.1 拖曳與傳輸修復](TEST_REPORT.md#驗收結論)、[v2.4.0 播放與網路整合](../archive/retired/docs/TEST_REPORT_HISTORY.md#v240-完整正文保存2026-12-25)及[實機播放結果](../archive/retired/docs/TEST_REPORT_HISTORY.md#v240-iab-r1)。
+- 2026-12-25 的 [v2.4.2 播放器清單選路修復](TEST_REPORT.md#驗收結論)。
+- 2026-12-25 的 [v2.4.1 拖曳與傳輸修復](../archive/retired/docs/TEST_REPORT_HISTORY.md#v241-完整正文保存2026-12-25)、[v2.4.0 播放與網路整合](../archive/retired/docs/TEST_REPORT_HISTORY.md#v240-完整正文保存2026-12-25)及[實機播放結果](../archive/retired/docs/TEST_REPORT_HISTORY.md#v240-iab-r1)。
 - 2026-12-13 的 [v2.3.4 預設節點與維護工具](../archive/retired/docs/TEST_REPORT_HISTORY.md#v234-完整正文保存2026-12-25)。
 - 2026-12-13 的 [v2.3.3 影音分段傳輸可靠性改善](../archive/retired/docs/TEST_REPORT_HISTORY.md#v233-完整正文保存2026-12-13)。
 - 2026-12-13 的 [v2.3.2 自動選路穩定性與防震盪](../archive/retired/docs/TEST_REPORT_HISTORY.md#v232-完整正文保存2026-12-13)。

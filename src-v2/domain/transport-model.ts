@@ -74,6 +74,8 @@ export interface PlayurlOutputSummary {
 export interface RequestContext {
   readonly timingBasis?: TimingBasis
   readonly mediaRangeEligible?: true
+  /** Exact video Range in the current player list. Does not grant Range fault handling. */
+  readonly mpdRange?: { readonly revision: number; readonly temporary: boolean }
   /** Assigned by the route owner at dispatch preparation; absent before dispatch. */
   readonly expectedBytes?: number | null
   readonly dispatchSequence?: number

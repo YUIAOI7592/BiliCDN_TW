@@ -174,6 +174,7 @@ export class TransportContext {
       (!this.settings.get().fixedHost &&
         applied.decision.reason !== 'slow-alternative' &&
         applied.decision.reason !== 'seek-trial' &&
+        applied.decision.reason !== 'mpd-backup' &&
         applied.decision.reason !== 'range-alternative') ||
       this.routes.fixedDispatchCurrent(request, applied)
     )
@@ -280,6 +281,7 @@ export class TransportContext {
           Number.isSafeInteger(expectedBytes) && (expectedBytes ?? 0) > 0 ? expectedBytes : null,
         ...(timingBasis ? { timingBasis } : {}),
         ...(applied.mediaRangeEligible ? { mediaRangeEligible: true as const } : {}),
+        ...(applied.mpdRange ? { mpdRange: applied.mpdRange } : {}),
       }),
     )
     this.#lastMedia = {

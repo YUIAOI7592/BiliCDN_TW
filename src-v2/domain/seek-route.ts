@@ -19,7 +19,7 @@ interface SeekRouteInput {
   readonly candidate: RouteEvidence | null
 }
 
-function seekCapacity(evidence: RouteEvidence | null, input: SeekRouteInput) {
+function transferMetrics(evidence: RouteEvidence | null, input: SeekRouteInput) {
   if (evidence?.kind !== 'video') return null
   // Narrow both the throughput and body estimates before counting distinct transfers.
   const samples = evidence.samples.filter(
@@ -32,8 +32,13 @@ function seekCapacity(evidence: RouteEvidence | null, input: SeekRouteInput) {
       Number.isFinite(sample.ttfbMs) &&
       sampleTiming(sample.bytes, sample.elapsedMs, sample.ttfbMs),
   )
-  const metrics = evidenceMetrics({ ...evidence, samples }, input.now, input.timingBasis)
+  return evidenceMetrics({ ...evidence, samples }, input.now, input.timingBasis)
+}
+
+function seekCapacity(evidence: RouteEvidence | null, input: SeekRouteInput) {
+  const metrics = transferMetrics(evidence, input)
   if (
+    !metrics ||
     metrics.state === 'circuit-open' ||
     metrics.capacityConfidence !== 'sufficient' ||
     metrics.safeThroughputMbps === null
@@ -53,8 +58,7 @@ function seekCapacity(evidence: RouteEvidence | null, input: SeekRouteInput) {
   }
 }
 
-/** The caller supplies both hosts from the same active network group and owns route eligibility. */
-export function seekRouteCompletion(input: SeekRouteInput): number | null {
+function slowOrigin(input: SeekRouteInput) {
   if (
     !input.grouped ||
     (input.requestBytes ?? 0) < MIN_THROUGHPUT_BYTES ||
@@ -65,7 +69,21 @@ export function seekRouteCompletion(input: SeekRouteInput): number | null {
   )
     return null
   const current = seekCapacity(input.current, input)
-  if (!current || adequateCapacity(current)) return null
+  return current && !adequateCapacity(current) ? current : null
+}
+
+/** A player-selected backup can supply missing observations but never a comparison by itself. */
+export function missingBackupTransfers(input: SeekRouteInput): number {
+  if (!slowOrigin(input)) return 0
+  const metrics = transferMetrics(input.candidate, input)
+  if (metrics?.state === 'circuit-open' || metrics?.revalidationRequired) return 0
+  return Math.max(0, 2 - (metrics?.freshSpeedCount ?? 0))
+}
+
+/** The caller supplies both hosts from the same active network group and owns route eligibility. */
+export function seekRouteCompletion(input: SeekRouteInput): number | null {
+  const current = slowOrigin(input)
+  if (!current) return null
   const next = seekCapacity(input.candidate, input)
   return next && adequateCapacity(next) && improvesSlowRoute(current, next)
     ? next.estimatedCompletionMs

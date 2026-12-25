@@ -48,6 +48,7 @@ export interface AppliedRouteDecision {
   readonly attributionStatus?: AttributionStatus
   readonly attributionSource?: AttributionSource
   readonly mediaRangeEligible?: true
+  readonly mpdRange?: RequestContext['mpdRange']
   readonly playurlHostChanged?: boolean
   readonly playurlOutput?: PlayurlOutputSummary
 }
@@ -236,6 +237,8 @@ export interface RouteVaultPort extends Pick<
   | 'rootUrl'
   | 'source'
   | 'sourceURLs'
+  | 'mpdEntry'
+  | 'mpdRevision'
   | 'wasPlayerOutput'
 > {}
 export interface RouteCoordinatorPort {

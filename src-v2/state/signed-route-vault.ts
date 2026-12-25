@@ -42,6 +42,7 @@ interface StoredRoute {
   readonly selectable: boolean
 }
 interface Group {
+  readonly mpdRevision?: number
   readonly frameRate?: number
   readonly identity: RouteIdentity
   readonly height: number
@@ -101,6 +102,8 @@ export class SignedRouteVault implements SignedRouteVaultPort {
     const priorId = this.#byKey.get(key),
       prior = priorId ? this.#groups.get(priorId) : undefined
     if (prior?.source === 'trusted-api' && input.source !== 'trusted-api') return priorId ?? null
+    if (prior?.mpdRevision && (input.source === 'page-hint' || input.source === 'transport'))
+      return priorId ?? null
     const admittedSources = admitSources(input.urls, input.source === 'trusted-api')
     const sharedExact = new Set<RepresentationId>()
     for (const route of admittedSources) {
@@ -133,7 +136,20 @@ export class SignedRouteVault implements SignedRouteVaultPort {
       (admitted.length !== prior.routes.length ||
         admitted.some((url) => !prior.routes.some((route) => route.url === url)))
     const promoted = !!prior && input.source === 'trusted-api' && prior.source !== 'trusted-api'
-    const replaced = promoted || refreshed
+    // Each observed video list is a bounded snapshot. Never accumulate old signatures
+    // or grant a same-key page hint a place in the current player inventory.
+    const playerVideo = input.source === 'player-mpd' && input.kind === 'video'
+    if (
+      playerVideo &&
+      prior?.mpdRevision &&
+      admittedSources[0]?.rawIndex === 0 &&
+      prior.bandwidth === input.bandwidth &&
+      prior.frameRate === declaredFrameRate(input.frameRate) &&
+      admitted.length === prior.routes.length &&
+      admitted.every((url, index) => prior.routes[index]?.url === url)
+    )
+      return priorId ?? null
+    const replaced = promoted || refreshed || (playerVideo && !!prior)
     const cap = input.kind === 'video' ? MAX_VIDEO_GROUPS : MAX_AUDIO_GROUPS
     if (
       !prior &&
@@ -144,7 +160,7 @@ export class SignedRouteVault implements SignedRouteVaultPort {
     if (replaced && priorId && prior) {
       this.#revokeGroupRoutes(priorId, prior)
       // A provisional URL's failure cannot invalidate a newly authoritative exact URL.
-      this.#invalid.delete(priorId)
+      if (!playerVideo) this.#invalid.delete(priorId)
     }
     const routes: StoredRoute[] = replaced
       ? []
@@ -195,10 +211,19 @@ export class SignedRouteVault implements SignedRouteVaultPort {
             kind: input.kind,
             authorityRevision: ++this.#authoritySerial,
           })
+    const mpd =
+      playerVideo &&
+      admittedSources[0]?.rawIndex === 0 &&
+      admittedSources[0].url === routes[0]?.url &&
+      routes[0]?.selectable &&
+      Number.isSafeInteger(input.height) &&
+      input.height > 0 &&
+      ['avc', 'av1', 'hevc'].includes(input.codec)
     this.#groups.set(
       rep,
       Object.freeze({
         identity,
+        ...(mpd ? { mpdRevision: identity.authorityRevision } : {}),
         height: input.height,
         codec: input.codec.slice(0, 48),
         bandwidth: input.bandwidth,
@@ -214,6 +239,45 @@ export class SignedRouteVault implements SignedRouteVaultPort {
 
   source(representation: RepresentationId): RegisterRepresentationInput['source'] | null {
     return this.#groups.get(representation)?.source ?? null
+  }
+
+  retainPlayerManifest(current?: ReadonlySet<RepresentationId>): void {
+    for (const [rep, group] of this.#groups) {
+      if (
+        group.source !== 'player-mpd' ||
+        group.identity.kind !== 'video' ||
+        !group.routes.length ||
+        current?.has(rep)
+      )
+        continue
+      this.#revokeGroupRoutes(rep, group)
+      // Keep the bounded representation slot and invalidations, not a reusable URL.
+      const { mpdRevision: _retired, ...rest } = group
+      this.#groups.set(
+        rep,
+        Object.freeze({
+          ...rest,
+          identity: Object.freeze({
+            ...group.identity,
+            authorityRevision: ++this.#authoritySerial,
+          }),
+          routes: Object.freeze([]),
+        }),
+      )
+    }
+  }
+
+  mpdRevision(identity: RouteIdentity): number | null {
+    const group = this.#groups.get(identity.representation)
+    return group?.identity === identity ? (group.mpdRevision ?? null) : null
+  }
+
+  mpdEntry(identity: RouteIdentity, url: string): ReturnType<SignedRouteVaultPort['mpdEntry']> {
+    if (!this.mpdRevision(identity) || this.#byUrl.get(url)?.size !== 1) return null
+    const route = this.#groups.get(identity.representation)?.routes.find((row) => row.url === url)
+    return route?.selectable
+      ? Object.freeze({ handle: route.handle, role: route.order === 0 ? 'primary' : 'backup' })
+      : null
   }
 
   isCurrentIdentity(identity: RouteIdentity): boolean {
@@ -463,7 +527,9 @@ export class SignedRouteVault implements SignedRouteVaultPort {
     const trusted = groups.filter((group) => group.source === 'trusted-api')
     if (trusted.some((group) => group.identity.kind === 'video')) return 'video'
     if (trusted.some((group) => group.identity.kind === 'audio')) return 'audio'
-    return groups.some((group) => group.identity.kind === 'video') ? 'video' : null
+    return groups.some((group) => group.identity.kind === 'video' && group.routes.length)
+      ? 'video'
+      : null
   }
 
   groupSummary(representation: RepresentationId): VaultGroupSnapshot | null {

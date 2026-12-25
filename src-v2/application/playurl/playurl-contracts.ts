@@ -36,6 +36,7 @@ export interface PlayurlVaultPort extends Pick<
   | 'identity'
   | 'isCurrentIdentity'
   | 'register'
+  | 'retainPlayerManifest'
   | 'reset'
   | 'rootUrl'
   | 'source'
@@ -55,6 +56,7 @@ export interface PlayurlRoutesPort extends Pick<
   | 'resetEpoch'
 > {}
 export interface PlayurlControllerPort {
+  retirePlayerManifest?(): void
   acceptResponse(context?: PlayurlRequestContext): void
   claimNavigation?(previous: string, next: string, now: number): boolean
   catalogOnly(): boolean
@@ -82,6 +84,7 @@ export interface PlayurlPort {
 }
 
 export interface LifecyclePlayurlPort extends PlayurlPort {
+  retirePlayerManifest?(): void
   lifecycleKey(): string
 }
 

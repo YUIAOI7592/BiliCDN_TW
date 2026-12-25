@@ -108,8 +108,10 @@ export function readVideoSnapshot(
   }
 }
 
-export function clonePlayerManifest(mpd: UnknownRecord): UnknownRecord | null {
-  const cloneList = (value: unknown, limit: number): UnknownRecord[] =>
+export function clonePlayerManifest(
+  mpd: UnknownRecord,
+): { video: UnknownRecord[]; audio: UnknownRecord[] } | null {
+  const cloneList = (value: unknown, limit: number, preservePositions: boolean): UnknownRecord[] =>
     (Array.isArray(value) ? value : []).slice(0, limit).flatMap((item): UnknownRecord[] => {
       if (!isRecord(item)) return []
       const base =
@@ -127,11 +129,12 @@ export function clonePlayerManifest(mpd: UnknownRecord): UnknownRecord | null {
         const count = Math.min(backups.length, PROVISIONAL_SOURCE_SCAN - 1)
         for (let index = 0; index < count; index++) positions.push(backups[index])
       }
-      const urls = positions.filter(
-        (url): url is string =>
-          typeof url === 'string' && url.length > 0 && url.length <= 16 * 1024,
+      const bounded = positions.map((url) =>
+        typeof url === 'string' && url.length <= 16 * 1024 ? url : '',
       )
-      if (!urls.length) return []
+      if (!bounded.some(Boolean)) return []
+      // Keep the raw video slot even if empty. A backup cannot prove a primary.
+      const urls = preservePositions ? bounded : bounded.filter(Boolean)
       const frameRate = declaredFrameRate(item.frame_rate ?? item.frameRate)
       return [
         {
@@ -147,7 +150,7 @@ export function clonePlayerManifest(mpd: UnknownRecord): UnknownRecord | null {
         },
       ]
     })
-  const video = cloneList(mpd.video, 128),
-    audio = cloneList(mpd.audio, 64)
+  const video = cloneList(mpd.video, 128, true),
+    audio = cloneList(mpd.audio, 64, false)
   return video.length || audio.length ? { video, audio } : null
 }

@@ -1,6 +1,59 @@
 {
   "v2.4 播放與網路整合": [
     {
+      "id": "v242-mpd-source",
+      "rule": "只接受當前播放器清單的精確影片來源。頁面提示不取代清單，換簽、移除備站及更換核心撤銷舊授權。",
+      "tests": [
+        ["application", "V242 MPD: a later page hint cannot replace the playing list or plan native=false"],
+        ["application", "V242 MPD: hint cannot borrow exact membership"],
+        ["application", "V242 MPD: alias cannot borrow exact membership"],
+        ["application", "V242 MPD: unknown codec cannot authorize a switch"],
+        ["application", "V242 MPD: renewed signed backups retire an already promoted Native handle"],
+        ["application", "V242 MPD: removed signed backups retire an already promoted Native handle"],
+        ["application", "V242 MPD: a full prior list cannot push a fresh signature out of the exact slots"],
+        ["adapter-boundaries", "V242 MPD: loss and replacement of the core retire an otherwise identical manifest"]
+      ]
+    },
+    {
+      "id": "v242-mpd-backup",
+      "rule": "在原站供片不足時，僅按缺額保留網站已向明列備站要求的影片區間。每次限一筆，未經交付確認不再補樣本，取樣不改親和。",
+      "tests": [
+        ["application", "V242 MPD: only the website can choose to supply a missing backup transfer"],
+        ["application", "V242 MPD: fetch-consumer preserves website backup ranges for 2 missing samples only"],
+        ["application", "V242 MPD: xhr-terminal preserves website backup ranges for 1 missing samples only"],
+        ["application", "V242 MPD: fetch-consumer preserves website backup ranges for 0 missing samples only"],
+        ["application", "V242 MPD: backup abort cannot change route or supply evidence"],
+        ["application", "V242 MPD: fixed cannot start website backup sampling"],
+        ["application", "V242 MPD: adequate cannot start website backup sampling"]
+      ]
+    },
+    {
+      "id": "v242-mpd-delivery",
+      "rule": "1×、2× 的 MPD 試用須確認直達且完整交付，保存後重查優勢，失敗、位移及逾時不能換站或授予分段暫避與重試權限。",
+      "tests": [
+        ["application", "V242 MPD: fetch-consumer 1x native=false commits only a delivered first video range"],
+        ["application", "V242 MPD: fetch-consumer 2x native=true commits only a delivered first video range"],
+        ["application", "V242 MPD: xhr-terminal 1x native=true commits only a delivered first video range"],
+        ["application", "V242 MPD: xhr-terminal 2x native=false commits only a delivered first video range"],
+        ["native-transport", "V242 MPD: pre-opened XHR with shifted body never grants Range or retry rights"],
+        ["native-transport", "V242 MPD: pre-opened XHR with timeout body never grants Range or retry rights"],
+        ["application", "V242 MPD: trial resource denial cannot change route or supply evidence"]
+      ]
+    },
+    {
+      "id": "v242-mpd-lifetime",
+      "rule": "送出前與保存時核對同一清單、影音歸屬、網路分組及操作，重讀相同清單保留冷卻。",
+      "tests": [
+        ["application", "V242 MPD: input shared with another quality before completion cannot change affinity"],
+        ["application", "V242 MPD: target shared with another quality before dispatch cannot change affinity"],
+        ["application", "V242 MPD: list invalidates a trial while saving evidence"],
+        ["application", "V242 MPD: group invalidates a trial while saving evidence"],
+        ["application", "V242 MPD: goal invalidates a trial while saving evidence"],
+        ["application", "V242 MPD: trial ownership expires before dispatch even if the replacement list has the same URL"],
+        ["application", "V242 MPD: rechecking the same video list retains the active identity and switch cooldown"]
+      ]
+    },
+    {
       "id": "v241-fetch-termination",
       "rule": "原生讀取器終止能釋放未再拉取的活動，明確取消須等結算，不得提前確認交付或誤清另一筆傳輸。",
       "tests": [

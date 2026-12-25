@@ -70,6 +70,9 @@ export class PlayurlController implements PlayurlControllerPort {
   active(): boolean {
     return !this.session.get().disabled
   }
+  retirePlayerManifest(): void {
+    this.vault.retainPlayerManifest()
+  }
   lifecycleKey(): string {
     const s = this.session.get()
     return `${s.generation}:${s.epoch}`
@@ -250,6 +253,7 @@ export class PlayurlController implements PlayurlControllerPort {
         this.#responses.delete(this.#responses.values().next().value as string)
     }
     const state = this.session.get()
+    const manifest = source === 'player-mpd' ? new Set<RepresentationId>() : null
     let registeredVideo = false
     for (const [kind, items] of [
       ['video', dash.video],
@@ -275,8 +279,24 @@ export class PlayurlController implements PlayurlControllerPort {
         }
         const primary = item.primary,
           urls = item.urls
+        // A later page read may still need Catalog sanitization, but it cannot
+        // rewrite the active player list, register outputs or preplan its routes.
+        if (source === 'page-hint' && kind === 'video') {
+          const known = this.vault.registeredRepresentation(kind, item.key, item.codec, item.height)
+          if (known && this.vault.source(known) === 'player-mpd' && this.vault.rootUrl(known)) {
+            if (catalogOnly) {
+              const output = this.routes.previewCatalogOutput(
+                admitSources(urls, false).map((row) => row.url),
+                kind,
+              )
+              rewriteItem(item, output?.primary ?? '', output?.backups ?? [])
+            }
+            return
+          }
+        }
         if (!item.progressive && parseMediaUrl(primary)?.kind === 'unknown') {
           const rep = this.#registerItem(item, kind, state, urls, source, () => item.bandwidth)
+          if (rep && kind === 'video') manifest?.add(rep)
           if (rep && source !== 'trusted-api' && this.vault.source(rep) === 'trusted-api') {
             if (source === 'page-hint' && catalogOnly)
               this.#sanitizeKnownItem(item, rep, kind, 'page-hint', false, rewriteItem)
@@ -292,6 +312,7 @@ export class PlayurlController implements PlayurlControllerPort {
         }
         const bandwidth = item.bandwidth
         const rep = this.#registerItem(item, kind, state, urls, source, () => bandwidth)
+        if (rep && kind === 'video') manifest?.add(rep)
         if (rep && kind === 'video') registeredVideo = true
         if (rep && source !== 'trusted-api' && this.vault.source(rep) === 'trusted-api') {
           if (source === 'page-hint' && catalogOnly)
@@ -350,6 +371,7 @@ export class PlayurlController implements PlayurlControllerPort {
       })
     }
     if (!valid()) return null
+    if (manifest) this.vault.retainPlayerManifest(manifest)
     if (ordered && context)
       this.#apiCandidate = {
         context,

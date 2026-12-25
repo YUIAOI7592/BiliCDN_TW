@@ -54,6 +54,7 @@ const payload = (sourceUrl = originalUrl) => ({
 
 interface TimeoutRetryCase {
   readonly native: boolean
+  readonly mpd?: boolean
   readonly grouped?: boolean
   readonly fixed?: boolean
   readonly sourceUrl: string
@@ -339,7 +340,11 @@ async function fixture(
     createRuntimeIds(),
   )
   const playurl = new PlayurlAdapter(new PlayurlController(session, vault, routes))
-  const accepted = playurl.transform(payload(timeoutCase?.sourceUrl), 'trusted-api', 'initial')
+  const accepted = playurl.transform(
+    payload(timeoutCase?.sourceUrl),
+    timeoutCase?.mpd ? 'player-mpd' : 'trusted-api',
+    'initial',
+  )
   assert.equal(accepted.accepted, true)
   const wait = deferred<void>(),
     fetchCalls: string[] = []
@@ -581,6 +586,7 @@ async function timeoutRetryFixture(
   native: boolean,
   fixed = false,
   grouped = false,
+  mpd = false,
 ) {
   const first = native ? 'upos-hz-mirrorakam.akamaized.net' : TRUSTED_CATALOG[0]
   const alternative = 'upos-sz-mirrorbos.bilivideo.com'
@@ -594,6 +600,7 @@ async function timeoutRetryFixture(
     alternative,
     storage,
     grouped,
+    mpd,
   })
   if (native) {
     const chosen = f.routes
@@ -690,6 +697,65 @@ for (const native of [false, true]) {
     assert.deepEqual(f.fetchCalls, [])
   })
 }
+
+for (const result of ['complete', 'shifted', 'aborted', 'timeout', 'redirected', 'short'] as const)
+  test(`V242 MPD: pre-opened XHR with ${result} body never grants Range or retry rights`, async (t) => {
+    const f = await timeoutRetryFixture(t, false, false, true, true)
+    await f.finishWrite()
+    const flush = async () => {
+      await f.finishWrite()
+      await new Promise<void>((resolve) => setImmediate(resolve))
+    }
+    const matching = { 'content-range': 'bytes 65536-131071/262144', 'content-length': '65536' }
+    for (const n of [1, 2]) {
+      const initial = f.open(2500)
+      initial.send()
+      f.clock.advance(20)
+      initial.receiveHeaders(206, matching, initial.url)
+      f.clock.advance(980)
+      initial.completeNative(65536)
+      await flush()
+      await f.evidence.record(f.alternative, 'video', {
+        requestId: 'mpd-alternative-' + n,
+        at: f.now(),
+        source: 'transport',
+        outcome: 'success',
+        throughputMbps: 12,
+        ttfbMs: 10,
+        failureKind: null,
+        bytes: 1500000,
+        elapsedMs: 1000,
+        timingBasis: 'xhr-terminal',
+      })
+    }
+    const trial = f.open(7300)
+    assert.equal(new URL(trial.url).hostname, f.first)
+    f.routes.offerSeekRoute({ rate: 2, current: () => true })
+    trial.send()
+    assert.deepEqual(trial.headers, [['Range', f.range]])
+    assert.deepEqual(trial.sentTimeouts, [7300])
+    assert.equal(new URL(trial.url).hostname, f.alternative)
+    f.clock.advance(20)
+    trial.receiveHeaders(
+      206,
+      result === 'shifted' ? { ...matching, 'content-range': 'bytes 0-65535/262144' } : matching,
+      result === 'redirected' ? trial.url + '&other=1' : trial.url,
+    )
+    assert.equal(f.session.get().affinity?.host, f.first)
+    f.clock.advance(20)
+    if (result === 'timeout') f.clock.advance(7300)
+    else if (result === 'aborted') trial.abort()
+    else trial.completeNative(result === 'short' ? 65535 : 65536)
+    await flush()
+    assert.equal(f.session.get().affinity?.host, result === 'complete' ? f.alternative : f.first)
+    assert.equal(
+      f.evidence.get(f.alternative, 'video')?.samples.length,
+      result === 'complete' ? 3 : 2,
+    )
+    assert.equal(f.routes.snapshot().mediaRanges?.length, 0)
+    assert.equal(trial.nativeSends, 1)
+    assert.deepEqual(f.fetchCalls, [])
+  })
 
 test('V241 seek route: active ownership is independent of quiet and revoked on hook loss', async (t) => {
   const f = await fixture(t)

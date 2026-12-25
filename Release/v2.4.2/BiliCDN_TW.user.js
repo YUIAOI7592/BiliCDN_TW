@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Bilibili CDN 台灣優化
 // @namespace    BiliCDN_TW
-// @version      2.4.1
+// @version      2.4.2
 // @description  台灣 CDN 與播放整合：自動選路、香港節點、起播與健康量測、慢請求重試及三頁控制中心
 // @author       jiyunshi <chocosensei214@gmail.com>
 // @license      MIT
@@ -1270,6 +1270,9 @@
     active() {
       return !this.session.get().disabled;
     }
+    retirePlayerManifest() {
+      this.vault.retainPlayerManifest();
+    }
     lifecycleKey() {
       const s = this.session.get();
       return `${s.generation}:${s.epoch}`;
@@ -1404,6 +1407,7 @@
           this.#responses.delete(this.#responses.values().next().value);
       }
       const state = this.session.get();
+      const manifest = source === "player-mpd" ? /* @__PURE__ */ new Set() : null;
       let registeredVideo = false;
       for (const [kind, items] of [
         ["video", dash.video],
@@ -1428,8 +1432,22 @@
             }
           }
           const primary = item.primary, urls = item.urls;
+          if (source === "page-hint" && kind === "video") {
+            const known = this.vault.registeredRepresentation(kind, item.key, item.codec, item.height);
+            if (known && this.vault.source(known) === "player-mpd" && this.vault.rootUrl(known)) {
+              if (catalogOnly) {
+                const output2 = this.routes.previewCatalogOutput(
+                  admitSources(urls, false).map((row) => row.url),
+                  kind
+                );
+                rewriteItem2(item, output2?.primary ?? "", output2?.backups ?? []);
+              }
+              return;
+            }
+          }
           if (!item.progressive && parseMediaUrl(primary)?.kind === "unknown") {
             const rep2 = this.#registerItem(item, kind, state, urls, source, () => item.bandwidth);
+            if (rep2 && kind === "video") manifest?.add(rep2);
             if (rep2 && source !== "trusted-api" && this.vault.source(rep2) === "trusted-api") {
               if (source === "page-hint" && catalogOnly)
                 this.#sanitizeKnownItem(item, rep2, kind, "page-hint", false, rewriteItem2);
@@ -1443,6 +1461,7 @@
           }
           const bandwidth = item.bandwidth;
           const rep = this.#registerItem(item, kind, state, urls, source, () => bandwidth);
+          if (rep && kind === "video") manifest?.add(rep);
           if (rep && kind === "video") registeredVideo = true;
           if (rep && source !== "trusted-api" && this.vault.source(rep) === "trusted-api") {
             if (source === "page-hint" && catalogOnly)
@@ -1490,6 +1509,7 @@
         });
       }
       if (!valid()) return null;
+      if (manifest) this.vault.retainPlayerManifest(manifest);
       if (ordered && context)
         this.#apiCandidate = {
           context,
@@ -3215,6 +3235,8 @@
       const key = `${input.kind}:${input.key}:${input.codec}:${input.height}`;
       const priorId = this.#byKey.get(key), prior = priorId ? this.#groups.get(priorId) : void 0;
       if (prior?.source === "trusted-api" && input.source !== "trusted-api") return priorId ?? null;
+      if (prior?.mpdRevision && (input.source === "page-hint" || input.source === "transport"))
+        return priorId ?? null;
       const admittedSources = admitSources(input.urls, input.source === "trusted-api");
       const sharedExact = /* @__PURE__ */ new Set();
       for (const route of admittedSources) {
@@ -3238,14 +3260,17 @@
       const refresh = !!prior && input.source === "trusted-api" && prior.source === "trusted-api" && input.refreshTrustedSources === true;
       const refreshed = refresh && (admitted.length !== prior.routes.length || admitted.some((url) => !prior.routes.some((route) => route.url === url)));
       const promoted = !!prior && input.source === "trusted-api" && prior.source !== "trusted-api";
-      const replaced = promoted || refreshed;
+      const playerVideo = input.source === "player-mpd" && input.kind === "video";
+      if (playerVideo && prior?.mpdRevision && admittedSources[0]?.rawIndex === 0 && prior.bandwidth === input.bandwidth && prior.frameRate === declaredFrameRate(input.frameRate) && admitted.length === prior.routes.length && admitted.every((url, index) => prior.routes[index]?.url === url))
+        return priorId ?? null;
+      const replaced = promoted || refreshed || playerVideo && !!prior;
       const cap = input.kind === "video" ? MAX_VIDEO_GROUPS : MAX_AUDIO_GROUPS;
       if (!prior && [...this.#groups.values()].filter((group) => group.identity.kind === input.kind).length >= cap)
         return null;
       const rep = priorId ?? representationId(`${input.kind}:group-${++this.#serial}`);
       if (replaced && priorId && prior) {
         this.#revokeGroupRoutes(priorId, prior);
-        this.#invalid.delete(priorId);
+        if (!playerVideo) this.#invalid.delete(priorId);
       }
       const routes = replaced ? [] : refresh ? admitted.map(
         (url, order) => Object.freeze({ ...prior.routes.find((route) => route.url === url), order })
@@ -3289,10 +3314,12 @@
         kind: input.kind,
         authorityRevision: ++this.#authoritySerial
       });
+      const mpd = playerVideo && admittedSources[0]?.rawIndex === 0 && admittedSources[0].url === routes[0]?.url && routes[0]?.selectable && Number.isSafeInteger(input.height) && input.height > 0 && ["avc", "av1", "hevc"].includes(input.codec);
       this.#groups.set(
         rep,
         Object.freeze({
           identity,
+          ...mpd ? { mpdRevision: identity.authorityRevision } : {},
           height: input.height,
           codec: input.codec.slice(0, 48),
           bandwidth: input.bandwidth,
@@ -3305,6 +3332,34 @@
     }
     source(representation) {
       return this.#groups.get(representation)?.source ?? null;
+    }
+    retainPlayerManifest(current) {
+      for (const [rep, group] of this.#groups) {
+        if (group.source !== "player-mpd" || group.identity.kind !== "video" || !group.routes.length || current?.has(rep))
+          continue;
+        this.#revokeGroupRoutes(rep, group);
+        const { mpdRevision: _retired, ...rest } = group;
+        this.#groups.set(
+          rep,
+          Object.freeze({
+            ...rest,
+            identity: Object.freeze({
+              ...group.identity,
+              authorityRevision: ++this.#authoritySerial
+            }),
+            routes: Object.freeze([])
+          })
+        );
+      }
+    }
+    mpdRevision(identity) {
+      const group = this.#groups.get(identity.representation);
+      return group?.identity === identity ? group.mpdRevision ?? null : null;
+    }
+    mpdEntry(identity, url) {
+      if (!this.mpdRevision(identity) || this.#byUrl.get(url)?.size !== 1) return null;
+      const route = this.#groups.get(identity.representation)?.routes.find((row) => row.url === url);
+      return route?.selectable ? Object.freeze({ handle: route.handle, role: route.order === 0 ? "primary" : "backup" }) : null;
     }
     isCurrentIdentity(identity) {
       return identity.generation === this.#generation && identity.epoch === this.#epoch && this.#groups.get(identity.representation)?.identity === identity;
@@ -3492,7 +3547,7 @@
       const trusted = groups.filter((group) => group.source === "trusted-api");
       if (trusted.some((group) => group.identity.kind === "video")) return "video";
       if (trusted.some((group) => group.identity.kind === "audio")) return "audio";
-      return groups.some((group) => group.identity.kind === "video") ? "video" : null;
+      return groups.some((group) => group.identity.kind === "video" && group.routes.length) ? "video" : null;
     }
     groupSummary(representation) {
       const group = this.#groups.get(representation);
@@ -3567,13 +3622,17 @@
   };
 
   // src-v2/domain/seek-route.ts
-  function seekCapacity(evidence, input) {
+  function transferMetrics(evidence, input) {
     if (evidence?.kind !== "video") return null;
     const samples = evidence.samples.filter(
       (sample) => sample.requestId && sample.source === "transport" && sample.outcome === "success" && sample.timingBasis === input.timingBasis && input.now - sample.at <= FRESH_EVIDENCE_MS && Number.isFinite(sample.ttfbMs) && sampleTiming(sample.bytes, sample.elapsedMs, sample.ttfbMs)
     );
-    const metrics = evidenceMetrics({ ...evidence, samples }, input.now, input.timingBasis);
-    if (metrics.state === "circuit-open" || metrics.capacityConfidence !== "sufficient" || metrics.safeThroughputMbps === null)
+    return evidenceMetrics({ ...evidence, samples }, input.now, input.timingBasis);
+  }
+  __name(transferMetrics, "transferMetrics");
+  function seekCapacity(evidence, input) {
+    const metrics = transferMetrics(evidence, input);
+    if (!metrics || metrics.state === "circuit-open" || metrics.capacityConfidence !== "sufficient" || metrics.safeThroughputMbps === null)
       return null;
     const estimatedCompletionMs = predictCompletionMs(
       input.requestBytes,
@@ -3589,11 +3648,23 @@
     };
   }
   __name(seekCapacity, "seekCapacity");
-  function seekRouteCompletion(input) {
+  function slowOrigin(input) {
     if (!input.grouped || (input.requestBytes ?? 0) < MIN_THROUGHPUT_BYTES || input.timingBasis !== "fetch-consumer" && input.timingBasis !== "xhr-terminal" || !Number.isFinite(input.requiredMbps) || input.requiredMbps <= 0 || input.current?.host === input.candidate?.host)
       return null;
     const current = seekCapacity(input.current, input);
-    if (!current || adequateCapacity(current)) return null;
+    return current && !adequateCapacity(current) ? current : null;
+  }
+  __name(slowOrigin, "slowOrigin");
+  function missingBackupTransfers(input) {
+    if (!slowOrigin(input)) return 0;
+    const metrics = transferMetrics(input.candidate, input);
+    if (metrics?.state === "circuit-open" || metrics?.revalidationRequired) return 0;
+    return Math.max(0, 2 - (metrics?.freshSpeedCount ?? 0));
+  }
+  __name(missingBackupTransfers, "missingBackupTransfers");
+  function seekRouteCompletion(input) {
+    const current = slowOrigin(input);
+    if (!current) return null;
     const next = seekCapacity(input.candidate, input);
     return next && adequateCapacity(next) && improvesSlowRoute(current, next) ? next.estimatedCompletionMs : null;
   }
@@ -4975,6 +5046,7 @@
     #acceptedVideo;
     #moves = /* @__PURE__ */ new Map();
     #seek = null;
+    #backupBudget = null;
     #resetCapacity() {
       this.#seek = null;
       this.#resetSupply();
@@ -4988,6 +5060,7 @@
     }
     networkChanged() {
       this.#seek = null;
+      this.#backupBudget = null;
       this.#networkWork = /* @__PURE__ */ new WeakSet();
       this.#challengeProposals = /* @__PURE__ */ new WeakMap();
       this.#slow.networkChanged();
@@ -5001,6 +5074,7 @@
     }
     resetEpoch() {
       this.#connection.reset(true);
+      this.#backupBudget = null;
       this.#resetCapacity();
       this.#mediaRanges.audio.reset();
       this.#mediaRanges.video.reset();
@@ -5033,6 +5107,7 @@
     }
     invalidateForUserSetting() {
       this.#connection.reset(false);
+      this.#backupBudget = null;
       this.#resetCapacity();
       this.#mediaRanges.audio.reset();
       this.#mediaRanges.video.reset();
@@ -5061,7 +5136,7 @@
     fixedDispatchCurrent(request, applied) {
       const { context, decision } = applied;
       if (!this.#decisionAllowed(decision, context, request.kind)) return false;
-      if (decision.reason === "seek-trial") {
+      if (decision.reason === "seek-trial" || decision.reason === "mpd-backup") {
         const seek = this.#seek;
         const owner = this.#ownership.owner(request);
         return !!owner && seek?.identity === context && seek.trial?.decision === decision && !seek.trial.accepted && this.#trialCurrent(seek, owner) && this.#requested.get("video") === owner;
@@ -5219,9 +5294,17 @@
         const seek = this.#seek;
         if (seek) {
           if (stamped.selectionRevision !== seek.origin.selectionRevision) this.#seek = null;
-          else if (!seek.trial?.request && stamped.mediaRangeEligible && (stamped.expectedBytes ?? 0) >= MIN_THROUGHPUT_BYTES) {
-            if (seek.trial?.decision.id === stamped.decisionId) seek.trial.request = stamped;
-            else this.#seek = null;
+          else if (!seek.trial?.request && (stamped.mediaRangeEligible || stamped.mpdRange) && (stamped.expectedBytes ?? 0) >= MIN_THROUGHPUT_BYTES) {
+            if (seek.trial?.decision.id === stamped.decisionId) {
+              seek.trial.request = stamped;
+              if (!seek.intent && stamped.timingBasis)
+                this.#backupBudget = {
+                  identity: seek.identity,
+                  host: stamped.targetHost,
+                  basis: stamped.timingBasis,
+                  remaining: 0
+                };
+            } else this.#seek = null;
           }
         }
         const move = stamped.decisionId && this.#moves.get(stamped.decisionId);
@@ -5284,7 +5367,7 @@
       const plan = request.representation ? this.#plans.get(request.representation) : null;
       const preparedRetry = this.#retryPermits.applied()?.decision.id === request.decisionId;
       const currentOwner = !owned || this.#ownership.selection?.representation === request.representation && this.#ownership.selection.revision === owned.selectionRevision && (preparedRetry || plan?.id === request.decisionId && owned.routeRevision === this.#planRevisions.get(request.representation));
-      return currentOwner && this.#sameNetwork(owned ?? request) && !this.networkProtected("video") && !settings.disabled && !state.disabled && !settings.fixedHost && (!this.#ownership.selection || this.#ownership.selection.phase === "confirmed") && request.kind === "video" && request.routeType === "catalog-generated" && request.attributionStatus === "matched" && request.generation === state.generation && request.epoch === state.epoch && request.routePolicyRevision === this.#policyRevision && !!request.representation && state.representation === request.representation && request.authorityRevision === this.vault.identity(request.representation)?.authorityRevision;
+      return currentOwner && !request.mpdRange?.temporary && this.#sameNetwork(owned ?? request) && !this.networkProtected("video") && !settings.disabled && !state.disabled && !settings.fixedHost && (!this.#ownership.selection || this.#ownership.selection.phase === "confirmed") && request.kind === "video" && request.routeType === "catalog-generated" && request.attributionStatus === "matched" && request.generation === state.generation && request.epoch === state.epoch && request.routePolicyRevision === this.#policyRevision && !!request.representation && state.representation === request.representation && request.authorityRevision === this.vault.identity(request.representation)?.authorityRevision;
     }
     earlyRetryAlternatives(request, demand) {
       const context = this.#earlyRetryContext(request, demand);
@@ -5426,7 +5509,7 @@
     }
     observePlaybackRate(rate) {
       const next = Number.isFinite(rate) && rate > 0 ? rate : 2;
-      if (this.#seek && this.#seek.intent.rate !== next) this.#seek = null;
+      if (this.#seek && (this.#seek.intent?.rate ?? this.#effectiveRate) !== next) this.#seek = null;
       if (next !== this.#effectiveRate) {
         this.#resetSupply();
         this.#slow.invalidate();
@@ -5882,7 +5965,14 @@
           streamKey: null,
           sourceHost: null
         };
-      const eligible = mediaRange && mediaRange.length === requestBytes && (timingBasis2 === "xhr-terminal" || timingBasis2 === "fetch-consumer") && Number.isSafeInteger(requestBytes) && requestBytes > 0 && this.#isTrustedMediaResource(parsed, startupContext) ? mediaRange : null;
+      let eligible = {};
+      if (mediaRange && mediaRange.length === requestBytes && (timingBasis2 === "xhr-terminal" || timingBasis2 === "fetch-consumer") && Number.isSafeInteger(requestBytes) && requestBytes > 0 && Number.isSafeInteger(mediaRange.start) && Number.isSafeInteger(mediaRange.end) && mediaRange.start >= 0 && mediaRange.end - mediaRange.start + 1 === requestBytes) {
+        if (this.#isTrustedMediaResource(parsed, startupContext)) eligible = { mediaRange };
+        else if (startupContext?.kind === "video" && parsed.kind === "normal" && parsed.replaceable && !this.settings.get().disabled && !this.session.get().disabled && this.vault.mpdEntry(startupContext, parsed.url.href)) {
+          const mpdRevision = this.vault.mpdRevision(startupContext);
+          if (mpdRevision) eligible = { mpdRevision };
+        }
+      }
       if (this.isCatalogOnly() && (trustedPlayurl || this.isBilibiliMedia(url))) {
         return this.#applyCatalogOnly(
           url,
@@ -5936,11 +6026,16 @@
         outputRole
       );
     }
-    #mediaRangeResult(result, eligible) {
-      if (!eligible || !result.url || !result.context || result.decision.action === "block")
+    #mediaRangeResult(result, eligible, mpdRevision) {
+      if (!eligible && !mpdRevision || !result.url || !result.context || result.decision.action === "block")
         return result;
       const target = parseMediaUrl(result.url);
-      return target && target.host === result.decision.host && this.#isTrustedMediaResource(target, result.context) ? { ...result, mediaRangeEligible: true } : result;
+      if (!target || target.host !== result.decision.host || target.kind !== "normal") return result;
+      if (mpdRevision && result.attributionSource === "exact" && this.vault.mpdRevision(result.context) === mpdRevision && (result.decision.routeType === "catalog-generated" ? isCatalogHost(target.host) : this.vault.mpdEntry(result.context, target.url.href))) {
+        const temporary = result.decision.reason === "seek-trial" || result.decision.reason === "mpd-backup";
+        return { ...result, mpdRange: Object.freeze({ revision: mpdRevision, temporary }) };
+      }
+      return eligible && this.#isTrustedMediaResource(target, result.context) ? { ...result, mediaRangeEligible: true } : result;
     }
     #applyUnreplaceable(url, parsed, kindHint, streamKey, reason) {
       const restriction = this.#hardRestriction(parsed.host, kindHint);
@@ -5963,7 +6058,7 @@
     #reuseObservedAffinity(context, outputRole) {
       return context?.kind === "video" && !this.#requestedRepresentations.has(context.representation) && !!this.session.get().affinity && outputRole?.role !== "backup" && !this.settings.get().fixedHost;
     }
-    #applyNormal(url, parsed, kindHint, streamKey, demand, requestBytes = null, timingBasis2, mediaRange = null) {
+    #applyNormal(url, parsed, kindHint, streamKey, demand, requestBytes = null, timingBasis2, ranges = {}) {
       const match = this.vault.match(url);
       const context = match.status === "matched" ? match.context : null;
       const kind = context?.kind ?? kindHint ?? null;
@@ -6002,7 +6097,7 @@
           decision,
           requestBytes,
           timingBasis2,
-          { mediaRange }
+          ranges
         );
       }
       if (!decision || decision.action === "block" || !this.#decisionAllowed(decision, context, kind)) {
@@ -6016,7 +6111,7 @@
             void 0,
             requestBytes,
             timingBasis2,
-            { mediaRange }
+            ranges
           );
         else if (!this.settings.get().fixedHost && !this.#hardRestriction(parsed.host, kind)) {
           decision = this.#pass("unattributed-original-no-preflight", parsed.host, kind ?? "video");
@@ -6046,7 +6141,7 @@
         match,
         outputRole
       );
-      return this.#mediaRangeResult(result, !!mediaRange);
+      return this.#mediaRangeResult(result, !!ranges.mediaRange, ranges.mpdRevision);
     }
     #applyHostLocked(url, parsed, context, streamKey, kind, demand) {
       const original = context ? this.vault.rootUrl(context.representation) ?? url : url;
@@ -6070,7 +6165,7 @@
       this.#remember(decision.id);
       return { decision, url: hard ? null : original, context, streamKey, sourceHost: originalHost };
     }
-    #applyCatalogOnly(url, parsed, kindHint, demand, requestBytes = null, timingBasis2, mediaRange = null) {
+    #applyCatalogOnly(url, parsed, kindHint, demand, requestBytes = null, timingBasis2, ranges = {}) {
       const match = this.vault.match(url), context = match.status === "matched" ? match.context : null;
       const root = context ? this.#catalogSource(context, url) : null;
       const sourceHost = parseMediaUrl(root ?? url)?.host ?? parsed.host;
@@ -6120,7 +6215,7 @@
           decision,
           requestBytes,
           timingBasis2,
-          { mediaRange }
+          ranges
         );
       if (!allowed(decision)) {
         decision = context ? this.#choose(
@@ -6132,7 +6227,7 @@
           void 0,
           requestBytes,
           timingBasis2,
-          { mediaRange }
+          ranges
         ) : this.#catalogOnly(playbackDemand, parsed.host, kind, url);
       }
       if (!decision || decision.action !== "rewrite" || !allowed(decision)) {
@@ -6146,7 +6241,7 @@
       this.#saveAppliedPlan(decision, context, streamKey);
       if (context) this.vault.registerAlias(context.representation, target);
       const result = appliedRoute(decision, target, context, streamKey, sourceHost, match, outputRole);
-      return this.#mediaRangeResult(result, !!mediaRange);
+      return this.#mediaRangeResult(result, !!ranges.mediaRange, ranges.mpdRevision);
     }
     previewCatalogOutput(urls, kind) {
       const fixed = this.settings.get().fixedHost;
@@ -6590,6 +6685,8 @@
         if (trial && (!trial.accepted || !trial.request || !seekTrialMatches(trial.request, observation) || result.type === "success" && !seekTrialDelivered(trial.request, observation)))
           return;
         const trialCurrent = /* @__PURE__ */ __name(() => !!seek && !!trial?.request && valid() && this.#trialCurrent(seek, trial.request), "trialCurrent");
+        const mpdTrial = observation.request?.mpdRange?.temporary === true;
+        if (mpdTrial && (result.type !== "success" || !trialCurrent())) return;
         const canReport = /* @__PURE__ */ __name(() => seek ? trialCurrent() : controlsCurrent(), "canReport");
         if (result.type === "catalog-resource-missing") {
           if (!canReport()) return;
@@ -6703,18 +6800,26 @@
         if (delivered && pending && host === pending.host && sequence > pending.through)
           connection.discard(pending);
         const deliveredTrial = seek && qualifies && sample.ttfbMs !== null && trialCurrent() ? seek : null;
+        if (mpdTrial && !deliveredTrial) return;
         const saved = await this.evidence.commit(
           result.host,
           result.kind,
           result.sample,
           receipt,
-          () => valid() && catalogObserved() && (result.type === "failure" || !expired() && (!outage || connection.current(kind) === outage && controlsCurrent()))
+          () => valid() && catalogObserved() && (!mpdTrial || !!seek && !!trial?.request && this.#trialCurrent(seek, trial.request, true)) && (result.type === "failure" || !expired() && (!outage || connection.current(kind) === outage && controlsCurrent()))
         );
         confirmed = saved.status === "committed";
         this.#circuits.persisted(result.host, result.kind, confirmed);
         if (saved.status === "unconfirmed") throw saved.error ?? Error("Evidence write unconfirmed");
-        if (deliveredTrial && confirmed && valid() && !expired() && !outage && catalogObserved())
+        if (deliveredTrial && confirmed && valid() && !expired() && !outage && catalogObserved() && (!mpdTrial || this.#capacityEvidence(host, kind)?.samples.some(
+          (entry) => entry.requestId === sample.requestId && entry.at === sample.at && entry.source === "transport" && entry.outcome === "success"
+        )))
           this.#commitSeek(deliveredTrial, observation);
+        if (mpdTrial) {
+          if (controlsCurrent() && catalogObserved())
+            this.#confirmObservedTransport(observation, representation);
+          return;
+        }
         if (delivered && context && controlsCurrent() && !expired()) {
           if (outage && connection.current(kind) === outage && sequence > outage.through && confirmed) {
             connection.restore(context, this.#ownership.dispatchSequence);
@@ -6857,7 +6962,7 @@
       return allowed && revision2 === this.#policyRevision && this.session.get().generation === state.generation && this.session.get().epoch === state.epoch && !this.session.get().disabled && !this.settings.get().disabled && this.vault.identity(representation)?.authorityRevision === identity?.authorityRevision;
     }
     #confirmObservedTransport(observation, representation) {
-      if (representation && this.vault.hosts(representation).includes(observation.finalHost)) {
+      if (!observation.request?.mpdRange?.temporary && representation && this.vault.hosts(representation).includes(observation.finalHost)) {
         this.unlockNative(representation, observation.finalHost);
       }
       if (observation.kind === "video") {
@@ -7112,10 +7217,7 @@
         }
       };
     }
-    #choose(context, demand, boundary, failedHost, sourceUrl, reuse, requestBytes = null, timingBasis2, {
-      preview = false,
-      mediaRange = null
-    } = {}) {
+    #choose(context, demand, boundary, failedHost, sourceUrl, reuse, requestBytes = null, timingBasis2, { preview = false, mediaRange = null, mpdRevision } = {}) {
       const settings = this.settings.get();
       const pool = this.#selectionPool(context, settings.catalogOverrides, sourceUrl);
       if (!pool) return this.#block("catalog-unreplaceable", null);
@@ -7178,7 +7280,7 @@
       if (!improvement && auto && allowed && active && !avoided?.has(active.candidate.host) && last?.representation === context.representation && last.authorityRevision === context.authorityRevision && last.routePolicyRevision === this.#policyRevision) {
         if (last.decisionId !== allowed.id || !sourceUrl || !timingBasis2 || timingBasis2 === "probe-reader" || tick === null || this.networkProtected("video"))
           return allowed;
-        if (mediaRange && this.#seek && !this.#seek.trial?.request) {
+        if ((mediaRange || mpdRevision) && this.#seek?.intent && !this.#seek.trial?.request) {
           const trial = this.#seekAlternative(
             this.#seek,
             context,
@@ -7186,11 +7288,25 @@
             input,
             ranking,
             avoided,
-            ranges,
+            mpdRevision ? this.#mediaRanges.video.avoided(context, tick) : ranges,
             allowed,
             tick
           );
           if (trial) return trial;
+        }
+        if (mpdRevision && !this.#seek?.intent && !this.#seek?.trial?.request && !this.#slow.cooldownMs(tick)) {
+          const backup = this.#playerBackup(
+            context,
+            sourceUrl,
+            mpdRevision,
+            input,
+            ranking,
+            avoided,
+            allowed,
+            last,
+            tick
+          );
+          if (backup) return backup;
         }
         improvement = this.#capacityAlternative(
           context,
@@ -7243,14 +7359,17 @@
       const previous = this.#plans.get(origin.representation);
       if (!identity || !previous || previous.id !== origin.decisionId || previous.host !== origin.targetHost || this.#ownership.selection?.phase !== "confirmed" || this.#ownership.selection.revision !== origin.selectionRevision || this.session.get().representation !== origin.representation || !this.evidence.grouped?.())
         return;
-      this.#seek = { intent, identity, previous, origin };
+      const mpdRevision = this.vault.mpdRevision(identity);
+      if (mpdRevision ? !this.#mpdOrigin(origin, mpdRevision) : this.vault.source(identity.representation) !== "trusted-api")
+        return;
+      this.#seek = { intent, identity, previous, origin, mpdRevision };
     }
     #seekCurrent(seek, delivered = false) {
       if (this.#seek !== seek || seek.checking) return false;
       seek.checking = true;
       try {
         const { origin, identity, previous } = seek;
-        return (delivered && seek.intent.owned ? seek.intent.owned() : seek.intent.current()) && this.#connection.online && !this.networkProtected("video") && !this.settings.get().fixedHost && this.recoveryEligible(origin) && this.evidence.grouped?.() === true && this.session.get().representation === identity.representation && this.vault.identity(identity.representation) === identity && this.#plans.get(identity.representation) === previous && this.#planRevisions.get(identity.representation) === origin.routeRevision && this.#ownership.selection?.phase === "confirmed" && this.#ownership.selection.revision === origin.selectionRevision && this.#seek === seek;
+        return (!seek.intent || (delivered && seek.intent.owned ? seek.intent.owned() : seek.intent.current())) && this.#connection.online && !this.networkProtected("video") && !this.settings.get().fixedHost && this.recoveryEligible(origin) && this.evidence.grouped?.() === true && this.session.get().representation === identity.representation && this.vault.identity(identity.representation) === identity && (seek.mpdRevision === null || this.vault.mpdRevision(identity) === seek.mpdRevision) && this.#plans.get(identity.representation) === previous && this.#planRevisions.get(identity.representation) === origin.routeRevision && this.#ownership.selection?.phase === "confirmed" && this.#ownership.selection.revision === origin.selectionRevision && this.#seek === seek;
       } catch {
         return false;
       } finally {
@@ -7260,7 +7379,7 @@
     #trialCurrent(seek, owner, delivered = false) {
       const trial = seek.trial;
       const tick = this.#circuitTick();
-      return tick !== null && trial?.request === owner && owner.kind === "video" && owner.mediaRangeEligible === true && owner.attributionStatus === "matched" && owner.representation === seek.identity.representation && owner.authorityRevision === seek.identity.authorityRevision && owner.routePolicyRevision === this.#policyRevision && owner.selectionRevision === seek.origin.selectionRevision && owner.routeRevision === trial.revision && owner.targetHost === trial.decision.host && owner.decisionId === trial.decision.id && !this.#slow.cooldownMs(tick) && !this.#slow.returning(owner.targetHost, tick) && !this.#mediaRanges.video.avoided(seek.identity, tick)?.has(owner.targetHost) && !this.vault.isInvalid(owner.representation, owner.targetHost) && this.#decisionAllowed(trial.decision, seek.identity, "video") && this.#seekCurrent(seek, delivered);
+      return tick !== null && trial?.request === owner && owner.kind === "video" && (seek.mpdRevision === null ? owner.mediaRangeEligible === true : owner.mpdRange?.revision === seek.mpdRevision && owner.mpdRange.temporary && owner.attributionSource === "exact") && owner.attributionStatus === "matched" && owner.representation === seek.identity.representation && owner.authorityRevision === seek.identity.authorityRevision && owner.routePolicyRevision === this.#policyRevision && owner.selectionRevision === seek.origin.selectionRevision && owner.routeRevision === trial.revision && owner.targetHost === trial.decision.host && owner.decisionId === trial.decision.id && !this.#slow.cooldownMs(tick) && !this.#slow.returning(owner.targetHost, tick) && !this.#mediaRanges.video.avoided(seek.identity, tick)?.has(owner.targetHost) && !this.vault.isInvalid(owner.representation, owner.targetHost) && this.#decisionAllowed(trial.decision, seek.identity, "video") && this.#seekCurrent(seek, delivered) && (seek.mpdRevision === null || this.#mpdTrialCurrent(seek.identity, trial));
     }
     #commitSeek(seek, observation) {
       const trial = seek.trial;
@@ -7268,6 +7387,11 @@
       const tick = this.#circuitTick();
       if (!owner || !trial.accepted || tick === null || !this.#trialCurrent(seek, owner, true)) return;
       const { identity, origin } = seek;
+      if (!seek.intent) {
+        if (this.#backupBudget?.identity === identity && this.#backupBudget.host === owner.targetHost)
+          this.#backupBudget.remaining = seek.backupRemaining ?? 0;
+        return;
+      }
       const comparison = this.#seekComparison(seek, owner.expectedBytes, owner.timingBasis);
       if (!comparison || seekRouteCompletion({
         ...comparison,
@@ -7291,7 +7415,7 @@
       const demand = observedPlaybackDemand(
         "video",
         this.vault.groupSummary(seek.identity.representation)?.bandwidth,
-        seek.intent.rate
+        seek.intent?.rate ?? this.#effectiveRate
       );
       return demand && {
         now: this.clock.now(),
@@ -7302,9 +7426,69 @@
         current: this.#capacityEvidence(seek.origin.targetHost, "video")
       };
     }
+    #mpdOrigin(origin, revision2) {
+      return origin.attributionStatus === "matched" && origin.attributionSource === "exact" && origin.authorityRevision === revision2;
+    }
+    #mpdTrialCurrent(context, trial) {
+      const original = trial.mpdSource && this.vault.resolve(trial.mpdSource, context);
+      if (!original || !this.vault.mpdEntry(context, original)) return false;
+      const decision = trial.decision;
+      const candidate = decision.action === "rewrite" ? decision.candidate : decision.target.type === "selected-original" ? decision.target.candidate : null;
+      return !!candidate && this.#mpdCandidate(context, candidate, original);
+    }
+    #mpdCandidate(context, candidate, source) {
+      if (candidate.type === "catalog-generated") {
+        const equivalent = isCatalogHost(candidate.host) && replaceUrlHost(source, candidate.host);
+        if (!equivalent) return false;
+        const match = this.vault.match(equivalent);
+        return match.source === "path-hint" || match.source === "none" || match.context === context;
+      }
+      const exact = candidate.handle && this.vault.resolve(candidate.handle, context);
+      return !!exact && !!this.vault.mpdEntry(context, exact);
+    }
+    #playerBackup(identity, source, mpdRevision, input, ranking, avoided, previous, origin, tick) {
+      const parsed = parseMediaUrl(source);
+      const basis = input.completionBudget?.timingBasis;
+      const entry = parsed && this.vault.mpdEntry(identity, parsed.url.href);
+      if (!parsed || !basis || !this.#mpdOrigin(origin, mpdRevision) || entry?.role !== "backup" || this.#effectiveRate !== 1 && this.#effectiveRate !== 2)
+        return null;
+      const host = parsed.host;
+      const budget = this.#backupBudget;
+      const ranges = this.#mediaRanges.video.avoided(identity, tick);
+      if (host === origin.targetHost || avoided?.has(host) || ranges?.has(host) || ranges?.has(origin.targetHost) || this.#slow.returning(host, tick) || budget && (budget.identity !== identity || budget.host !== host || budget.basis !== basis || !budget.remaining))
+        return null;
+      const prior = this.#seek;
+      const seek = { intent: null, mpdRevision, identity, previous, origin };
+      const comparison = this.#seekComparison(seek, input.completionBudget?.requestBytes, basis);
+      if (!comparison) return null;
+      const missing = missingBackupTransfers({
+        ...comparison,
+        candidate: this.#capacityEvidence(host, "video")
+      });
+      if (!missing) return null;
+      const choices = ranking.filter(
+        ({ candidate, eligible }) => eligible && candidate.host === host && this.#mpdCandidate(identity, candidate, source) && (candidate.type === "catalog-generated" || candidate.handle && this.vault.resolve(candidate.handle, identity) === parsed.url.href)
+      );
+      if (!choices.length) return null;
+      const choice = this.#chooseAlternative(identity, source, input, choices, this.#nextId());
+      if (!choice || choice.action === "block" || this.#materialize(source, choice, identity) !== parsed.url.href || this.#seek !== prior)
+        return null;
+      const decision = { ...choice, reason: "mpd-backup", ranking };
+      const request = {
+        ...seek,
+        trial: { decision, revision: ++this.#routeSerial, mpdSource: entry.handle },
+        backupRemaining: Math.min(budget?.remaining ?? 2, missing) - 1
+      };
+      this.#seek = request;
+      if (this.#seekCurrent(request)) return decision;
+      if (this.#seek === request) this.#seek = null;
+      return null;
+    }
     #seekAlternative(seek, context, source, input, ranking, avoided, ranges, previous, tick) {
       const from = seek.origin.targetHost;
-      if (context !== seek.identity || previous !== seek.previous || this.#slow.cooldownMs(tick) || ranges?.has(from) || !this.#seekCurrent(seek))
+      const original = seek.mpdRevision && parseMediaUrl(source)?.url.href;
+      const entry = original && this.vault.mpdEntry(context, original);
+      if (context !== seek.identity || seek.mpdRevision !== null && !entry || previous !== seek.previous || this.#slow.cooldownMs(tick) || ranges?.has(from) || !this.#seekCurrent(seek))
         return null;
       const comparison = this.#seekComparison(
         seek,
@@ -7320,7 +7504,7 @@
           ...comparison,
           candidate: this.#capacityEvidence(host, "video")
         });
-        return ms === null ? [] : [{ row, ms }];
+        return ms === null || entry && !this.#mpdCandidate(context, row.candidate, source) ? [] : [{ row, ms }];
       });
       if (!choices.length) return null;
       choices.sort((a, b) => a.ms - b.ms || a.row.candidateOrder - b.row.candidateOrder);
@@ -7334,7 +7518,11 @@
       if (!choice || choice.action === "block" || !this.#seekCurrent(seek) || seek.trial?.request)
         return null;
       const decision = { ...choice, reason: "seek-trial", ranking };
-      seek.trial = { decision, revision: ++this.#routeSerial };
+      seek.trial = {
+        decision,
+        revision: ++this.#routeSerial,
+        ...entry && { mpdSource: entry.handle }
+      };
       return decision;
     }
     #rangeAlternative(context, source, input, ranking, ranges, avoided, from) {
@@ -7538,7 +7726,7 @@
     }
     #saveAppliedPlan(decision, context, streamKey) {
       this.#remember(decision.id);
-      if (decision.reason === "slow-alternative" || decision.reason === "range-alternative" || decision.reason === "seek-trial")
+      if (decision.reason === "slow-alternative" || decision.reason === "range-alternative" || decision.reason === "seek-trial" || decision.reason === "mpd-backup")
         return;
       if (context) {
         this.#savePlan(context.representation, decision);
@@ -10076,6 +10264,9 @@
     static {
       __name(this, "PlayurlAdapter");
     }
+    retirePlayerManifest() {
+      this.controller.retirePlayerManifest?.();
+    }
     lifecycleKey() {
       return this.controller.lifecycleKey();
     }
@@ -11671,7 +11862,7 @@
   }
   __name(readVideoSnapshot, "readVideoSnapshot");
   function clonePlayerManifest(mpd) {
-    const cloneList = /* @__PURE__ */ __name((value, limit) => (Array.isArray(value) ? value : []).slice(0, limit).flatMap((item) => {
+    const cloneList = /* @__PURE__ */ __name((value, limit, preservePositions) => (Array.isArray(value) ? value : []).slice(0, limit).flatMap((item) => {
       if (!isRecord2(item)) return [];
       const base = typeof item.baseUrl === "string" ? item.baseUrl : typeof item.base_url === "string" ? item.base_url : typeof item.url === "string" ? item.url : "";
       const camelBackups = item.backupUrl;
@@ -11681,10 +11872,11 @@
         const count = Math.min(backups.length, PROVISIONAL_SOURCE_SCAN - 1);
         for (let index = 0; index < count; index++) positions.push(backups[index]);
       }
-      const urls = positions.filter(
-        (url) => typeof url === "string" && url.length > 0 && url.length <= 16 * 1024
+      const bounded = positions.map(
+        (url) => typeof url === "string" && url.length <= 16 * 1024 ? url : ""
       );
-      if (!urls.length) return [];
+      if (!bounded.some(Boolean)) return [];
+      const urls = preservePositions ? bounded : bounded.filter(Boolean);
       const frameRate = declaredFrameRate(item.frame_rate ?? item.frameRate);
       return [
         {
@@ -11700,7 +11892,7 @@
         }
       ];
     }), "cloneList");
-    const video = cloneList(mpd.video, 128), audio = cloneList(mpd.audio, 64);
+    const video = cloneList(mpd.video, 128, true), audio = cloneList(mpd.audio, 64, false);
     return video.length || audio.length ? { video, audio } : null;
   }
   __name(clonePlayerManifest, "clonePlayerManifest");
@@ -11731,6 +11923,8 @@
     #controls;
     #buffers;
     #manifestFingerprint = "";
+    #manifestCore = /* @__PURE__ */ new WeakSet();
+    #manifestRead = 0;
     player() {
       try {
         return isRecord2(unsafeWindow.player) ? unsafeWindow.player : null;
@@ -11778,18 +11972,41 @@
       return readVideoSnapshot(this.video(), this.player());
     }
     syncManifest() {
+      const read = ++this.#manifestRead;
+      const lifecycle = this.playurl.lifecycleKey();
       const player = this.player(), core = safeCall(player, "__core"), mpd = safeCall(core, "getMpd");
-      if (!isRecord2(mpd)) return false;
-      const cloned = clonePlayerManifest(mpd);
-      if (!cloned) return false;
-      const fingerprint = `${this.playurl.lifecycleKey()}:${JSON.stringify(cloned)}`;
-      if (fingerprint === this.#manifestFingerprint) return true;
-      const accepted = this.playurl.transform(
-        { code: 0, data: { dash: cloned } },
-        "player-mpd"
-      ).accepted;
-      if (accepted) this.#manifestFingerprint = fingerprint;
-      return accepted;
+      try {
+        const cloned = isRecord2(mpd) ? clonePlayerManifest(mpd) : null;
+        const fingerprint = cloned ? `${lifecycle}:${JSON.stringify(cloned)}` : "";
+        if (read !== this.#manifestRead) return false;
+        if (!isRecord2(core) || !cloned || !cloned.audio.length && !cloned.video.some((item) => item.base_url) || lifecycle !== this.playurl.lifecycleKey()) {
+          this.#retireManifest();
+          return false;
+        }
+        if (!this.#manifestCore.has(core)) this.#retireManifest();
+        if (fingerprint === this.#manifestFingerprint) return true;
+        const accepted = this.playurl.transform(
+          { code: 0, data: { dash: cloned } },
+          "player-mpd"
+        ).accepted;
+        if (read !== this.#manifestRead) return false;
+        if (!accepted || lifecycle !== this.playurl.lifecycleKey()) {
+          this.#retireManifest();
+          return false;
+        }
+        this.#manifestCore.add(core);
+        this.#manifestFingerprint = fingerprint;
+        return true;
+      } catch {
+        if (read === this.#manifestRead) this.#retireManifest();
+        return false;
+      }
+    }
+    #retireManifest() {
+      if (!this.#manifestFingerprint) return;
+      this.#manifestFingerprint = "";
+      this.#manifestCore = /* @__PURE__ */ new WeakSet();
+      this.playurl.retirePlayerManifest?.();
     }
     prepareReload() {
       return this.#controls.prepareReload();
@@ -11838,7 +12055,8 @@
       this.resetBuffer();
       this.#controls.reset();
       this.#media.reset();
-      this.#manifestFingerprint = "";
+      this.#manifestRead++;
+      this.#retireManifest();
     }
   };
 
@@ -12122,7 +12340,7 @@
     }
     // Request-start subscribers and native getters can revoke the prepared target.
     fixedDispatchCurrent(request, applied) {
-      return !this.settings.get().fixedHost && applied.decision.reason !== "slow-alternative" && applied.decision.reason !== "seek-trial" && applied.decision.reason !== "range-alternative" || this.routes.fixedDispatchCurrent(request, applied);
+      return !this.settings.get().fixedHost && applied.decision.reason !== "slow-alternative" && applied.decision.reason !== "seek-trial" && applied.decision.reason !== "mpd-backup" && applied.decision.reason !== "range-alternative" || this.routes.fixedDispatchCurrent(request, applied);
     }
     blocked(method, url, reason) {
       this.#stats.blocked++;
@@ -12206,7 +12424,8 @@
           startedAt,
           expectedBytes: Number.isSafeInteger(expectedBytes) && (expectedBytes ?? 0) > 0 ? expectedBytes : null,
           ...timingBasis2 ? { timingBasis: timingBasis2 } : {},
-          ...applied.mediaRangeEligible ? { mediaRangeEligible: true } : {}
+          ...applied.mediaRangeEligible ? { mediaRangeEligible: true } : {},
+          ...applied.mpdRange ? { mpdRange: applied.mpdRange } : {}
         })
       );
       this.#lastMedia = {
@@ -12330,7 +12549,7 @@
 
   // src-v2/adapters/transport/media-range-response.ts
   function mediaRangeResponse(routes, request, range) {
-    if (!range || !request?.mediaRangeEligible) return null;
+    if (!range || !request?.mediaRangeEligible && !request?.mpdRange?.temporary) return null;
     let reported = false;
     let verdict = null;
     return {
@@ -12342,7 +12561,7 @@
         verdict = classifyMediaRange(range, status, length, interval, delivered);
         if (verdict === "oversized" || verdict === "outside-range" || verdict === "complete") {
           reported = true;
-          routes.noteMediaRange(request, range, verdict);
+          if (request.mediaRangeEligible) routes.noteMediaRange(request, range, verdict);
         }
       },
       issue(status) {
@@ -13694,7 +13913,8 @@
           originalAdd.call(this, "load", load);
           originalAdd.call(this, "error", error);
           meta.onTimeout = timeout;
-          if (mediaRange && meta.request?.mediaRangeEligible) meta.onRangeHeaders = noteRangeHeaders;
+          if (mediaRange && (meta.request?.mediaRangeEligible || meta.request?.mpdRange?.temporary))
+            meta.onRangeHeaders = noteRangeHeaders;
           originalAdd.call(this, "timeout", timeout, true);
           originalAdd.call(this, "abort", abort2);
           meta.cleanup = (terminal) => {

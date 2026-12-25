@@ -14,7 +14,13 @@ import { parseMediaUrl } from '../../domain/url-policy.ts'
 import { PROVISIONAL_SOURCE_SCAN, TRUSTED_SOURCE_SCAN } from '../../domain/source-admission.ts'
 export interface PlayurlIngestionPort extends Pick<
   PlayurlControllerPort,
-  'lifecycleKey' | 'catalogOnly' | 'ingest' | 'active' | 'acceptResponse' | 'claimNavigation'
+  | 'lifecycleKey'
+  | 'catalogOnly'
+  | 'ingest'
+  | 'active'
+  | 'acceptResponse'
+  | 'claimNavigation'
+  | 'retirePlayerManifest'
 > {}
 
 type UnknownRecord = Record<string, unknown>
@@ -50,6 +56,9 @@ const rewriteItem = (item: UnknownRecord, primary: string, backups: readonly str
 
 export class PlayurlAdapter {
   constructor(private readonly controller: PlayurlIngestionPort) {}
+  retirePlayerManifest(): void {
+    this.controller.retirePlayerManifest?.()
+  }
   lifecycleKey(): string {
     return this.controller.lifecycleKey()
   }

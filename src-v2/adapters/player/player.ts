@@ -21,6 +21,8 @@ export class PlayerAdapter {
   readonly #controls: PlayerControlObserver
   readonly #buffers: PlayerBufferSettings
   #manifestFingerprint = ''
+  #manifestCore = new WeakSet<object>()
+  #manifestRead = 0
 
   constructor(
     private readonly playurl: LifecyclePlayurlPort,
@@ -90,20 +92,49 @@ export class PlayerAdapter {
   }
 
   syncManifest(): boolean {
+    const read = ++this.#manifestRead
+    const lifecycle = this.playurl.lifecycleKey()
     const player = this.player(),
       core = safeCall(player, '__core'),
       mpd = safeCall(core, 'getMpd')
-    if (!isRecord(mpd)) return false
-    const cloned = clonePlayerManifest(mpd)
-    if (!cloned) return false
-    const fingerprint = `${this.playurl.lifecycleKey()}:${JSON.stringify(cloned)}`
-    if (fingerprint === this.#manifestFingerprint) return true
-    const accepted = this.playurl.transform(
-      { code: 0, data: { dash: cloned } },
-      'player-mpd',
-    ).accepted
-    if (accepted) this.#manifestFingerprint = fingerprint
-    return accepted
+    try {
+      const cloned = isRecord(mpd) ? clonePlayerManifest(mpd) : null
+      const fingerprint = cloned ? `${lifecycle}:${JSON.stringify(cloned)}` : ''
+      if (read !== this.#manifestRead) return false
+      if (
+        !isRecord(core) ||
+        !cloned ||
+        (!cloned.audio.length && !cloned.video.some((item) => item.base_url)) ||
+        lifecycle !== this.playurl.lifecycleKey()
+      ) {
+        this.#retireManifest()
+        return false
+      }
+      if (!this.#manifestCore.has(core)) this.#retireManifest()
+      if (fingerprint === this.#manifestFingerprint) return true
+      const accepted = this.playurl.transform(
+        { code: 0, data: { dash: cloned } },
+        'player-mpd',
+      ).accepted
+      if (read !== this.#manifestRead) return false
+      if (!accepted || lifecycle !== this.playurl.lifecycleKey()) {
+        this.#retireManifest()
+        return false
+      }
+      this.#manifestCore.add(core)
+      this.#manifestFingerprint = fingerprint
+      return true
+    } catch {
+      if (read === this.#manifestRead) this.#retireManifest()
+      return false
+    }
+  }
+
+  #retireManifest(): void {
+    if (!this.#manifestFingerprint) return
+    this.#manifestFingerprint = ''
+    this.#manifestCore = new WeakSet()
+    this.playurl.retirePlayerManifest?.()
   }
 
   prepareReload() {
@@ -173,6 +204,7 @@ export class PlayerAdapter {
     this.resetBuffer()
     this.#controls.reset()
     this.#media.reset()
-    this.#manifestFingerprint = ''
+    this.#manifestRead++
+    this.#retireManifest()
   }
 }

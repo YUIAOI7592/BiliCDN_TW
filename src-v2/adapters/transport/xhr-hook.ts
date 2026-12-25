@@ -437,7 +437,8 @@ export class XhrHookAdapter {
         originalAdd.call(this, 'load', load)
         originalAdd.call(this, 'error', error)
         meta.onTimeout = timeout
-        if (mediaRange && meta.request?.mediaRangeEligible) meta.onRangeHeaders = noteRangeHeaders
+        if (mediaRange && (meta.request?.mediaRangeEligible || meta.request?.mpdRange?.temporary))
+          meta.onRangeHeaders = noteRangeHeaders
         originalAdd.call(this, 'timeout', timeout, true)
         originalAdd.call(this, 'abort', abort)
         meta.cleanup = (terminal) => {

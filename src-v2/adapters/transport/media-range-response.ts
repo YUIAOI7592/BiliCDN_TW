@@ -9,7 +9,7 @@ export function mediaRangeResponse(
   request: RequestContext | null,
   range: ClosedByteRange | null,
 ) {
-  if (!range || !request?.mediaRangeEligible) return null
+  if (!range || (!request?.mediaRangeEligible && !request?.mpdRange?.temporary)) return null
   let reported = false
   let verdict: ReturnType<typeof classifyMediaRange> | null = null
   return {
@@ -22,7 +22,7 @@ export function mediaRangeResponse(
       if (verdict === 'oversized' || verdict === 'outside-range' || verdict === 'complete') {
         // Publish before calling out so a nested terminal event cannot renew the same avoidance.
         reported = true
-        routes.noteMediaRange(request, range, verdict)
+        if (request.mediaRangeEligible) routes.noteMediaRange(request, range, verdict)
       }
     },
     issue(status: number): MediaRangeIssue | undefined {
