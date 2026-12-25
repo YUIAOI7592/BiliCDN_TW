@@ -8,7 +8,7 @@
 - 修正冷起播備援後重複等待、卡頓短暫恢復後失去重載機會，以及拖曳途中剛好遇到播放檢查就失去選路資格的問題。沒有增加重載次數。
 - 修正部分合法備站被誤擋的情況。僅用內建站時，單站 HTTP 403 不再阻止其他合格站試連。固定模式仍只用指定站。換片後舊請求也不能套用新影片的選路或重試許可。
 - 背景測速在送出前取消時，可歸還仍由自己持有的名額。設定變動只在影響目前選路時重設相關工作。保留停用、禁用節點、儲存錯誤冷卻和跨分頁限制。
-- [受控測試與驗收範圍](https://github.com/YUIAOI7592/BiliCDN_TW/blob/main/docs/TEST_REPORT.md#驗收結論)涵蓋 1× 與 2×。本版未重測實站，先前的 2× 非手動跳位仍另案保留。
+- [受控測試與驗收範圍](https://github.com/YUIAOI7592/BiliCDN_TW/blob/main/docs/TEST_REPORT.md#驗收結論)涵蓋 1× 與 2×。[發布後實站結果](https://github.com/YUIAOI7592/BiliCDN_TW/blob/main/docs/TEST_REPORT.md#v246-iab-r1)另記。先前的 2× 非手動跳位仍另案保留。
 
 ## v2.4.5
 
