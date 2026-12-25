@@ -2,6 +2,8 @@
 
 ## 驗收結論
 
+**v2.4.4 已正式發布並通過公開下載核對。** 首次更新查證時，影片頁仍載入 v2.4.3。新版的順播及拖曳效益尚未實測。
+
 **已用前版正式腳本分別重現兩個阻礙。** 即使有有效分組，內建站回傳 403 後，原線四筆成功仍停在 0／2。沒有 403 但缺少分組時，主站可以確認，卻用不到備站。新版只讓精確符合選定原線的請求參與主站確認，移除分組條件，按需安排一般健康測速。
 
 **實站提速仍需配對。** [前版實站](https://github.com/YUIAOI7592/BiliCDN_TW/blob/main/archive/retired/docs/TEST_REPORT_HISTORY.md#v243-iab-r1)只觀察到鎖定後的結果，沒有捕捉到首次鎖定。1× 與 2× 各次約 4.00 與 5.80 秒的等待不可視為對照組。保留 [v2.4.2 的 2× 外拖超時 FAIL](https://github.com/YUIAOI7592/BiliCDN_TW/blob/main/archive/retired/docs/TEST_REPORT_HISTORY.md#v242-iab-r1)、[站方非手動跳位限制](https://github.com/YUIAOI7592/BiliCDN_TW/blob/main/archive/retired/docs/TEST_REPORT_HISTORY.md#v241-investigation)及掉幀觀察。本次未新增下載中途強制切站、重播或拼接。
@@ -10,7 +12,7 @@
 
 基準為 main 的 `9ec7ec8`，前版標籤為 `47bce68`。使用工作區 Node 24.24.0（`C:\Program Files\WindowsApps\OpenAI.CodexPrimaryRuntime.v26-1221-1159-0_26.1221.1159.0_x64__3k8sg7r9htsxt\dependencies\node\bin\node.exe`）、npm CLI 11.21.3（`C:\Program Files\nodejs\node_modules\npm\bin\npm-cli.js`）及封存用 Python 3.12.16（`C:\Program Files\WindowsApps\OpenAI.CodexPrimaryRuntime.v26-1221-1159-0_26.1221.1159.0_x64__3k8sg7r9htsxt\dependencies\python\python.exe`）。只調整當次程序 PATH。初次工具基準在沙箱內的 Windows 子程序退出碼為 3221225794，獨立重驗 337 案通過，完整測試使用可正常啟動子程序的環境。
 
-18 套共 **2,888 個正式案例**、**171 條[業務契約](https://github.com/YUIAOI7592/BiliCDN_TW/blob/main/tests-v2/business-contracts.json)** 及 **146 個[成品案例](https://github.com/YUIAOI7592/BiliCDN_TW/blob/main/scripts/testing/artifact/v240-cases.mts)**。發行前以 `npm run verify` 核對型別、架構、正式套件、格式、文件、封存、兩次建置、語法、校驗和暫存封裝。正式封裝另核對五個檔案及保護登記。快照不預判公開下載或實站結果。
+18 套共 **2,888 個正式案例**、**171 條[業務契約](https://github.com/YUIAOI7592/BiliCDN_TW/blob/main/tests-v2/business-contracts.json)** 及 **146 個[成品案例](https://github.com/YUIAOI7592/BiliCDN_TW/blob/main/scripts/testing/artifact/v240-cases.mts)**。發行前及封裝登記後的 `npm run verify` 均通過，涵蓋型別、架構、正式套件、格式、文件、封存、兩次建置、語法、校驗和暫存封裝。正式封裝另核對五個檔案及保護登記，並以正式腳本獨立通過 146 個成品案例。快照不預判公開下載或實站結果。
 
 ### 功能盤點與整合
 
@@ -54,9 +56,25 @@
 
 v2.4.3 五份原件共 862,762 bytes，已核對 Git 標籤、四列校驗及保護登記。[公開封存包](https://github.com/YUIAOI7592/BiliCDN_TW/blob/main/archive/retired/bundles/public-release-v2.4.3-2026-12-25.tar.gz)共 202,580 bytes，SHA-256 `527cc79fcefd05d1fd48381c732d0f948f1a2b04e6abbdb7825d7d520e3a81c6`。26 個公開包合計 652 個內容檔及 26 份索引已獨立還原核對。包含上次安裝實測的[完整正文](https://github.com/YUIAOI7592/BiliCDN_TW/blob/main/archive/retired/docs/TEST_REPORT_HISTORY.md#v243-完整正文保存2026-12-25)共 38,496 bytes，逐位元組追加保存。封裝快照截至發行前，公開交付與安裝後續見[現行報告](https://github.com/YUIAOI7592/BiliCDN_TW/blob/main/docs/TEST_REPORT.md)。
 
+### v2.4.4 公開交付核對（2026-12-25）
+
+**通過。** 17:22:11（Asia/Taipei）發布 [v2.4.4 正式版](https://github.com/YUIAOI7592/BiliCDN_TW/releases/tag/v2.4.4)。發布時遠端 main 及標籤均指向 [`1f64679`](https://github.com/YUIAOI7592/BiliCDN_TW/commit/1f64679239d0ad83ad5a1e4ccd6e932a7f401a01)。GitHub latest 為此正式版，唯一附件 `BiliCDN_TW.user.js` 共 718,468 bytes，較 v2.4.3 減少 12,358 bytes。
+
+[公開更新入口](https://github.com/YUIAOI7592/BiliCDN_TW/releases/latest/download/BiliCDN_TW.user.js)匿名下載回應 HTTP 200，腳本版本為 2.4.4。下載內容與建置、正式封裝及標籤中的腳本逐位元組相同，SHA-256 `0e1638be2fb92d57e0b8e72de4a8a0a77b9f228a910099c6326956d33f7b01c0` 也與 GitHub 附件摘要相符。
+
 ## 來源隔離與實際安裝
 
-成品宿主與正式安裝分別判定。瀏覽器來源隔離未執行。正式交付後再核對 Codex 內建瀏覽器與 Tampermonkey 載入，沿用 BV1tFZZBQE57 P1、Auto、1× 及 2× 各 60 秒順播與各一次緩衝內外拖曳。分別記錄派送、完整交付、沿用、恢復及未觸發原因。超過十秒未恢復列失敗，不按十秒完成計算。
+### v2.4.4 更新查證（2026-12-25）
+
+**I-update 未完成，I-ID 查得前版。** 17:22:39 至 17:25:38（Asia/Taipei），以乾淨的 `1f64679` 為基準。Codex 內建瀏覽器開啟公開更新入口後，僅見 Tampermonkey 安裝中繼頁。可操作的分頁及對話框均未出現確認按鈕。沿用同一分頁開啟 BV1tFZZBQE57 P1，在新文件中分離出 Tampermonkey 載入的完整本體，版本為 **2.4.3**，730,826 bytes，SHA-256 與上列前版成品一致。未查證管理器保存副本。
+
+17:25:14.588 讀回真實媒體已靜音、暫停，確認前不列入播放驗收。移除靜音監聽與觀察器，關閉除錯，重查仍靜音暫停後關閉自有分頁。沒有在前版啟動播放或拖曳窗口。
+
+**新版接線、選路、順播、拖曳及效益配對均未執行。** 目前無法透過管理器確認更新或安全切版。成品宿主與正式安裝分別判定。瀏覽器來源隔離未執行。
+
+### 實站驗收條件
+
+確認新版載入後，沿用 BV1tFZZBQE57 P1、Auto、1× 及 2× 各 60 秒順播與各一次緩衝內外拖曳。分別記錄派送、完整交付、沿用、恢復及未觸發原因。超過十秒未恢復列失敗，不按十秒完成計算。
 
 等待效益只有在可安全切版、隔離學習並還原時配對。同片、同畫質、同區間，每倍速各緩衝外 20 對、緩衝內 5 對。兩個倍速都須緩衝外中位等待至少縮短 100 毫秒、P90 不惡化、緩衝內零補發。條件不足時配對列未執行，個別恢復不代表提速。
 

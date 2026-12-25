@@ -10,7 +10,7 @@
 
 ## 版本
 
-- [v2.4.4 共用速度紀錄、主站確認與按需測速（2026-12-25）](TEST_REPORT.md#驗收結論)。
+- [v2.4.4 共用速度紀錄、主站確認與按需測速（2026-12-25）](TEST_REPORT.md#驗收結論)，含[公開交付核對](TEST_REPORT.md#v244-公開交付核對2026-12-25)及[更新查證](TEST_REPORT.md#v244-更新查證2026-12-25)。
 - [v2.4.3 緩衝外拖曳與順播備站取樣（2026-12-25）](../archive/retired/docs/TEST_REPORT_HISTORY.md#v243-完整正文保存2026-12-25)，含[公開交付核對](../archive/retired/docs/TEST_REPORT_HISTORY.md#v243-公開交付核對2026-12-25)及[安裝與實站驗收](../archive/retired/docs/TEST_REPORT_HISTORY.md#v243-iab-r1)。
 - [v2.4.2 播放器清單選路與備站實傳（2026-12-25）](../archive/retired/docs/TEST_REPORT_HISTORY.md#v242-完整正文保存2026-12-25)，含[公開交付核對](../archive/retired/docs/TEST_REPORT_HISTORY.md#v242-公開交付核對2026-12-25)及[安裝與實站驗收](../archive/retired/docs/TEST_REPORT_HISTORY.md#v242-iab-r1)。
 - [v2.4.1 緩衝外首筆影片選路與 Fetch 中止（2026-12-25）](../archive/retired/docs/TEST_REPORT_HISTORY.md#v241-完整正文保存2026-12-25)，含[站方跳位及補發調查](../archive/retired/docs/TEST_REPORT_HISTORY.md#v241-investigation)、[公開交付核對](../archive/retired/docs/TEST_REPORT_HISTORY.md#v241-公開交付核對2026-12-25)及[更新後順播、拖曳與選路限制](../archive/retired/docs/TEST_REPORT_HISTORY.md#v241-iab-r2)。
