@@ -2,6 +2,8 @@
 
 ## 驗收結論
 
+**[v2.4.5 已正式發布](https://github.com/YUIAOI7592/BiliCDN_TW/releases/tag/v2.4.5)，公開更新網址已核驗。**
+
 **本版整合原作者的 [SeekKick](https://github.com/YUIAOI7592/BiliCDN_TW/blob/main/docs/UPSTREAM_MANIFEST.md#v151-與-v240)。** 從最新一次原生 `seeking` 開始計時。100 毫秒後若同一影片仍在尋位，且期間沒有送出影音分段，腳本只補發一次 `seeking`。連續操作只保留最後一次計時。補發與拖曳選路各自判斷。
 
 受控測試確認事件觸發和取消時機。網站收到事件後何時請求資料、緩衝外拖曳等待時間及 2× 實際播放表現，均未在本版實測。保留[既有的 2× 非手動跳位調查](https://github.com/YUIAOI7592/BiliCDN_TW/blob/main/archive/retired/docs/TEST_REPORT_HISTORY.md#v241-investigation)及[緩衝外超時紀錄](https://github.com/YUIAOI7592/BiliCDN_TW/blob/main/archive/retired/docs/TEST_REPORT_HISTORY.md#v242-iab-r1)。
@@ -36,7 +38,11 @@
 
 v2.4.4 五個原件共 848,662 bytes，已完成[公開封存](https://github.com/YUIAOI7592/BiliCDN_TW/blob/main/archive/retired/bundles/public-release-v2.4.4-2026-12-25.tar.gz)與獨立還原。壓縮包共 198,623 bytes，SHA-256 `c2477d873987a725b06d2b2911d83bae91f894ad9da9c1e5c735dbaa6a8092e6`。27 個公開包共 657 個內容檔和 27 份索引。[前版完整驗收正文](https://github.com/YUIAOI7592/BiliCDN_TW/blob/main/archive/retired/docs/TEST_REPORT_HISTORY.md#v244-完整正文保存2026-12-25)共 34,897 bytes，已追加保存。
 
-發行快照只記錄封裝前結果。正式交付紀錄見[現行報告](https://github.com/YUIAOI7592/BiliCDN_TW/blob/main/docs/TEST_REPORT.md#封存與公開交付)。
+### v2.4.5 公開交付核對（2026-12-25）
+
+封裝前及登記五個正式檔案後的 `npm run verify` 均通過。正式腳本另以 `npm run test:artifact` 驗證 152 案全數通過。核對五件原件、建置清單、兩份文件快照、四列校驗及更新網址。推送時遠端 main 與 v2.4.5 同指向 [`1b668f1`](https://github.com/YUIAOI7592/BiliCDN_TW/commit/1b668f1f0c7637674a3990eb10ff3b8e5d8876bb)。本節為發布後追加，標籤和發行快照保持原樣。
+
+[正式版](https://github.com/YUIAOI7592/BiliCDN_TW/releases/tag/v2.4.5)於 `2026-12-25T12:15:17Z` 發布，唯一附件為 `BiliCDN_TW.user.js`。[公開 latest 下載](https://github.com/YUIAOI7592/BiliCDN_TW/releases/latest/download/BiliCDN_TW.user.js)回應 HTTP 200，版本 2.4.5，共 715,736 bytes，SHA-256 `c2731b52fc94fe67bad0e54cad1455cd4f6c8d611734cd517193226857686601`。公開下載內容、標籤及本機正式檔案一致。
 
 ## 來源隔離與實際安裝
 
