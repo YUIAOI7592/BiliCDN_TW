@@ -17,7 +17,7 @@
 
 基準為 `main` 的 `042abb0`，前版標籤為 `c1ec359`。本次使用工作區 Node 24.24.0（`C:\Program Files\WindowsApps\OpenAI.CodexPrimaryRuntime.v26-1221-1159-0_26.1221.1159.0_x64__3k8sg7r9htsxt\dependencies\node\bin\node.exe`）、npm CLI 11.21.3（`C:\Program Files\nodejs\node_modules\npm\bin\npm-cli.js`）及封存用 Python 3.12.16（`C:\Program Files\WindowsApps\OpenAI.CodexPrimaryRuntime.v26-1221-1159-0_26.1221.1159.0_x64__3k8sg7r9htsxt\dependencies\python\python.exe`）。只調整當次程序 PATH。完整測試使用可建立 Windows 檔案連結及執行 Shell 啟動器的環境。
 
-正式測試 18 套共 **2,871 案**、**170 條**[業務契約](https://github.com/YUIAOI7592/BiliCDN_TW/blob/main/tests-v2/business-contracts.json)和 **132 個完整腳本案例**。較前版增加 39 個正式案例、4 條業務契約及 6 個成品案例。發行檢查使用 `npm run verify` 核對型別、架構、測試、格式、文件、封存、兩次一致建置、語法、校驗與暫存封裝。正式原件另核對五檔、建置清單和 SHA-256。
+正式測試 18 套共 **2,871 案**、**170 條**[業務契約](https://github.com/YUIAOI7592/BiliCDN_TW/blob/main/tests-v2/business-contracts.json)和 **132 個完整腳本案例**均通過。較前版增加 39 個正式案例、4 條業務契約及 6 個成品案例。發行檢查使用 `npm run verify` 核對型別、架構、測試、格式、文件、封存、兩次一致建置、語法、校驗與暫存封裝。正式原件另核對五檔、建置清單和 SHA-256。
 
 ### 受控案例
 
@@ -76,6 +76,12 @@ Fetch 完成交付時間受下游讀取影響，不能單憑時間判斷網路�
 ## 封存與公開交付
 
 v2.4.2 五項原件合計 853,722 bytes，已核對原標籤及四列校驗。[公開封存包](https://github.com/YUIAOI7592/BiliCDN_TW/blob/main/archive/retired/bundles/public-release-v2.4.2-2026-12-25.tar.gz)為 199,618 bytes，SHA-256 為 `4caa1824078d0cfc79e4a323bf32c2dfd08cdacd9e11a5175f9659598f20ca64`。25 個公開包的 647 個內容檔與 25 份索引已獨立還原核對。含安裝實測的[前版完整正文](https://github.com/YUIAOI7592/BiliCDN_TW/blob/main/archive/retired/docs/TEST_REPORT_HISTORY.md#v242-完整正文保存2026-12-25)共 32,919 bytes，已逐位元組追加保存。封裝快照截至發行前，後續交付見[現行驗收報告](https://github.com/YUIAOI7592/BiliCDN_TW/blob/main/docs/TEST_REPORT.md)。
+
+### v2.4.3 公開交付核對（2026-12-25）
+
+[正式 Release](https://github.com/YUIAOI7592/BiliCDN_TW/releases/tag/v2.4.3) 於 15:43:50（Asia/Taipei）發布為 latest，無草稿或預發行標記。交付時遠端 main 與標籤 v2.4.3 同指向 [47bce68](https://github.com/YUIAOI7592/BiliCDN_TW/commit/47bce684d23670437d173d0c93db2da13fa015d6)。唯一附件為 `BiliCDN_TW.user.js`。匿名[公開更新入口](https://github.com/YUIAOI7592/BiliCDN_TW/releases/latest/download/BiliCDN_TW.user.js)回應 HTTP 200，版本 2.4.3，730,826 bytes，SHA-256 為 `0297978b713e30aee08bace834260fafd9fbbf91564124b961c0a690c6e29700`。已確認 GitHub 附件摘要、標籤內的原件、建置與封裝一致，公開下載與封裝原件逐位元組相同。
+
+兩輪 `npm run verify` 均通過，第二輪涵蓋正式封裝及其保護登記。每輪通過 2,871 個正式案例、170 條業務契約與 132 個成品案例。另直接以正式成品和指定雜湊執行 132 案，全數通過。無失敗、取消、略過或待辦。`git diff --check` 通過。文件檢查保留七個不可改寫的歷史斷鏈，未查閱私有證據，也未逐一連線檢查外部連結。
 
 ## 來源隔離與實際安裝
 
