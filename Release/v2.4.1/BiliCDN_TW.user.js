@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Bilibili CDN 台灣優化
 // @namespace    BiliCDN_TW
-// @version      2.4.0
+// @version      2.4.1
 // @description  台灣 CDN 與播放整合：自動選路、香港節點、起播與健康量測、慢請求重試及三頁控制中心
 // @author       jiyunshi <chocosensei214@gmail.com>
 // @license      MIT
@@ -2950,6 +2950,9 @@
       const confirmed = !!actual && (payload.generation ? actual.generation === payload.generation && actual.dataRevision === payload.dataRevision : accepted);
       return { confirmed, ...error !== void 0 ? { error } : {} };
     }
+    grouped() {
+      return this.network?.grouped() === true;
+    }
     get(host, kind) {
       const row = this.#payload.records[recordKey(host, kind)];
       return row ? this.network?.project(row) ?? row : null;
@@ -3563,6 +3566,39 @@
     }
   };
 
+  // src-v2/domain/seek-route.ts
+  function seekCapacity(evidence, input) {
+    if (evidence?.kind !== "video") return null;
+    const samples = evidence.samples.filter(
+      (sample) => sample.requestId && sample.source === "transport" && sample.outcome === "success" && sample.timingBasis === input.timingBasis && input.now - sample.at <= FRESH_EVIDENCE_MS && Number.isFinite(sample.ttfbMs) && sampleTiming(sample.bytes, sample.elapsedMs, sample.ttfbMs)
+    );
+    const metrics = evidenceMetrics({ ...evidence, samples }, input.now, input.timingBasis);
+    if (metrics.state === "circuit-open" || metrics.capacityConfidence !== "sufficient" || metrics.safeThroughputMbps === null)
+      return null;
+    const estimatedCompletionMs = predictCompletionMs(
+      input.requestBytes,
+      metrics.safePayloadMbps,
+      metrics.predictionTtfbMs
+    );
+    if (estimatedCompletionMs === null) return null;
+    return {
+      capacityConfidence: metrics.capacityConfidence,
+      safeThroughputMbps: metrics.safeThroughputMbps,
+      demandRatio: metrics.safeThroughputMbps / input.requiredMbps,
+      estimatedCompletionMs
+    };
+  }
+  __name(seekCapacity, "seekCapacity");
+  function seekRouteCompletion(input) {
+    if (!input.grouped || (input.requestBytes ?? 0) < MIN_THROUGHPUT_BYTES || input.timingBasis !== "fetch-consumer" && input.timingBasis !== "xhr-terminal" || !Number.isFinite(input.requiredMbps) || input.requiredMbps <= 0 || input.current?.host === input.candidate?.host)
+      return null;
+    const current = seekCapacity(input.current, input);
+    if (!current || adequateCapacity(current)) return null;
+    const next = seekCapacity(input.candidate, input);
+    return next && adequateCapacity(next) && improvesSlowRoute(current, next) ? next.estimatedCompletionMs : null;
+  }
+  __name(seekRouteCompletion, "seekRouteCompletion");
+
   // src-v2/application/routing/connection-recovery.ts
   var ConnectionRecovery = class {
     static {
@@ -3744,12 +3780,16 @@
     sustained(now, limit = 1) {
       return now !== null && this.#samples.length === 2 && this.#samples.every((s) => s.ratio < limit && now >= s.tick && now - s.tick <= SLOW_WINDOW_MS);
     }
+    // Seeking invalidates buffer samples but never clears a confirmed departure.
+    cooldownMs(now) {
+      const previous = this.#switches.at(-1);
+      return previous ? Math.max(0, previous.tick + SWITCH_GAP_MS - now) : 0;
+    }
     state(now) {
       const last = this.#buffers.at(-1);
       if (!last || now < last.sampledTick || now - last.sampledTick > 2e3) return null;
       const pressured = bufferTrend(this.#buffers) === "pressure";
-      const previous = this.#switches.at(-1);
-      const remaining = previous ? Math.max(0, previous.tick + SWITCH_GAP_MS - now) : 0;
+      const remaining = this.cooldownMs(now);
       return {
         pressured,
         severe: last.playableBufferSec >= STABLE_BUFFER_SEC && this.sustained(now, SLOW_RATIO),
@@ -4801,9 +4841,17 @@
   }
   __name(transportSnapshot, "transportSnapshot");
   function circuitCreditEligible(observation, sample) {
-    return observation.circuitVerified !== false && sample.bytes !== void 0 && sample.bytes >= 65536 && sample.elapsedMs !== void 0 && Number.isFinite(sample.throughputMbps) && (sample.throughputMbps ?? 0) > 0;
+    return observation.circuitVerified !== false && sample.bytes !== void 0 && sample.bytes >= MIN_THROUGHPUT_BYTES && sample.elapsedMs !== void 0 && Number.isFinite(sample.throughputMbps) && (sample.throughputMbps ?? 0) > 0;
   }
   __name(circuitCreditEligible, "circuitCreditEligible");
+  function seekTrialMatches(request, observation) {
+    return observation.kind === "video" && observation.targetHost === request.targetHost && (observation.status === 0 && observation.finalHost === null && observation.outcome === "failure" || observation.finalHost === request.targetHost && observation.responseUrlMatchesRequest === true) && observation.representation === request.representation && observation.decisionId === request.decisionId && observation.routeType === request.routeType && observation.timingBasis === request.timingBasis && (request.timingBasis === "fetch-consumer" || request.timingBasis === "xhr-terminal" && observation.trustedTerminal === true);
+  }
+  __name(seekTrialMatches, "seekTrialMatches");
+  function seekTrialDelivered(request, observation) {
+    return observation.outcome === "success" && observation.status === 206 && !observation.mediaRangeIssue && observation.speedEligible === true && observation.bytes > 0 && observation.bytes === request.expectedBytes;
+  }
+  __name(seekTrialDelivered, "seekTrialDelivered");
   function retryTransportEligible(request, observation) {
     return Number.isSafeInteger(observation.retryVerifiedBytes) && (observation.retryVerifiedBytes ?? 0) >= 64 * 1024 && request.generation === observation.generation && request.epoch === observation.epoch && request.representation === observation.representation && request.kind === observation.kind && request.targetHost === observation.targetHost && observation.kind === "video" && observation.routeType === "catalog-generated" && observation.status === 206 && observation.responseUrlMatchesRequest === true && observation.finalHost === observation.targetHost && observation.bytes >= 64 * 1024 && observation.elapsedMs > 0 && observation.ttfbMs !== null && Number.isFinite(observation.ttfbMs) && observation.ttfbMs >= 0;
   }
@@ -4835,7 +4883,7 @@
           at: observation.completedAt,
           source: "transport",
           outcome: "success",
-          throughputMbps: observation.speedEligible !== false && observation.bytes >= 64 * 1024 && observation.elapsedMs > 0 ? observation.bytes * 8 / observation.elapsedMs / 1e3 : null,
+          throughputMbps: observation.speedEligible !== false && observation.bytes >= MIN_THROUGHPUT_BYTES && observation.elapsedMs > 0 ? observation.bytes * 8 / observation.elapsedMs / 1e3 : null,
           ttfbMs: observation.ttfbMs,
           failureKind: null,
           ...sampleTiming(observation.bytes, observation.elapsedMs, observation.ttfbMs) ?? {}
@@ -4926,7 +4974,9 @@
     #supply = [];
     #acceptedVideo;
     #moves = /* @__PURE__ */ new Map();
+    #seek = null;
     #resetCapacity() {
+      this.#seek = null;
       this.#resetSupply();
       this.#slow.reset();
       this.#moves.clear();
@@ -4937,6 +4987,7 @@
       return () => this.#listeners.delete(listener);
     }
     networkChanged() {
+      this.#seek = null;
       this.#networkWork = /* @__PURE__ */ new WeakSet();
       this.#challengeProposals = /* @__PURE__ */ new WeakMap();
       this.#slow.networkChanged();
@@ -5010,6 +5061,11 @@
     fixedDispatchCurrent(request, applied) {
       const { context, decision } = applied;
       if (!this.#decisionAllowed(decision, context, request.kind)) return false;
+      if (decision.reason === "seek-trial") {
+        const seek = this.#seek;
+        const owner = this.#ownership.owner(request);
+        return !!owner && seek?.identity === context && seek.trial?.decision === decision && !seek.trial.accepted && this.#trialCurrent(seek, owner) && this.#requested.get("video") === owner;
+      }
       if (decision.reason === "range-alternative") {
         const owner = this.#ownership.owner(request);
         const move = this.#rangeMoves.get(decision.id);
@@ -5028,7 +5084,8 @@
       return request.routePolicyRevision === this.#policyRevision && request.generation === state.generation && request.epoch === state.epoch && (!context || this.vault.isCurrentIdentity(context)) && request.targetHost === decision.host && request.targetHost === this.settings.get().fixedHost;
     }
     prepareRequest(request) {
-      const move = request.decisionId && (this.#moves.get(request.decisionId) ?? this.#rangeMoves.get(request.decisionId));
+      const trial = this.#seek?.trial;
+      const move = trial && trial.decision.id === request.decisionId ? trial : this.#moves.get(request.decisionId) ?? this.#rangeMoves.get(request.decisionId);
       return this.#ownership.prepare(
         request,
         (representation) => move ? move.revision : this.#planRevisions.get(representation) ?? 0
@@ -5045,6 +5102,12 @@
       const identity = owner.representation ? this.vault.identity(owner.representation) : null;
       if (identity && (!this.vault.isCurrentIdentity(identity) || identity.authorityRevision !== owner.authorityRevision))
         return;
+      const seek = this.#seek;
+      if (seek?.trial?.request === owner) {
+        if (!seek.trial.accepted && this.#trialCurrent(seek, owner) && this.#requested.get("video") === owner)
+          seek.trial.accepted = true;
+        return;
+      }
       const rangeMove = owner.decisionId && this.#rangeMoves.get(owner.decisionId);
       if (rangeMove) {
         if (!identity || rangeMove.identity !== identity || this.#plans.get(identity.representation) !== rangeMove.previous || owner.routeRevision !== rangeMove.revision || owner.targetHost !== rangeMove.decision.host || this.networkProtected(owner.kind))
@@ -5076,6 +5139,8 @@
     }
     dispatchRejected(request) {
       const owner = this.#ownership.owner(request);
+      if (owner && this.#seek?.trial?.request === owner && !this.#seek.trial.accepted)
+        this.#seek = null;
       if (owner?.kind && (owner.decisionId && this.#rangeMoves.delete(owner.decisionId) || owner.kind === "audio" && this.#rangeParents.has(owner))) {
         const parent = this.#rangeParents.get(owner);
         this.#rangeParents.delete(owner);
@@ -5151,6 +5216,14 @@
         }
       }
       if (stamped.kind === "video") {
+        const seek = this.#seek;
+        if (seek) {
+          if (stamped.selectionRevision !== seek.origin.selectionRevision) this.#seek = null;
+          else if (!seek.trial?.request && stamped.mediaRangeEligible && (stamped.expectedBytes ?? 0) >= MIN_THROUGHPUT_BYTES) {
+            if (seek.trial?.decision.id === stamped.decisionId) seek.trial.request = stamped;
+            else this.#seek = null;
+          }
+        }
         const move = stamped.decisionId && this.#moves.get(stamped.decisionId);
         if (move && current && current !== stamped && current.decisionId === move.decision.id && current.routeRevision === move.revision) {
           move.outer ??= /* @__PURE__ */ new WeakMap();
@@ -5353,6 +5426,7 @@
     }
     observePlaybackRate(rate) {
       const next = Number.isFinite(rate) && rate > 0 ? rate : 2;
+      if (this.#seek && this.#seek.intent.rate !== next) this.#seek = null;
       if (next !== this.#effectiveRate) {
         this.#resetSupply();
         this.#slow.invalidate();
@@ -6325,6 +6399,7 @@
       return { ...row, samples: row.samples.filter((sample) => sample.at > since) };
     }
     noteConnectivity(online) {
+      if (!online) this.#seek = null;
       this.#connection.noteConnectivity(online);
       if (!online) for (const kind of ["video", "audio"]) this.networkStalled(kind);
     }
@@ -6479,6 +6554,7 @@
     async observe(observation) {
       const receipt = this.#ownership.beginObservation(observation);
       if (!receipt) return;
+      const seek = this.#seek?.trial?.request === receipt ? this.#seek : null;
       this.#stepCircuits();
       const terminalTick = this.#circuitTick();
       let credit = null;
@@ -6510,9 +6586,15 @@
         const result = classifyTransportResult(observation);
         if (result.type === "ignore") return;
         if (result.type === "request-rejected") return;
+        const trial = seek?.trial;
+        if (trial && (!trial.accepted || !trial.request || !seekTrialMatches(trial.request, observation) || result.type === "success" && !seekTrialDelivered(trial.request, observation)))
+          return;
+        const trialCurrent = /* @__PURE__ */ __name(() => !!seek && !!trial?.request && valid() && this.#trialCurrent(seek, trial.request), "trialCurrent");
+        const canReport = /* @__PURE__ */ __name(() => seek ? trialCurrent() : controlsCurrent(), "canReport");
         if (result.type === "catalog-resource-missing") {
-          if (!controlsCurrent()) return;
+          if (!canReport()) return;
           this.#markIncompatibleKey(observation.streamKey, observation.targetHost);
+          if (seek) return;
           if (observation.representation && observation.kind)
             this.recover(
               observation.representation,
@@ -6525,8 +6607,9 @@
           return;
         }
         if (result.type === "catalog-forbidden") {
-          if (!controlsCurrent()) return;
+          if (!canReport()) return;
           this.#markIncompatibleKey(observation.streamKey, observation.targetHost);
+          if (seek) return;
           this.#hostLockedStreams.add(observation.streamKey);
           if (observation.kind === "video" && observation.representation)
             this.recoverStartup(
@@ -6539,8 +6622,9 @@
         }
         const representation = observation.representation;
         if (result.type === "native-invalid") {
-          if (!controlsCurrent()) return;
+          if (!canReport()) return;
           this.vault.invalidate(representation, result.host);
+          if (seek) return;
           const demand = this.#demandFor(representation, result.kind);
           this.recover(
             representation,
@@ -6564,11 +6648,11 @@
         if (result.type === "failure") {
           if (networkFailure(sample.failureKind) && (!direct || expired() || sample.failureKind === "timeout" && observation.timingBasis === "xhr-terminal" && (kind === "video" && !observation.nativeXhrTimeout || sequence === void 0 || terminalTick === null)))
             return;
-          if (observation.nativeXhrTimeout === true && observation.status === 0 && result.kind === "video" && result.sample.failureKind === "timeout" && result.host === observation.targetHost && terminalTick !== null && controlsCurrent())
+          if (observation.nativeXhrTimeout === true && observation.status === 0 && result.kind === "video" && result.sample.failureKind === "timeout" && result.host === observation.targetHost && terminalTick !== null && canReport())
             this.#notePendingXhrTimeout(observation, receipt, result.host, terminalTick);
           releaseFailure = this.#circuits.failure(result.host, result.kind);
           if (networkFailure(sample.failureKind)) {
-            if (!context || !controlsCurrent()) return;
+            if (!context || !canReport()) return;
             if (this.networkProtected(kind)) return;
             if (pending && pending.host === host) return;
             const demand = this.#demandFor(context.representation, kind);
@@ -6586,7 +6670,7 @@
               if (controlsCurrent()) this.#protect(context);
               return;
             }
-            if (!controlsCurrent()) return;
+            if (!canReport()) return;
             const revision2 = this.#policyRevision;
             if (terminalTick !== null)
               connection.defer({
@@ -6598,6 +6682,7 @@
                 sample,
                 valid: /* @__PURE__ */ __name(() => valid() && catalogObserved() && revision2 === this.#policyRevision && this.vault.isCurrentIdentity(context), "valid")
               });
+            if (seek) return;
             this.recover(
               context.representation,
               demand,
@@ -6617,6 +6702,7 @@
           return;
         if (delivered && pending && host === pending.host && sequence > pending.through)
           connection.discard(pending);
+        const deliveredTrial = seek && qualifies && sample.ttfbMs !== null && trialCurrent() ? seek : null;
         const saved = await this.evidence.commit(
           result.host,
           result.kind,
@@ -6627,6 +6713,8 @@
         confirmed = saved.status === "committed";
         this.#circuits.persisted(result.host, result.kind, confirmed);
         if (saved.status === "unconfirmed") throw saved.error ?? Error("Evidence write unconfirmed");
+        if (deliveredTrial && confirmed && valid() && !expired() && !outage && catalogObserved())
+          this.#commitSeek(deliveredTrial, observation);
         if (delivered && context && controlsCurrent() && !expired()) {
           if (outage && connection.current(kind) === outage && sequence > outage.through && confirmed) {
             connection.restore(context, this.#ownership.dispatchSequence);
@@ -6687,6 +6775,7 @@
           );
         }
       } finally {
+        if (seek && this.#seek === seek) this.#seek = null;
         this.#pendingXhrTimeouts.delete(receipt);
         releaseFailure?.();
         this.#stepCircuits();
@@ -7089,6 +7178,20 @@
       if (!improvement && auto && allowed && active && !avoided?.has(active.candidate.host) && last?.representation === context.representation && last.authorityRevision === context.authorityRevision && last.routePolicyRevision === this.#policyRevision) {
         if (last.decisionId !== allowed.id || !sourceUrl || !timingBasis2 || timingBasis2 === "probe-reader" || tick === null || this.networkProtected("video"))
           return allowed;
+        if (mediaRange && this.#seek && !this.#seek.trial?.request) {
+          const trial = this.#seekAlternative(
+            this.#seek,
+            context,
+            sourceUrl,
+            input,
+            ranking,
+            avoided,
+            ranges,
+            allowed,
+            tick
+          );
+          if (trial) return trial;
+        }
         improvement = this.#capacityAlternative(
           context,
           sourceUrl,
@@ -7130,6 +7233,108 @@
       this.session.noteDecision(decision.id);
       this.#remember(decision.id);
       this.#emit({ type: "route-planned", at: this.clock.now(), decision });
+      return decision;
+    }
+    offerSeekRoute(intent) {
+      this.#seek = null;
+      const origin = this.#acceptedVideo;
+      if (!intent || intent.rate !== 1 && intent.rate !== 2 || !origin?.representation) return;
+      const identity = this.vault.identity(origin.representation);
+      const previous = this.#plans.get(origin.representation);
+      if (!identity || !previous || previous.id !== origin.decisionId || previous.host !== origin.targetHost || this.#ownership.selection?.phase !== "confirmed" || this.#ownership.selection.revision !== origin.selectionRevision || this.session.get().representation !== origin.representation || !this.evidence.grouped?.())
+        return;
+      this.#seek = { intent, identity, previous, origin };
+    }
+    #seekCurrent(seek, delivered = false) {
+      if (this.#seek !== seek || seek.checking) return false;
+      seek.checking = true;
+      try {
+        const { origin, identity, previous } = seek;
+        return (delivered && seek.intent.owned ? seek.intent.owned() : seek.intent.current()) && this.#connection.online && !this.networkProtected("video") && !this.settings.get().fixedHost && this.recoveryEligible(origin) && this.evidence.grouped?.() === true && this.session.get().representation === identity.representation && this.vault.identity(identity.representation) === identity && this.#plans.get(identity.representation) === previous && this.#planRevisions.get(identity.representation) === origin.routeRevision && this.#ownership.selection?.phase === "confirmed" && this.#ownership.selection.revision === origin.selectionRevision && this.#seek === seek;
+      } catch {
+        return false;
+      } finally {
+        seek.checking = false;
+      }
+    }
+    #trialCurrent(seek, owner, delivered = false) {
+      const trial = seek.trial;
+      const tick = this.#circuitTick();
+      return tick !== null && trial?.request === owner && owner.kind === "video" && owner.mediaRangeEligible === true && owner.attributionStatus === "matched" && owner.representation === seek.identity.representation && owner.authorityRevision === seek.identity.authorityRevision && owner.routePolicyRevision === this.#policyRevision && owner.selectionRevision === seek.origin.selectionRevision && owner.routeRevision === trial.revision && owner.targetHost === trial.decision.host && owner.decisionId === trial.decision.id && !this.#slow.cooldownMs(tick) && !this.#slow.returning(owner.targetHost, tick) && !this.#mediaRanges.video.avoided(seek.identity, tick)?.has(owner.targetHost) && !this.vault.isInvalid(owner.representation, owner.targetHost) && this.#decisionAllowed(trial.decision, seek.identity, "video") && this.#seekCurrent(seek, delivered);
+    }
+    #commitSeek(seek, observation) {
+      const trial = seek.trial;
+      const owner = trial?.request;
+      const tick = this.#circuitTick();
+      if (!owner || !trial.accepted || tick === null || !this.#trialCurrent(seek, owner, true)) return;
+      const { identity, origin } = seek;
+      const comparison = this.#seekComparison(seek, owner.expectedBytes, owner.timingBasis);
+      if (!comparison || seekRouteCompletion({
+        ...comparison,
+        candidate: this.#capacityEvidence(owner.targetHost, "video")
+      }) === null || !this.#trialCurrent(seek, owner, true))
+        return;
+      const decision = { ...trial.decision, reason: "seek-confirmed" };
+      this.#seek = null;
+      this.#plans.set(identity.representation, decision);
+      this.#planRevisions.set(identity.representation, trial.revision);
+      this.#acceptedVideo = owner;
+      this.#supplyOwners.add(owner);
+      this.#mediaRanges.video.accepted(owner, identity, false);
+      this.#slow.started(owner, origin);
+      this.#slow.switched(origin.targetHost, tick, false);
+      this.#latest.set("video", transportSnapshot(observation));
+      this.session.noteDecision(decision.id);
+      this.#emit({ type: "route-planned", at: observation.completedAt, decision });
+    }
+    #seekComparison(seek, requestBytes, timingBasis2) {
+      const demand = observedPlaybackDemand(
+        "video",
+        this.vault.groupSummary(seek.identity.representation)?.bandwidth,
+        seek.intent.rate
+      );
+      return demand && {
+        now: this.clock.now(),
+        grouped: this.evidence.grouped?.() === true,
+        requestBytes: requestBytes ?? null,
+        timingBasis: timingBasis2,
+        requiredMbps: demand.requiredMbps,
+        current: this.#capacityEvidence(seek.origin.targetHost, "video")
+      };
+    }
+    #seekAlternative(seek, context, source, input, ranking, avoided, ranges, previous, tick) {
+      const from = seek.origin.targetHost;
+      if (context !== seek.identity || previous !== seek.previous || this.#slow.cooldownMs(tick) || ranges?.has(from) || !this.#seekCurrent(seek))
+        return null;
+      const comparison = this.#seekComparison(
+        seek,
+        input.completionBudget?.requestBytes,
+        input.completionBudget?.timingBasis
+      );
+      if (!comparison) return null;
+      const choices = ranking.flatMap((row) => {
+        const host = row.candidate.host;
+        if (!row.eligible || host === from || avoided?.has(host) || ranges?.has(host) || this.#slow.returning(host, tick))
+          return [];
+        const ms = seekRouteCompletion({
+          ...comparison,
+          candidate: this.#capacityEvidence(host, "video")
+        });
+        return ms === null ? [] : [{ row, ms }];
+      });
+      if (!choices.length) return null;
+      choices.sort((a, b) => a.ms - b.ms || a.row.candidateOrder - b.row.candidateOrder);
+      const choice = this.#chooseAlternative(
+        context,
+        source,
+        input,
+        choices.map(({ row }) => row),
+        this.#nextId()
+      );
+      if (!choice || choice.action === "block" || !this.#seekCurrent(seek) || seek.trial?.request)
+        return null;
+      const decision = { ...choice, reason: "seek-trial", ranking };
+      seek.trial = { decision, revision: ++this.#routeSerial };
       return decision;
     }
     #rangeAlternative(context, source, input, ranking, ranges, avoided, from) {
@@ -7333,7 +7538,8 @@
     }
     #saveAppliedPlan(decision, context, streamKey) {
       this.#remember(decision.id);
-      if (decision.reason === "slow-alternative" || decision.reason === "range-alternative") return;
+      if (decision.reason === "slow-alternative" || decision.reason === "range-alternative" || decision.reason === "seek-trial")
+        return;
       if (context) {
         this.#savePlan(context.representation, decision);
         this.#requestedRepresentations.add(context.representation);
@@ -8589,6 +8795,7 @@
       __name(this, "RecoveryController");
     }
     #kick = null;
+    #seekRoute = null;
     #pauseAt = 0;
     #hadHealthy = false;
     #lastHealthyTime = 0;
@@ -8610,10 +8817,17 @@
       source: null,
       reloadCount: 0
     });
-    cancelSeekKick() {
+    #cancelWake() {
       const pending = this.#kick;
       this.#kick = null;
       pending?.cancel?.();
+    }
+    cancelSeekKick() {
+      this.#cancelWake();
+      if (this.#seekRoute) {
+        this.#seekRoute = null;
+        this.seek?.onSeekRoute?.(null);
+      }
     }
     captureSeekStart() {
       const seek = this.seek;
@@ -8621,29 +8835,60 @@
       try {
         const at = seek.monotonicNow();
         const quiet = seek.captureQuiet();
-        if (at === null || !Number.isFinite(at) || at < 0 || !quiet || !this.isActive() || this.networkProtected() || this.#token)
+        const route = seek.onSeekRoute ? seek.captureRoute?.() ?? null : null;
+        if (at === null || !Number.isFinite(at) || at < 0 || !quiet && !route || !this.isActive() || this.networkProtected() || this.#token)
           return null;
-        return { at, quiet };
+        return { at, quiet, route };
       } catch {
         return null;
       }
     }
-    offerSeekKick(intent) {
+    offerSeekKick(intent, reason) {
+      if (reason === "landed") return this.#cancelWake();
       this.cancelSeekKick();
       const seek = this.seek;
       if (!intent || !seek || this.#token) return;
       const owner = {};
       this.#kick = owner;
       try {
-        const { at: start2, quiet } = intent.window;
+        const { at: start2, quiet, route } = intent.window;
         const eligible = this.captureEligibility();
-        const active = /* @__PURE__ */ __name(() => this.#kick === owner && !this.#token && this.isActive() && !this.networkProtected() && eligible() && quiet() && this.#kick === owner && !this.#token, "active");
-        if (!active() || !intent.current() || !active()) return;
+        const allowed = /* @__PURE__ */ __name(() => !this.#token && this.isActive() && !this.networkProtected() && eligible() && !this.#token, "allowed");
+        const delay = /* @__PURE__ */ __name(() => {
+          const now = seek.monotonicNow();
+          return now !== null && Number.isFinite(now) && now >= start2 && now - start2 < 100 ? Math.ceil(100 - (now - start2)) : null;
+        }, "delay");
+        if (this.#kick !== owner || !allowed()) return;
+        const wakeable = quiet?.() === true;
+        const routable = route?.() === true;
+        if (!wakeable && !routable || this.#kick !== owner || !intent.current()) return;
+        if (routable && route && seek.onSeekRoute && allowed() && route()) {
+          if (delay() !== null && this.#kick === owner) {
+            const valid = /* @__PURE__ */ __name(() => this.#seekRoute === offer && allowed() && route() && this.#seekRoute === offer, "valid");
+            const check2 = /* @__PURE__ */ __name((read) => () => {
+              try {
+                return valid() && read() && valid();
+              } catch {
+                return false;
+              }
+            }, "check");
+            const offer = {
+              rate: intent.rate,
+              current: check2(intent.current),
+              owned: check2(intent.owned ?? intent.current)
+            };
+            this.#seekRoute = offer;
+            seek.onSeekRoute(offer);
+          }
+        }
+        if (!wakeable || !quiet) return;
+        const active = /* @__PURE__ */ __name(() => this.#kick === owner && allowed() && quiet() && this.#kick === owner && !this.#token, "active");
+        if (!active()) return;
         const check = /* @__PURE__ */ __name(() => {
           try {
             const permit = /* @__PURE__ */ __name(() => {
-              const now2 = seek.monotonicNow();
-              return now2 !== null && now2 - start2 >= 100 && now2 - start2 < 200 && active();
+              const now = seek.monotonicNow();
+              return now !== null && now - start2 >= 100 && now - start2 < 200 && active();
             }, "permit");
             if (permit() && intent.current()) intent.wake(permit);
           } catch {
@@ -8651,9 +8896,9 @@
             if (this.#kick === owner) this.#kick = null;
           }
         }, "check");
-        const now = seek.monotonicNow();
-        if (now === null || !Number.isFinite(now) || now < start2 || now - start2 >= 100) return;
-        owner.cancel = seek.scheduler.timeout(check, Math.ceil(100 - (now - start2)));
+        const remaining = delay();
+        if (remaining === null) return;
+        owner.cancel = seek.scheduler.timeout(check, remaining);
         if (this.#kick !== owner) owner.cancel();
       } catch {
       } finally {
@@ -10728,11 +10973,13 @@
       if (!goal || !start2 || start2.position !== goal.position || start2.playback !== this.#playbackRevision || !notify || !drag.kickCore || goal.core !== drag.kickCore || goal.video !== drag.video || !Number.isFinite(drag.position) || goal.position === drag.position || this.#seek.revision === drag.seekRevision || this.#seek.targetSec !== goal.position)
         return;
       const pointer = this.#seek.pointerRevision, revision2 = this.#seek.revision, playback = this.#playbackRevision, video = drag.video;
-      const owned = /* @__PURE__ */ __name(() => this.#seek.goal === goal && !goal.completed && !this.#seek.drag && this.#seek.pending === null && !this.#seek.internalDepth && pointer === this.#seek.pointerRevision && revision2 === this.#seek.revision && playback === this.#playbackRevision && goal.userRevision === this.#userRevision, "owned");
+      const owned = /* @__PURE__ */ __name(() => this.#seek.goal === goal && !this.#seek.drag && this.#seek.pending === null && !this.#seek.internalDepth && pointer === this.#seek.pointerRevision && revision2 === this.#seek.revision && playback === this.#playbackRevision && goal.userRevision === this.#userRevision, "owned");
       try {
         const { rate, frames } = start2;
+        const atTarget = /* @__PURE__ */ __name(() => video.seeking === true && video.playbackRate === rate && video.currentTime === goal.position, "atTarget");
+        const samePlayback = /* @__PURE__ */ __name(() => owned() && this.#goalCurrent(goal) && !this.#reload.owner() && isRecord2(goal.core) && isRecord2(goal.core.state) && goal.core.state.initialized === true && video.isConnected === true && video.paused === false && video.ended === false && video.error === null && video.playbackRate === rate && Number.isInteger(video.readyState) && video.readyState >= 1 && owned(), "samePlayback");
         const current = /* @__PURE__ */ __name(() => {
-          if (!owned() || !this.#goalCurrent(goal) || this.#reload.owner() || !isRecord2(goal.core) || !isRecord2(goal.core.state) || goal.core.state.initialized !== true || video.isConnected !== true || video.paused !== false || video.ended !== false || video.error !== null || video.seeking !== true || !Number.isInteger(video.readyState) || video.readyState < 1 || video.readyState >= 3 || !Number.isFinite(video.duration) || goal.position < 0 || goal.position >= video.duration || video.playbackRate !== rate || video.currentTime !== goal.position || video.getVideoPlaybackQuality().totalVideoFrames !== frames)
+          if (goal.completed || !samePlayback() || video.readyState >= 3 || !Number.isFinite(video.duration) || goal.position < 0 || goal.position >= video.duration || !atTarget() || video.getVideoPlaybackQuality().totalVideoFrames !== frames)
             return false;
           const ranges = video.buffered, count = ranges.length;
           if (!Number.isSafeInteger(count) || count < 0 || count > 128) return false;
@@ -10741,12 +10988,14 @@
             if (!Number.isFinite(start3) || !Number.isFinite(end) || start3 < 0 || end <= start3 || start3 <= goal.position + 0.05 && end >= goal.position - 0.05)
               return false;
           }
-          return ranges.length === count && owned() && this.#goalCurrent(goal) && owned();
+          return ranges.length === count && owned() && this.#goalCurrent(goal) && atTarget() && !goal.completed && owned();
         }, "current");
         let used = false;
         notify({
           window: start2.window,
+          rate,
           current,
+          owned: /* @__PURE__ */ __name(() => samePlayback() && (video.seeking ? atTarget() : !!goal.baseline) && owned(), "owned"),
           wake: /* @__PURE__ */ __name((permit) => {
             if (used || this.#wakeEvent) return;
             used = true;
@@ -10819,16 +11068,22 @@
           return;
         if (drag?.kickCore && this.#seek.drag === drag) {
           this.#startSeekKick(drag, position, start2);
-        } else if (released && !this.#seek.drag && released.pointer === this.#seek.pointerRevision && released.user === this.#userRevision && released.rate === video.playbackRate && start2.at >= released.window.at && start2.at - released.window.at < 100 && released.window.quiet() && released.drag.video === video && released.drag.player === this.sources.player() && released.drag.lifecycle === this.sources.lifecycleKey() && released.drag.kickCore === safeCall(released.drag.player, "__core") && released.drag.position !== position) {
-          this.#startSeekKick(released.drag, position, start2);
+        } else if (released && !this.#seek.drag && released.pointer === this.#seek.pointerRevision && released.user === this.#userRevision && released.rate === video.playbackRate && start2.at >= released.window.at && start2.at - released.window.at < 100 && released.drag.video === video && released.drag.player === this.sources.player() && released.drag.lifecycle === this.sources.lifecycleKey() && released.drag.kickCore === safeCall(released.drag.player, "__core") && released.drag.position !== position) {
+          const quiet = released.window.quiet?.() ? start2.quiet : null;
+          const route = released.window.route?.() ? start2.route : null;
+          if (!quiet && !route) return;
+          this.#startSeekKick(released.drag, position, { at: start2.at, quiet, route });
           if (!released.drag.start) return;
           this.#setGoal(video, position);
           this.#offerSeekKick(released.drag);
         }
       });
-      this.#inputs.listen(video, "seeked", () => {
+      this.#inputs.listen(video, "seeked", (event) => {
         this.#released = null;
-        this.environment.onSeekRelease?.(null);
+        this.environment.onSeekRelease?.(
+          null,
+          event.isTrusted && !video.seeking ? "landed" : void 0
+        );
         this.#seek.pending = null;
         this.#sampleGoal(video, video.currentTime);
         this.#restores.noteLanding();
@@ -11867,7 +12122,7 @@
     }
     // Request-start subscribers and native getters can revoke the prepared target.
     fixedDispatchCurrent(request, applied) {
-      return !this.settings.get().fixedHost && applied.decision.reason !== "slow-alternative" && applied.decision.reason !== "range-alternative" || this.routes.fixedDispatchCurrent(request, applied);
+      return !this.settings.get().fixedHost && applied.decision.reason !== "slow-alternative" && applied.decision.reason !== "seek-trial" && applied.decision.reason !== "range-alternative" || this.routes.fixedDispatchCurrent(request, applied);
     }
     blocked(method, url, reason) {
       this.#stats.blocked++;
@@ -12371,10 +12626,29 @@
               )
             );
           }, "settle");
+          const failBody = /* @__PURE__ */ __name((controller, error) => {
+            if (settled) return;
+            if (sourceRequest.signal.aborted) {
+              settle("abort");
+              activity.finish();
+            } else settle("failure", "body");
+            controller.error(error);
+          }, "failBody");
           const body = new ReadableStream({
+            start(controller) {
+              self.observeInBackground(
+                reader.closed.then(
+                  () => {
+                    if (!settled) activity.finish();
+                  },
+                  (error) => failBody(controller, error)
+                )
+              );
+            },
             async pull(controller) {
               try {
                 const result2 = await reader.read();
+                if (settled) return;
                 if (result2.done) {
                   settle(
                     response.ok ? "success" : "failure",
@@ -12386,12 +12660,7 @@
                 bytes += result2.value.byteLength;
                 controller.enqueue(result2.value);
               } catch (error) {
-                const signal = sourceRequest.signal;
-                if (signal?.aborted && !settled) {
-                  settle("abort");
-                  activity.finish();
-                } else settle("failure", "body");
-                controller.error(error);
+                failBody(controller, error);
               }
             },
             async cancel(reason2) {
@@ -13733,10 +14002,16 @@
       this.#hookReason = "fetch-and-xhr-verified";
     }
     captureSeekQuiet() {
+      return this.#captureSeek(true);
+    }
+    captureSeekOwnership() {
+      return this.#captureSeek(false);
+    }
+    #captureSeek(requireQuiet) {
       const fetch = this.#fetch, xhr = this.#xhr;
       if (!fetch || !xhr) return null;
       const { generation, epoch } = this.#context.session.get();
-      const quiet = this.#context.mediaActivity.capture(generation, epoch);
+      const quiet = requireQuiet ? this.#context.mediaActivity.capture(generation, epoch) : () => true;
       if (!quiet) return null;
       const current = /* @__PURE__ */ __name(() => {
         try {
@@ -15281,7 +15556,7 @@ ${label2}備用路線：${row.plannedHost}｜${stage}` + (row.responseHost ? `�
     const player = new PlayerAdapter(playurl, {
       scheduler,
       now,
-      onSeekRelease: /* @__PURE__ */ __name((intent) => recovery.offerSeekKick(intent), "onSeekRelease"),
+      onSeekRelease: /* @__PURE__ */ __name((intent, reason) => recovery.offerSeekKick(intent, reason), "onSeekRelease"),
       captureSeekStart: /* @__PURE__ */ __name(() => recovery.captureSeekStart(), "captureSeekStart"),
       isActuallyVisible: /* @__PURE__ */ __name(() => visibility.isActuallyVisible(), "isActuallyVisible"),
       subscribeControlLoss: /* @__PURE__ */ __name((listener) => visibility.subscribeControlLoss(listener), "subscribeControlLoss")
@@ -15299,6 +15574,12 @@ ${label2}備用路線：${row.plannedHost}｜${stage}` + (row.responseHost ? `�
       {
         scheduler,
         monotonicNow,
+        captureRoute: /* @__PURE__ */ __name(() => {
+          const revision2 = network.revision();
+          const owns = network.grouped() && transport.captureSeekOwnership();
+          return owns ? () => owns() && revision2 === network.revision() : null;
+        }, "captureRoute"),
+        onSeekRoute: /* @__PURE__ */ __name((intent) => routes.offerSeekRoute(intent), "onSeekRoute"),
         captureQuiet: /* @__PURE__ */ __name(() => {
           const revision2 = network.revision();
           const quiet = transport.captureSeekQuiet();

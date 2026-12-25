@@ -3,8 +3,9 @@ import assert from 'node:assert/strict'
 import { rankRoutes, type RankRoutesInput } from '../../../src-v2/domain/routing.ts'
 import { emptyEvidence } from '../../../src-v2/domain/evidence.ts'
 import { evaluateEarlyRetry } from '../../../src-v2/domain/early-retry.ts'
-import { type RouteEvidence } from '../../../src-v2/domain/evidence-model.ts'
+import { type EvidenceSample, type RouteEvidence } from '../../../src-v2/domain/evidence-model.ts'
 import { closedRangeLength, predictCompletionMs } from '../../../src-v2/domain/route-completion.ts'
+import { seekRouteCompletion } from '../../../src-v2/domain/seek-route.ts'
 
 const now = 2_000_000_000_000
 function facts(incomplete = false, age = 0, requestBytes: number | null = 65536): RankRoutesInput {
@@ -165,4 +166,165 @@ test('V227 completion: unknown body timing cannot acquire an early retry assessm
   })
   assert.equal(result.eligible, false)
   assert.equal(result.reason, 'alternative-timing')
+})
+
+function seekFacts() {
+  const input = facts(false, 0, 1_000_000)
+  return {
+    grouped: true,
+    now,
+    timingBasis: 'xhr-terminal' as const,
+    requestBytes: 1_000_000,
+    requiredMbps: 15,
+    current: input.evidenceFor('fast-start.example', 'video')!,
+    candidate: input.evidenceFor('fast-body.example', 'video')!,
+  }
+}
+
+test('V241 seek route requires two recent real transfers per video host', () => {
+  const input = seekFacts()
+  const { current, candidate } = input
+  const mixed: RouteEvidence = {
+    ...candidate,
+    samples: [
+      candidate.samples[0]!,
+      { ...candidate.samples[1]!, source: 'challenge', timingBasis: 'probe-reader' },
+    ],
+  }
+  assert.equal(seekRouteCompletion({ ...input, candidate: mixed }), null)
+  assert.equal(seekRouteCompletion(input), 400)
+  for (const host of [current, candidate]) {
+    const [first, second] = host.samples
+    assert.ok(first && second)
+    const { bytes, elapsedMs, timingBasis, ...legacy } = second
+    assert.ok(bytes && elapsedMs && timingBasis)
+    const compare = (changed: EvidenceSample) => {
+      const row = { ...host, samples: [first, changed] }
+      return seekRouteCompletion(
+        host === current ? { ...input, current: row } : { ...input, candidate: row },
+      )
+    }
+    assert.equal(compare({ ...second, at: now - 300_000 }), 400)
+    for (const change of [
+      { at: now - 300_001 },
+      { at: now + 1 },
+      { requestId: first.requestId },
+      { requestId: '' },
+      { bytes: 65_535 },
+      { source: 'challenge' },
+      { timingBasis: 'fetch-consumer' },
+      { outcome: 'failure', failureKind: 'body' },
+      { throughputMbps: null },
+      { ttfbMs: null },
+      { ttfbMs: elapsedMs },
+      { elapsedMs: NaN },
+    ] as const)
+      assert.equal(compare({ ...second, ...change }), null, JSON.stringify(change))
+    assert.equal(compare({ ...legacy, bytes, elapsedMs }), null)
+    assert.equal(compare({ ...legacy, timingBasis, elapsedMs }), null)
+    assert.equal(compare({ ...legacy, timingBasis, bytes }), null)
+  }
+})
+
+test('V241 seek route compares only grouped video transfers with the same timing basis', () => {
+  const input = seekFacts()
+  const { current, candidate } = input
+  assert.equal(seekRouteCompletion({ ...input, grouped: false }), null)
+  assert.equal(seekRouteCompletion({ ...input, current: null }), null)
+  assert.equal(seekRouteCompletion({ ...input, candidate: null }), null)
+  for (const row of [
+    { ...candidate, host: current.host },
+    { ...candidate, kind: 'audio' as const },
+    { ...candidate, circuitUntil: now + 1 },
+    { ...candidate, circuitUntil: now },
+  ])
+    assert.equal(seekRouteCompletion({ ...input, candidate: row }), null)
+  for (const requestBytes of [null, 0, -1, 1.5, Number.MAX_SAFE_INTEGER + 1])
+    assert.equal(seekRouteCompletion({ ...input, requestBytes }), null)
+  for (const requiredMbps of [NaN, 0, -1, Infinity])
+    assert.equal(seekRouteCompletion({ ...input, requiredMbps }), null)
+  for (const timingBasis of ['fetch-consumer', 'probe-reader', undefined] as const) {
+    assert.equal(seekRouteCompletion({ ...input, timingBasis }), null)
+    if (!timingBasis) continue
+    const convert = (row: RouteEvidence) => ({
+      ...row,
+      samples: row.samples.map((sample) => ({ ...sample, timingBasis })),
+    })
+    assert.equal(
+      seekRouteCompletion({
+        ...input,
+        timingBasis,
+        current: convert(current),
+        candidate: convert(candidate),
+      }),
+      timingBasis === 'fetch-consumer' ? 400 : null,
+    )
+  }
+})
+
+test('V241 seek route ignores mixed history but honors a recent slow transfer', () => {
+  const input = seekFacts()
+  const { candidate } = input
+  const slow = {
+    ...candidate.samples[0]!,
+    requestId: 'slower',
+    throughputMbps: 1,
+    elapsedMs: 8000,
+  }
+  const compare = (sample: EvidenceSample) =>
+    seekRouteCompletion({
+      ...input,
+      candidate: { ...candidate, samples: [...candidate.samples, sample] },
+    })
+  assert.equal(compare({ ...slow, at: now - 300_001 }), 400)
+  assert.equal(compare({ ...slow, timingBasis: 'fetch-consumer' }), 400)
+  assert.equal(compare({ ...slow, source: 'challenge' }), 400)
+  assert.equal(compare({ ...slow, outcome: 'failure', failureKind: 'network' }), 400)
+  assert.equal(compare(slow), null)
+  assert.equal(compare({ ...slow, at: now - 1 }), null, 'recovery follows the slower EWMA')
+})
+
+test('V241 seek route requires inadequate supply and both improvement thresholds', () => {
+  const input = seekFacts()
+  assert.equal(seekRouteCompletion({ ...input, requiredMbps: 10 }), null)
+  assert.equal(seekRouteCompletion({ ...input, requiredMbps: 20.01 }), null)
+  assert.equal(seekRouteCompletion({ ...input, requestBytes: 65_536 }), null, 'high response wait')
+  const change = (row: RouteEvidence, elapsedMs: number, ttfbMs: number) => ({
+    ...row,
+    samples: row.samples.map((sample) => ({
+      ...sample,
+      bytes: 65_536,
+      elapsedMs,
+      ttfbMs,
+      throughputMbps: (65_536 * 8) / elapsedMs / 1000,
+    })),
+  })
+  const exact = {
+    ...input,
+    current: change(input.current, 64, 0),
+    candidate: change(input.candidate, 51.2, 0),
+    requiredMbps: 10.24,
+    requestBytes: 65_536,
+  }
+  assert.equal(seekRouteCompletion(exact), 51.2)
+  assert.equal(seekRouteCompletion({ ...exact, requestBytes: 65535 }), null)
+  assert.equal(
+    seekRouteCompletion({
+      ...exact,
+      current: change(input.current, 64, 0.01),
+      requestBytes: 131_072,
+    }),
+    null,
+    'an adequate candidate must still reduce estimated completion by at least 20 percent',
+  )
+  assert.equal(
+    seekRouteCompletion({
+      ...exact,
+      candidate: change(input.candidate, 52, 40),
+      requiredMbps: 9,
+      requestBytes: 1_000_000,
+    }),
+    null,
+    'faster completion alone cannot bypass the throughput threshold',
+  )
 })

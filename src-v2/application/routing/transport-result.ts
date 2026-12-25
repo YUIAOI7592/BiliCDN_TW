@@ -1,5 +1,5 @@
 import { isCatalogHost } from '../../domain/catalog.ts'
-import { sampleTiming } from '../../domain/evidence.ts'
+import { MIN_THROUGHPUT_BYTES, sampleTiming } from '../../domain/evidence.ts'
 import { type EvidenceSample } from '../../domain/evidence-model.ts'
 import { type MediaKind } from '../../domain/model.ts'
 import { type RequestContext, type TransportObservation } from '../../domain/transport-model.ts'
@@ -43,10 +43,47 @@ export function circuitCreditEligible(
   return (
     observation.circuitVerified !== false &&
     sample.bytes !== undefined &&
-    sample.bytes >= 65536 &&
+    sample.bytes >= MIN_THROUGHPUT_BYTES &&
     sample.elapsedMs !== undefined &&
     Number.isFinite(sample.throughputMbps) &&
     (sample.throughputMbps ?? 0) > 0
+  )
+}
+
+/** A failed trial can affect its own host without being the current route. */
+export function seekTrialMatches(
+  request: RequestContext,
+  observation: TransportObservation,
+): boolean {
+  return (
+    observation.kind === 'video' &&
+    observation.targetHost === request.targetHost &&
+    ((observation.status === 0 &&
+      observation.finalHost === null &&
+      observation.outcome === 'failure') ||
+      (observation.finalHost === request.targetHost &&
+        observation.responseUrlMatchesRequest === true)) &&
+    observation.representation === request.representation &&
+    observation.decisionId === request.decisionId &&
+    observation.routeType === request.routeType &&
+    observation.timingBasis === request.timingBasis &&
+    (request.timingBasis === 'fetch-consumer' ||
+      (request.timingBasis === 'xhr-terminal' && observation.trustedTerminal === true))
+  )
+}
+
+/** Only a matched, complete response to the trial's own Range can change affinity. */
+export function seekTrialDelivered(
+  request: RequestContext,
+  observation: TransportObservation,
+): boolean {
+  return (
+    observation.outcome === 'success' &&
+    observation.status === 206 &&
+    !observation.mediaRangeIssue &&
+    observation.speedEligible === true &&
+    observation.bytes > 0 &&
+    observation.bytes === request.expectedBytes
   )
 }
 
@@ -132,7 +169,7 @@ export function classifyTransportResult(observation: TransportObservation): Tran
         outcome: 'success',
         throughputMbps:
           observation.speedEligible !== false &&
-          observation.bytes >= 64 * 1024 &&
+          observation.bytes >= MIN_THROUGHPUT_BYTES &&
           observation.elapsedMs > 0
             ? (observation.bytes * 8) / observation.elapsedMs / 1000
             : null,

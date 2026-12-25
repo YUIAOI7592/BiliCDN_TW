@@ -173,6 +173,7 @@ export class TransportContext {
     return (
       (!this.settings.get().fixedHost &&
         applied.decision.reason !== 'slow-alternative' &&
+        applied.decision.reason !== 'seek-trial' &&
         applied.decision.reason !== 'range-alternative') ||
       this.routes.fixedDispatchCurrent(request, applied)
     )

@@ -79,11 +79,17 @@ export class TransportAdapter {
     this.#hookReason = 'fetch-and-xhr-verified'
   }
   captureSeekQuiet(): (() => boolean) | null {
+    return this.#captureSeek(true)
+  }
+  captureSeekOwnership(): (() => boolean) | null {
+    return this.#captureSeek(false)
+  }
+  #captureSeek(requireQuiet: boolean): (() => boolean) | null {
     const fetch = this.#fetch,
       xhr = this.#xhr
     if (!fetch || !xhr) return null
     const { generation, epoch } = this.#context.session.get()
-    const quiet = this.#context.mediaActivity.capture(generation, epoch)
+    const quiet = requireQuiet ? this.#context.mediaActivity.capture(generation, epoch) : () => true
     if (!quiet) return null
     const current = () => {
       try {

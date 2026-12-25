@@ -16,6 +16,7 @@ import {
   type SeekKickIntent,
   type SeekKickWindow,
   type SeekKickEnvironment,
+  type SeekRouteIntent,
 } from './recovery-contracts.ts'
 import {
   advanceRestore,
@@ -63,6 +64,7 @@ interface RestoreProgressObservation {
 
 export class RecoveryController implements RecoveryPort {
   #kick: { cancel?: () => void } | null = null
+  #seekRoute: SeekRouteIntent | null = null
   #pauseAt = 0
   #hadHealthy = false
   #lastHealthyTime = 0
@@ -94,10 +96,18 @@ export class RecoveryController implements RecoveryPort {
     private readonly seek?: SeekKickEnvironment,
   ) {}
 
-  cancelSeekKick(): void {
+  #cancelWake(): void {
     const pending = this.#kick
     this.#kick = null
     pending?.cancel?.()
+  }
+
+  cancelSeekKick(): void {
+    this.#cancelWake()
+    if (this.#seekRoute) {
+      this.#seekRoute = null
+      this.seek?.onSeekRoute?.(null)
+    }
   }
 
   captureSeekStart(): SeekKickWindow | null {
@@ -106,41 +116,73 @@ export class RecoveryController implements RecoveryPort {
     try {
       const at = seek.monotonicNow()
       const quiet = seek.captureQuiet()
+      const route = seek.onSeekRoute ? (seek.captureRoute?.() ?? null) : null
       if (
         at === null ||
         !Number.isFinite(at) ||
         at < 0 ||
-        !quiet ||
+        (!quiet && !route) ||
         !this.isActive() ||
         this.networkProtected() ||
         this.#token
       )
         return null
-      return { at, quiet }
+      return { at, quiet, route }
     } catch {
       return null
     }
   }
 
-  offerSeekKick(intent: SeekKickIntent | null): void {
+  offerSeekKick(intent: SeekKickIntent | null, reason?: 'landed'): void {
+    // A genuine landing closes the wake window. A verified body may still be saving.
+    if (reason === 'landed') return this.#cancelWake()
     this.cancelSeekKick()
     const seek = this.seek
     if (!intent || !seek || this.#token) return
     const owner: { cancel?: () => void } = {}
     this.#kick = owner
     try {
-      const { at: start, quiet } = intent.window
+      const { at: start, quiet, route } = intent.window
       const eligible = this.captureEligibility()
+      const allowed = () =>
+        !this.#token && this.isActive() && !this.networkProtected() && eligible() && !this.#token
+      const delay = () => {
+        const now = seek.monotonicNow()
+        return now !== null && Number.isFinite(now) && now >= start && now - start < 100
+          ? Math.ceil(100 - (now - start))
+          : null
+      }
+      if (this.#kick !== owner || !allowed()) return
+      const wakeable = quiet?.() === true
+      const routable = route?.() === true
+      // Read the target once for both decisions. A failed observation is final.
+      if ((!wakeable && !routable) || this.#kick !== owner || !intent.current()) return
+      if (routable && route && seek.onSeekRoute && allowed() && route()) {
+        // The first request itself invalidates quiet(). Its route must instead
+        // remain bound to the same pending seek, group and playback policy.
+        if (delay() !== null && this.#kick === owner) {
+          const valid = () =>
+            this.#seekRoute === offer && allowed() && route() && this.#seekRoute === offer
+          const check = (read: () => boolean) => () => {
+            try {
+              return valid() && read() && valid()
+            } catch {
+              return false
+            }
+          }
+          const offer: SeekRouteIntent = {
+            rate: intent.rate,
+            current: check(intent.current),
+            owned: check(intent.owned ?? intent.current),
+          }
+          this.#seekRoute = offer
+          seek.onSeekRoute(offer)
+        }
+      }
+      if (!wakeable || !quiet) return
       const active = () =>
-        this.#kick === owner &&
-        !this.#token &&
-        this.isActive() &&
-        !this.networkProtected() &&
-        eligible() &&
-        quiet() &&
-        this.#kick === owner &&
-        !this.#token
-      if (!active() || !intent.current() || !active()) return
+        this.#kick === owner && allowed() && quiet() && this.#kick === owner && !this.#token
+      if (!active()) return
       const check = (): void => {
         try {
           // v1.5.1 uses observed segment activity after seeking, not a private SDK queue.
@@ -155,9 +197,9 @@ export class RecoveryController implements RecoveryPort {
           if (this.#kick === owner) this.#kick = null
         }
       }
-      const now = seek.monotonicNow()
-      if (now === null || !Number.isFinite(now) || now < start || now - start >= 100) return
-      owner.cancel = seek.scheduler.timeout(check, Math.ceil(100 - (now - start)))
+      const remaining = delay()
+      if (remaining === null) return
+      owner.cancel = seek.scheduler.timeout(check, remaining)
       if (this.#kick !== owner) owner.cancel()
     } catch {
       // The site owns normal seeking when a precondition cannot be read.

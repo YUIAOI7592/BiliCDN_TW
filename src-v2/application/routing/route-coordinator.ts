@@ -1,4 +1,6 @@
 import { RetryEvidence } from './retry-evidence.ts'
+import { type SeekRouteIntent } from '../playback/recovery-contracts.ts'
+import { seekRouteCompletion } from '../../domain/seek-route.ts'
 import type { BufferSupply } from '../../domain/dynamic-buffer.ts'
 import { ConnectionRecovery } from './connection-recovery.ts'
 import {
@@ -16,6 +18,7 @@ import { activePlanSummary, capacityNumbers, selectionSummary } from './route-pr
 import { type ClosedByteRange, type CompletionBudget } from '../../domain/route-completion.ts'
 import {
   controlPlaybackDemand,
+  observedPlaybackDemand,
   type RoutePlaybackFacts,
   type PlaybackDemand,
 } from '../../domain/playback-demand.ts'
@@ -40,6 +43,7 @@ import {
 import {
   evidenceMetrics,
   EVIDENCE_TTL_MS,
+  MIN_THROUGHPUT_BYTES,
   sampleTiming,
   addEvidenceSample,
   emptyEvidence,
@@ -117,10 +121,28 @@ import {
   catalogObservationAllowed,
   circuitCreditEligible,
   retryTransportEligible,
+  seekTrialMatches,
+  seekTrialDelivered,
   classifyTransportResult,
   transportSnapshot,
 } from './transport-result.ts'
 import { type RuntimeIdPort } from '../../platform/runtime-id-port.ts'
+
+interface SeekTrial {
+  readonly decision: Exclude<RouteDecision, { action: 'block' }>
+  readonly revision: number
+  request?: RequestContext
+  accepted?: true
+}
+
+interface SeekOpportunity {
+  readonly intent: SeekRouteIntent
+  readonly origin: RequestContext
+  readonly previous: RouteDecision
+  readonly identity: RouteIdentity
+  checking?: boolean
+  trial?: SeekTrial
+}
 
 interface CapacityProposal {
   outer?: WeakMap<RequestContext, RequestContext>
@@ -193,8 +215,10 @@ export class RouteCoordinator implements RouteCoordinatorPort {
   #supply: { id: string; tick: number; mbps: number }[] = []
   #acceptedVideo: RequestContext | undefined
   #moves = new Map<DecisionId, CapacityProposal>()
+  #seek: SeekOpportunity | null = null
 
   #resetCapacity(): void {
+    this.#seek = null
     this.#resetSupply()
     this.#slow.reset()
     this.#moves.clear()
@@ -217,6 +241,7 @@ export class RouteCoordinator implements RouteCoordinatorPort {
   }
 
   networkChanged(): void {
+    this.#seek = null
     this.#networkWork = new WeakSet()
     this.#challengeProposals = new WeakMap()
     this.#slow.networkChanged()
@@ -294,6 +319,18 @@ export class RouteCoordinator implements RouteCoordinatorPort {
   fixedDispatchCurrent(request: RequestContext, applied: AppliedRouteDecision): boolean {
     const { context, decision } = applied
     if (!this.#decisionAllowed(decision, context, request.kind)) return false
+    if (decision.reason === 'seek-trial') {
+      const seek = this.#seek
+      const owner = this.#ownership.owner(request)
+      return (
+        !!owner &&
+        seek?.identity === context &&
+        seek.trial?.decision === decision &&
+        !seek.trial.accepted &&
+        this.#trialCurrent(seek, owner) &&
+        this.#requested.get('video') === owner
+      )
+    }
     if (decision.reason === 'range-alternative') {
       const owner = this.#ownership.owner(request)
       const move = this.#rangeMoves.get(decision.id)
@@ -346,9 +383,11 @@ export class RouteCoordinator implements RouteCoordinatorPort {
   }
 
   prepareRequest(request: RequestContext): RequestContext {
+    const trial = this.#seek?.trial
     const move =
-      request.decisionId &&
-      (this.#moves.get(request.decisionId) ?? this.#rangeMoves.get(request.decisionId))
+      trial && trial.decision.id === request.decisionId
+        ? trial
+        : (this.#moves.get(request.decisionId) ?? this.#rangeMoves.get(request.decisionId))
     return this.#ownership.prepare(request, (representation) =>
       move ? move.revision : (this.#planRevisions.get(representation) ?? 0),
     )
@@ -386,6 +425,16 @@ export class RouteCoordinator implements RouteCoordinatorPort {
         identity.authorityRevision !== owner.authorityRevision)
     )
       return
+    const seek = this.#seek
+    if (seek?.trial?.request === owner) {
+      if (
+        !seek.trial.accepted &&
+        this.#trialCurrent(seek, owner) &&
+        this.#requested.get('video') === owner
+      )
+        seek.trial.accepted = true
+      return
+    }
     const rangeMove = owner.decisionId && this.#rangeMoves.get(owner.decisionId)
     if (rangeMove) {
       if (
@@ -438,6 +487,8 @@ export class RouteCoordinator implements RouteCoordinatorPort {
 
   dispatchRejected(request: RequestContext): void {
     const owner = this.#ownership.owner(request)
+    if (owner && this.#seek?.trial?.request === owner && !this.#seek.trial.accepted)
+      this.#seek = null
     if (
       owner?.kind &&
       ((owner.decisionId && this.#rangeMoves.delete(owner.decisionId)) ||
@@ -571,6 +622,19 @@ export class RouteCoordinator implements RouteCoordinatorPort {
       }
     }
     if (stamped.kind === 'video') {
+      // XHR may re-evaluate its target while reopening. Only the actual request consumes the offer.
+      const seek = this.#seek
+      if (seek) {
+        if (stamped.selectionRevision !== seek.origin.selectionRevision) this.#seek = null
+        else if (
+          !seek.trial?.request &&
+          stamped.mediaRangeEligible &&
+          (stamped.expectedBytes ?? 0) >= MIN_THROUGHPUT_BYTES
+        ) {
+          if (seek.trial?.decision.id === stamped.decisionId) seek.trial.request = stamped
+          else this.#seek = null
+        }
+      }
       // Reserve the target only during native dispatch. A synchronous rejection rolls it back.
       const move = stamped.decisionId && this.#moves.get(stamped.decisionId)
       if (
@@ -917,6 +981,7 @@ export class RouteCoordinator implements RouteCoordinatorPort {
 
   observePlaybackRate(rate: number): void {
     const next = Number.isFinite(rate) && rate > 0 ? rate : 2
+    if (this.#seek && this.#seek.intent.rate !== next) this.#seek = null
     if (next !== this.#effectiveRate) {
       this.#resetSupply()
       this.#slow.invalidate()
@@ -2467,6 +2532,7 @@ export class RouteCoordinator implements RouteCoordinatorPort {
   }
 
   noteConnectivity(online: boolean): void {
+    if (!online) this.#seek = null
     this.#connection.noteConnectivity(online)
     if (!online) for (const kind of ['video', 'audio'] as const) this.networkStalled(kind)
   }
@@ -2695,6 +2761,7 @@ export class RouteCoordinator implements RouteCoordinatorPort {
   async observe(observation: TransportObservation): Promise<void> {
     const receipt = this.#ownership.beginObservation(observation)
     if (!receipt) return
+    const seek = this.#seek?.trial?.request === receipt ? this.#seek : null
     this.#stepCircuits()
     const terminalTick = this.#circuitTick()
     let credit: { host: string; kind: MediaKind; valid: () => boolean } | null = null
@@ -2753,9 +2820,22 @@ export class RouteCoordinator implements RouteCoordinatorPort {
       const result = classifyTransportResult(observation)
       if (result.type === 'ignore') return
       if (result.type === 'request-rejected') return
+      const trial = seek?.trial
+      if (
+        trial &&
+        (!trial.accepted ||
+          !trial.request ||
+          !seekTrialMatches(trial.request, observation) ||
+          (result.type === 'success' && !seekTrialDelivered(trial.request, observation)))
+      )
+        return
+      const trialCurrent = () =>
+        !!seek && !!trial?.request && valid() && this.#trialCurrent(seek, trial.request)
+      const canReport = () => (seek ? trialCurrent() : controlsCurrent())
       if (result.type === 'catalog-resource-missing') {
-        if (!controlsCurrent()) return
+        if (!canReport()) return
         this.#markIncompatibleKey(observation.streamKey!, observation.targetHost)
+        if (seek) return
         if (observation.representation && observation.kind)
           this.recover(
             observation.representation,
@@ -2768,8 +2848,9 @@ export class RouteCoordinator implements RouteCoordinatorPort {
         return
       }
       if (result.type === 'catalog-forbidden') {
-        if (!controlsCurrent()) return
+        if (!canReport()) return
         this.#markIncompatibleKey(observation.streamKey!, observation.targetHost)
+        if (seek) return
         this.#hostLockedStreams.add(observation.streamKey!)
         if (observation.kind === 'video' && observation.representation)
           this.recoverStartup(
@@ -2782,8 +2863,9 @@ export class RouteCoordinator implements RouteCoordinatorPort {
       }
       const representation = observation.representation
       if (result.type === 'native-invalid') {
-        if (!controlsCurrent()) return
+        if (!canReport()) return
         this.vault.invalidate(representation!, result.host)
+        if (seek) return
         const demand = this.#demandFor(representation, result.kind)
         this.recover(
           representation!,
@@ -2823,12 +2905,12 @@ export class RouteCoordinator implements RouteCoordinatorPort {
           result.sample.failureKind === 'timeout' &&
           result.host === observation.targetHost &&
           terminalTick !== null &&
-          controlsCurrent()
+          canReport()
         )
           this.#notePendingXhrTimeout(observation, receipt, result.host, terminalTick)
         releaseFailure = this.#circuits.failure(result.host, result.kind)
         if (networkFailure(sample.failureKind)) {
-          if (!context || !controlsCurrent()) return
+          if (!context || !canReport()) return
           if (this.networkProtected(kind)) return
           if (pending && pending.host === host) return
           const demand = this.#demandFor(context.representation, kind)
@@ -2851,7 +2933,7 @@ export class RouteCoordinator implements RouteCoordinatorPort {
             if (controlsCurrent()) this.#protect(context)
             return
           }
-          if (!controlsCurrent()) return
+          if (!canReport()) return
           const revision = this.#policyRevision
           if (terminalTick !== null)
             connection.defer({
@@ -2867,6 +2949,8 @@ export class RouteCoordinator implements RouteCoordinatorPort {
                 revision === this.#policyRevision &&
                 this.vault.isCurrentIdentity(context),
             })
+          // The trial never displaced the working plan. Await the next independent delivery.
+          if (seek) return
           this.recover(
             context.representation,
             demand,
@@ -2899,6 +2983,8 @@ export class RouteCoordinator implements RouteCoordinatorPort {
         return
       if (delivered && pending && host === pending.host && sequence > pending.through)
         connection.discard(pending)
+      const deliveredTrial =
+        seek && qualifies && sample.ttfbMs !== null && trialCurrent() ? seek : null
       const saved = await this.evidence.commit(
         result.host,
         result.kind,
@@ -2914,6 +3000,8 @@ export class RouteCoordinator implements RouteCoordinatorPort {
       confirmed = saved.status === 'committed'
       this.#circuits.persisted(result.host, result.kind, confirmed)
       if (saved.status === 'unconfirmed') throw saved.error ?? Error('Evidence write unconfirmed')
+      if (deliveredTrial && confirmed && valid() && !expired() && !outage && catalogObserved())
+        this.#commitSeek(deliveredTrial, observation)
       if (delivered && context && controlsCurrent() && !expired()) {
         if (
           outage &&
@@ -3010,6 +3098,7 @@ export class RouteCoordinator implements RouteCoordinatorPort {
         )
       }
     } finally {
+      if (seek && this.#seek === seek) this.#seek = null
       this.#pendingXhrTimeouts.delete(receipt)
       releaseFailure?.()
       this.#stepCircuits()
@@ -3734,6 +3823,21 @@ export class RouteCoordinator implements RouteCoordinatorPort {
         this.networkProtected('video')
       )
         return allowed
+      if (mediaRange && this.#seek && !this.#seek.trial?.request) {
+        const trial = this.#seekAlternative(
+          this.#seek,
+          context,
+          sourceUrl,
+          input,
+          ranking,
+          avoided,
+          ranges,
+          allowed,
+          tick,
+        )
+        // The selected host is local to this one request until the body is delivered.
+        if (trial) return trial
+      }
       improvement = this.#capacityAlternative(
         context,
         sourceUrl,
@@ -3790,6 +3894,188 @@ export class RouteCoordinator implements RouteCoordinatorPort {
     this.session.noteDecision(decision.id)
     this.#remember(decision.id)
     this.#emit({ type: 'route-planned', at: this.clock.now(), decision })
+    return decision
+  }
+
+  offerSeekRoute(intent: SeekRouteIntent | null): void {
+    this.#seek = null
+    const origin = this.#acceptedVideo
+    if (!intent || (intent.rate !== 1 && intent.rate !== 2) || !origin?.representation) return
+    const identity = this.vault.identity(origin.representation)
+    const previous = this.#plans.get(origin.representation)
+    if (
+      !identity ||
+      !previous ||
+      previous.id !== origin.decisionId ||
+      previous.host !== origin.targetHost ||
+      this.#ownership.selection?.phase !== 'confirmed' ||
+      this.#ownership.selection.revision !== origin.selectionRevision ||
+      this.session.get().representation !== origin.representation ||
+      !this.evidence.grouped?.()
+    )
+      return
+    this.#seek = { intent, identity, previous, origin }
+  }
+
+  #seekCurrent(seek: SeekOpportunity, delivered = false): boolean {
+    if (this.#seek !== seek || seek.checking) return false
+    seek.checking = true
+    try {
+      const { origin, identity, previous } = seek
+      return (
+        (delivered && seek.intent.owned ? seek.intent.owned() : seek.intent.current()) &&
+        this.#connection.online &&
+        !this.networkProtected('video') &&
+        !this.settings.get().fixedHost &&
+        this.recoveryEligible(origin) &&
+        this.evidence.grouped?.() === true &&
+        this.session.get().representation === identity.representation &&
+        this.vault.identity(identity.representation) === identity &&
+        this.#plans.get(identity.representation) === previous &&
+        this.#planRevisions.get(identity.representation) === origin.routeRevision &&
+        this.#ownership.selection?.phase === 'confirmed' &&
+        this.#ownership.selection.revision === origin.selectionRevision &&
+        this.#seek === seek
+      )
+    } catch {
+      return false
+    } finally {
+      seek.checking = false
+    }
+  }
+
+  #trialCurrent(seek: SeekOpportunity, owner: RequestContext, delivered = false): boolean {
+    const trial = seek.trial
+    const tick = this.#circuitTick()
+    return (
+      tick !== null &&
+      trial?.request === owner &&
+      owner.kind === 'video' &&
+      owner.mediaRangeEligible === true &&
+      owner.attributionStatus === 'matched' &&
+      owner.representation === seek.identity.representation &&
+      owner.authorityRevision === seek.identity.authorityRevision &&
+      owner.routePolicyRevision === this.#policyRevision &&
+      owner.selectionRevision === seek.origin.selectionRevision &&
+      owner.routeRevision === trial.revision &&
+      owner.targetHost === trial.decision.host &&
+      owner.decisionId === trial.decision.id &&
+      !this.#slow.cooldownMs(tick) &&
+      !this.#slow.returning(owner.targetHost, tick) &&
+      !this.#mediaRanges.video.avoided(seek.identity, tick)?.has(owner.targetHost) &&
+      !this.vault.isInvalid(owner.representation, owner.targetHost) &&
+      this.#decisionAllowed(trial.decision, seek.identity, 'video') &&
+      this.#seekCurrent(seek, delivered)
+    )
+  }
+
+  #commitSeek(seek: SeekOpportunity, observation: TransportObservation): void {
+    const trial = seek.trial
+    const owner = trial?.request
+    const tick = this.#circuitTick()
+    if (!owner || !trial.accepted || tick === null || !this.#trialCurrent(seek, owner, true)) return
+    const { identity, origin } = seek
+    const comparison = this.#seekComparison(seek, owner.expectedBytes, owner.timingBasis)
+    if (
+      !comparison ||
+      seekRouteCompletion({
+        ...comparison,
+        candidate: this.#capacityEvidence(owner.targetHost, 'video'),
+      }) === null ||
+      !this.#trialCurrent(seek, owner, true)
+    )
+      return
+    const decision = { ...trial.decision, reason: 'seek-confirmed' }
+    this.#seek = null
+    this.#plans.set(identity.representation, decision)
+    this.#planRevisions.set(identity.representation, trial.revision)
+    this.#acceptedVideo = owner
+    this.#supplyOwners.add(owner)
+    this.#mediaRanges.video.accepted(owner, identity, false)
+    this.#slow.started(owner, origin)
+    this.#slow.switched(origin.targetHost, tick, false)
+    this.#latest.set('video', transportSnapshot(observation))
+    this.session.noteDecision(decision.id)
+    this.#emit({ type: 'route-planned', at: observation.completedAt, decision })
+  }
+
+  #seekComparison(
+    seek: SeekOpportunity,
+    requestBytes: number | null | undefined,
+    timingBasis: TimingBasis | undefined,
+  ) {
+    const demand = observedPlaybackDemand(
+      'video',
+      this.vault.groupSummary(seek.identity.representation)?.bandwidth,
+      seek.intent.rate,
+    )
+    return (
+      demand && {
+        now: this.clock.now(),
+        grouped: this.evidence.grouped?.() === true,
+        requestBytes: requestBytes ?? null,
+        timingBasis,
+        requiredMbps: demand.requiredMbps,
+        current: this.#capacityEvidence(seek.origin.targetHost, 'video'),
+      }
+    )
+  }
+
+  #seekAlternative(
+    seek: SeekOpportunity,
+    context: RouteIdentity,
+    source: string,
+    input: RankRoutesInput,
+    ranking: readonly RouteRankingEntry[],
+    avoided: ReadonlySet<string> | null,
+    ranges: ReadonlySet<string> | null,
+    previous: RouteDecision,
+    tick: number,
+  ): RouteDecision | null {
+    const from = seek.origin.targetHost
+    if (
+      context !== seek.identity ||
+      previous !== seek.previous ||
+      this.#slow.cooldownMs(tick) ||
+      ranges?.has(from) ||
+      !this.#seekCurrent(seek)
+    )
+      return null
+    const comparison = this.#seekComparison(
+      seek,
+      input.completionBudget?.requestBytes,
+      input.completionBudget?.timingBasis,
+    )
+    if (!comparison) return null
+    const choices = ranking.flatMap((row) => {
+      const host = row.candidate.host
+      if (
+        !row.eligible ||
+        host === from ||
+        avoided?.has(host) ||
+        ranges?.has(host) ||
+        this.#slow.returning(host, tick)
+      )
+        return []
+      const ms = seekRouteCompletion({
+        ...comparison,
+        candidate: this.#capacityEvidence(host, 'video'),
+      })
+      return ms === null ? [] : [{ row, ms }]
+    })
+    if (!choices.length) return null
+    choices.sort((a, b) => a.ms - b.ms || a.row.candidateOrder - b.row.candidateOrder)
+    const choice = this.#chooseAlternative(
+      context,
+      source,
+      input,
+      choices.map(({ row }) => row),
+      this.#nextId(),
+    )
+    if (!choice || choice.action === 'block' || !this.#seekCurrent(seek) || seek.trial?.request)
+      return null
+    const decision = { ...choice, reason: 'seek-trial', ranking }
+    seek.trial = { decision, revision: ++this.#routeSerial }
     return decision
   }
 
@@ -4098,7 +4384,12 @@ export class RouteCoordinator implements RouteCoordinatorPort {
   ): void {
     this.#remember(decision.id)
     // Only requestStarted can reserve a capacity proposal. A callback may already have superseded it.
-    if (decision.reason === 'slow-alternative' || decision.reason === 'range-alternative') return
+    if (
+      decision.reason === 'slow-alternative' ||
+      decision.reason === 'range-alternative' ||
+      decision.reason === 'seek-trial'
+    )
+      return
     if (context) {
       this.#savePlan(context.representation, decision)
       this.#requestedRepresentations.add(context.representation)

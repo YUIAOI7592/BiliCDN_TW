@@ -315,10 +315,34 @@ export class FetchHookAdapter {
             ),
           )
         }
+        const failBody = (
+          controller: ReadableStreamDefaultController<Uint8Array>,
+          error: unknown,
+        ) => {
+          if (settled) return
+          if (sourceRequest.signal.aborted) {
+            settle('abort')
+            activity.finish()
+          } else settle('failure', 'body')
+          controller.error(error)
+        }
         const body = new ReadableStream<Uint8Array>({
+          start(controller) {
+            // A queued chunk can prevent another pull even after the native reader terminates.
+            self.observeInBackground(
+              reader.closed.then(
+                () => {
+                  // Only consumer EOF proves delivery. An explicit cancel owns its own cleanup.
+                  if (!settled) activity.finish()
+                },
+                (error) => failBody(controller, error),
+              ),
+            )
+          },
           async pull(controller) {
             try {
               const result = await reader.read()
+              if (settled) return
               if (result.done) {
                 settle(
                   response.ok ? 'success' : 'failure',
@@ -330,12 +354,7 @@ export class FetchHookAdapter {
               bytes += result.value.byteLength
               controller.enqueue(result.value)
             } catch (error) {
-              const signal = sourceRequest.signal
-              if (signal?.aborted && !settled) {
-                settle('abort')
-                activity.finish()
-              } else settle('failure', 'body')
-              controller.error(error)
+              failBody(controller, error)
             }
           },
           async cancel(reason) {

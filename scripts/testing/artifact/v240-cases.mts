@@ -8,7 +8,7 @@ import {
   type Artifact,
   zoneUrl,
 } from './fixture.mts'
-import { api, evidence } from './transport-page.mts'
+import { acceptManifest, alternative, api, evidence, first, setup } from './transport-page.mts'
 
 const network = 'bilicdn.v2.network'
 
@@ -62,6 +62,10 @@ async function loadManifest(page: ArtifactPage, artifact: Artifact, expected: 0 
 async function play(page: ArtifactPage) {
   await websiteRead(page, page.mediaUrl('video'))
   await websiteRead(page, page.mediaUrl('video'))
+  await progressPlayback(page)
+}
+
+async function progressPlayback(page: ArtifactPage) {
   page.video.seeking = false
   for (let tick = 0; tick < 3; tick++) {
     page.video.currentTime += page.video.playbackRate
@@ -117,32 +121,37 @@ async function preference(artifact: Artifact) {
   })
 }
 
+function installZone(page: ArtifactPage, valid: boolean) {
+  // Use the real hash with deterministic completion under the virtual page clock.
+  const digests: string[] = []
+  Object.assign(page.window.crypto as object, {
+    subtle: {
+      digest: async (algorithm: string, bytes: Uint8Array) => {
+        digests.push(algorithm + ' ' + new TextDecoder().decode(bytes))
+        return Uint8Array.from(createHash(algorithm).update(bytes).digest()).buffer
+      },
+    },
+  })
+  page.zoneHandler = async (request) =>
+    Object.defineProperty(
+      Response.json({
+        code: 0,
+        data: {
+          country_code: 'TW',
+          province: 'TestRegion',
+          isp: valid ? 'TestISP' : '',
+          ip: '192.0.2.16',
+        },
+      }),
+      'url',
+      { value: request.url },
+    )
+  return digests
+}
+
 async function lookup(artifact: Artifact, valid: boolean) {
   await onPage(async (page) => {
-    // Use the real hash with deterministic completion under the virtual page clock.
-    const digests: string[] = []
-    Object.assign(page.window.crypto as object, {
-      subtle: {
-        digest: async (algorithm: string, bytes: Uint8Array) => {
-          digests.push(algorithm + ' ' + new TextDecoder().decode(bytes))
-          return Uint8Array.from(createHash(algorithm).update(bytes).digest()).buffer
-        },
-      },
-    })
-    page.zoneHandler = async (request) =>
-      Object.defineProperty(
-        Response.json({
-          code: 0,
-          data: {
-            country_code: 'TW',
-            province: 'TestRegion',
-            isp: valid ? 'TestISP' : '',
-            ip: '192.0.2.16',
-          },
-        }),
-        'url',
-        { value: request.url },
-      )
+    const digests = installZone(page, valid)
     await loadManifest(page, artifact, 1)
     await play(page)
     assert.equal(page.zoneRequests.length, 1)
@@ -241,20 +250,25 @@ const dragConditions = [
 ] as const
 type DragCondition = (typeof dragConditions)[number][0]
 
+function progressBar(page: ArtifactPage) {
+  const progress = new PageNode('DIV', page.nodes)
+  progress.className = 'bpx-player-progress'
+  page.region.append(progress)
+  const pointer = (type: string) =>
+    progress.dispatchEvent(
+      Object.assign(new PageEvent(type, { trusted: true }), {
+        pointerType: 'mouse',
+        pointerId: 7,
+        isPrimary: true,
+      }),
+    )
+  return { progress, pointer }
+}
+
 async function seekKick(artifact: Artifact, rate: number, condition: DragCondition) {
   await onPage(async (page) => {
     const { video, clock } = page
-    const progress = new PageNode('DIV', page.nodes)
-    progress.className = 'bpx-player-progress'
-    page.region.append(progress)
-    const pointer = (type: string) =>
-      progress.dispatchEvent(
-        Object.assign(new PageEvent(type, { trusted: true }), {
-          pointerType: 'mouse',
-          pointerId: 7,
-          isPrimary: true,
-        }),
-      )
+    const { progress, pointer } = progressBar(page)
     video.playbackRate = rate
     await loadManifest(page, artifact, 1)
     await play(page)
@@ -326,7 +340,166 @@ async function seekKick(artifact: Artifact, rate: number, condition: DragConditi
   })
 }
 
+const seekBytes = 128 * 1024
+const seekRange = (part: number) => 'bytes=' + part * seekBytes + '-' + ((part + 1) * seekBytes - 1)
+
+function segmentWire(page: ArtifactPage) {
+  const wire: { host: string; range: string | null; at: number }[] = []
+  const cancelled: unknown[] = []
+  const signals: AbortSignal[] = []
+  const { clock } = page
+  page.fetchHandler = async (request) => {
+    const host = new URL(request.url).hostname
+    const range = request.headers.get('range')
+    wire.push({ host, range, at: clock.relative() })
+    signals.push(request.signal)
+    assert.equal(request.url, page.mediaUrl('video', host))
+    assert.equal(request.headers.get('x-comparison-role'), 'website')
+    assert.equal(request.method, 'GET')
+    assert.ok(range && range.startsWith('bytes='))
+    await new Promise<void>((resolve) => clock.set(resolve, 5))
+    let timer: number
+    const body = new ReadableStream<Uint8Array>({
+      start(controller) {
+        timer = clock.set(
+          () => {
+            controller.enqueue(new Uint8Array(seekBytes))
+            controller.close()
+          },
+          host === first ? 45 : 345,
+        )
+      },
+      cancel(reason) {
+        cancelled.push(reason)
+        clock.clear(timer)
+      },
+    })
+    return Object.defineProperty(
+      new Response(body, {
+        status: 206,
+        headers: {
+          'Content-Length': String(seekBytes),
+          'Content-Range': 'bytes ' + range.slice(6) + '/' + 32 * seekBytes,
+        },
+      }),
+      'url',
+      { value: request.url },
+    )
+  }
+  return { wire, cancelled, signals }
+}
+
+type SeekResult = 'complete' | 'cancel' | 'untrusted'
+
+async function seekRoute(artifact: Artifact, rate: number, result: SeekResult) {
+  await onPage(async (page) => {
+    const { clock, video } = page
+    const { pointer } = progressBar(page)
+    installZone(page, true)
+    video.playbackRate = rate
+    video.currentTime = 900
+    video.seeking = true
+    page.remoteSettings({ disabled: false })
+    const primary = setup(page, artifact, false)
+    await clock.advance(0)
+    await acceptManifest(page, primary, false)
+    await clock.advance(0)
+    assert.equal(page.zoneRequests.length, 1)
+    const backup = page.mediaUrl('video', alternative)
+    const { wire, cancelled, signals } = segmentWire(page)
+    const website = page.window.fetch as typeof fetch
+    const send = (part: number, url = backup) =>
+      website(url, { headers: { Range: seekRange(part), 'x-comparison-role': 'website' } })
+    const consume = async (response: Response) => {
+      assert.equal(response.status, 206)
+      assert.equal((await response.arrayBuffer()).byteLength, seekBytes)
+    }
+    // The player uses its advertised backup after two ordinary primary downloads.
+    for (const part of [12, 13, 14, 15]) {
+      const body = send(part, part < 14 ? primary : backup).then(consume)
+      await clock.advance(350)
+      await body
+    }
+    await progressPlayback(page)
+    assert.deepEqual(
+      wire.map((row) => row.host),
+      [first, first, alternative, alternative],
+    )
+    type Sample = { source: string; timingBasis: string; elapsedMs: number; ttfbMs: number }
+    const saved = page.memory.get(network) as {
+      groups: { rows: { host: string; kind: string; samples: Sample[] }[] }[]
+    }
+    assert.equal(saved.groups.length, 1)
+    for (const host of [first, alternative]) {
+      const row = saved.groups[0]!.rows.find(
+        (entry) => entry.host === host && entry.kind === 'video',
+      )
+      assert.equal(row?.samples.length, 2)
+      for (const sample of row.samples) {
+        assert.equal(sample.source, 'transport')
+        assert.equal(sample.timingBasis, 'fetch-consumer')
+        assert.equal(sample.ttfbMs, 5)
+        assert.equal(sample.elapsedMs, host === first ? 50 : 350)
+      }
+    }
+    const baseline = page.observations.length
+    const events: boolean[] = []
+    video.addEventListener('seeking', (event) => events.push(event.isTrusted))
+    const trusted = result !== 'untrusted'
+    const at = clock.relative()
+    pointer('pointerdown')
+    video.buffered.length = 0
+    video.readyState = 1
+    video.currentTime = 240
+    video.seeking = true
+    video.dispatchEvent(new PageEvent('seeking', { trusted }))
+    await clock.advance(25)
+    pointer('pointerup')
+    await clock.advance(9)
+    const trial = send(3)
+    await clock.advance(16)
+    const response = await trial
+    const parallel = send(4).then(consume)
+    const delivery = result === 'cancel' ? response.body!.cancel('site') : consume(response)
+    await clock.advance(350)
+    await Promise.all([delivery, parallel])
+    const later = send(5).then(consume)
+    await clock.advance(350)
+    await later
+    await clock.advance(0)
+    assert.deepEqual(wire.slice(4), [
+      { host: trusted ? first : alternative, range: seekRange(3), at: at + 34 },
+      { host: alternative, range: seekRange(4), at: at + 50 },
+      { host: result === 'complete' ? first : alternative, range: seekRange(5), at: at + 400 },
+    ])
+    assert.deepEqual(events, [trusted])
+    assert.deepEqual(cancelled, result === 'cancel' ? ['site'] : [])
+    assert.equal(
+      signals.some((signal) => signal.aborted),
+      false,
+    )
+    assert.equal(video.currentTime, 240)
+    assert.equal(video.playbackRate, rate)
+    assert.equal(page.wire.length, 0)
+    assert.equal(page.zoneRequests.length, 1)
+    assert.deepEqual(
+      page.observations
+        .slice(baseline)
+        .filter((row) =>
+          ['seek', 'reload', 'pause', 'play', 'setRate', 'dispatch', 'abort'].includes(row.kind),
+        ),
+      [],
+    )
+  })
+}
+
 export const v240Cases: readonly ArtifactCase[] = [
+  ...[1, 2].flatMap((rate) =>
+    (['complete', 'cancel', 'untrusted'] as const).map((result) => ({
+      name: 'V241 SeekRoute at ' + rate + 'x with Fetch ' + result,
+      run: (artifact: Artifact) => seekRoute(artifact, rate, result),
+    })),
+  ),
   ...[1, 2].flatMap((rate) =>
     dragConditions.map(([condition, description]) => ({
       name: 'V240 SeekKick at ' + rate + 'x ' + description,

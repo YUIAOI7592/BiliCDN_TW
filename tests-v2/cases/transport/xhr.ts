@@ -11,6 +11,7 @@ import { RouteCoordinator } from '../../../src-v2/application/routing/route-coor
 import { SessionStore } from '../../../src-v2/state/session-store.ts'
 import { RestrictionStore } from '../../../src-v2/state/restriction-store.ts'
 import { EVIDENCE_KEY, EvidenceStore } from '../../../src-v2/state/evidence-store.ts'
+import { NetworkStore } from '../../../src-v2/state/network-store.ts'
 import { SignedRouteVault } from '../../../src-v2/state/signed-route-vault.ts'
 import { testScope } from '../../support/scope.ts'
 import { deferred } from '../../support/deferred.ts'
@@ -53,6 +54,7 @@ const payload = (sourceUrl = originalUrl) => ({
 
 interface TimeoutRetryCase {
   readonly native: boolean
+  readonly grouped?: boolean
   readonly fixed?: boolean
   readonly sourceUrl: string
   readonly storage: SharedEvidenceStorage
@@ -323,8 +325,10 @@ async function fixture(
     state = session.beginGeneration(false),
     vault = new SignedRouteVault()
   vault.reset(state.generation, state.epoch)
+  const network = timeoutCase?.grouped ? scope.own(new NetworkStore(storage, now)) : undefined
+  if (network) assert.ok(network.select('c'.repeat(64)))
   const restrictions = scope.own(new RestrictionStore(storage, now)),
-    evidence = scope.own(new EvidenceStore(storage, now))
+    evidence = scope.own(new EvidenceStore(storage, now, createRuntimeIds(), network))
   const routes = new RouteCoordinator(
     { now, monotonicNow: now },
     session,
@@ -572,13 +576,25 @@ test('V231 strict fixed XHR late eligibility read cannot dispatch a replacement 
   assert.deepEqual(xhr.sentUrls, [ordinaryUrl])
 })
 
-async function timeoutRetryFixture(t: TestContext, native: boolean, fixed = false) {
+async function timeoutRetryFixture(
+  t: TestContext,
+  native: boolean,
+  fixed = false,
+  grouped = false,
+) {
   const first = native ? 'upos-hz-mirrorakam.akamaized.net' : TRUSTED_CATALOG[0]
   const alternative = 'upos-sz-mirrorbos.bilivideo.com'
   const source = new URL(originalUrl)
   source.hostname = first
   const storage = new SharedEvidenceStorage()
-  const f = await fixture(t, { native, fixed, sourceUrl: source.href, alternative, storage })
+  const f = await fixture(t, {
+    native,
+    fixed,
+    sourceUrl: source.href,
+    alternative,
+    storage,
+    grouped,
+  })
   if (native) {
     const chosen = f.routes
       .startupOptions(source.href)
@@ -618,6 +634,75 @@ async function timeoutRetryFixture(t: TestContext, native: boolean, fixed = fals
     finishWrite,
   }
 }
+
+for (const native of [false, true]) {
+  test(`V241 seek route: pre-opened XHR keeps Range and timeout and awaits body native=${native}`, async (t) => {
+    const f = await timeoutRetryFixture(t, native, false, true)
+    await f.finishWrite()
+    const headers = (xhr: InstanceType<typeof f.NativeXhr>) => {
+      f.clock.advance(20)
+      xhr.receiveHeaders(206, { 'content-range': 'bytes 65536-131071/262144' }, xhr.url)
+    }
+    const complete = async (xhr: InstanceType<typeof f.NativeXhr>, ms: number) => {
+      f.clock.advance(ms)
+      xhr.completeNative(65536)
+      await f.finishWrite()
+      await new Promise<void>((resolve) => setImmediate(resolve))
+    }
+    for (const n of [1, 2]) {
+      const first = f.open(2500)
+      first.send()
+      assert.equal(new URL(first.url).hostname, f.first)
+      headers(first)
+      await complete(first, 980)
+      await f.evidence.record(f.alternative, 'video', {
+        requestId: 'grouped-alternative-' + n,
+        at: f.now(),
+        source: 'transport',
+        outcome: 'success',
+        throughputMbps: 12,
+        ttfbMs: 10,
+        failureKind: null,
+        bytes: 1500000,
+        elapsedMs: 1000,
+        timingBasis: 'xhr-terminal',
+      })
+    }
+    assert.equal(f.session.get().affinity?.host, f.first)
+    const trial = f.open(7300)
+    assert.equal(new URL(trial.url).hostname, f.first)
+    f.routes.observePlaybackFacts(null)
+    f.routes.offerSeekRoute({ rate: 2, current: () => true })
+    f.clock.advance(34)
+    trial.send()
+    assert.equal(trial.nativeSends, 1)
+    assert.equal(new URL(trial.url).hostname, f.alternative)
+    assert.deepEqual(trial.headers, [['Range', f.range]])
+    assert.deepEqual(trial.sentTimeouts, [7300])
+    headers(trial)
+    assert.equal(f.session.get().affinity?.host, f.first)
+    await complete(trial, 20)
+    assert.equal(f.session.get().affinity?.host, f.alternative)
+    const next = f.open(3000)
+    next.send()
+    assert.equal(new URL(next.url).hostname, f.alternative)
+    assert.equal(next.nativeSends, 1)
+    assert.deepEqual(f.fetchCalls, [])
+  })
+}
+
+test('V241 seek route: active ownership is independent of quiet and revoked on hook loss', async (t) => {
+  const f = await fixture(t)
+  const xhr = new f.NativeXhr()
+  xhr.open('GET', originalUrl)
+  xhr.send()
+  assert.equal(f.transport.captureSeekQuiet(), null)
+  const owns = f.transport.captureSeekOwnership()
+  assert.ok(owns && owns())
+  f.fakeWindow.fetch = async () => new Response()
+  assert.equal(owns(), false)
+  assert.equal(f.transport.captureSeekOwnership(), null)
+})
 
 for (const reuse of [true, false]) {
   test(`V2227 capture before open routes the ${reuse ? 'reused' : 'new'} XHR retry before persistence`, async (t) => {

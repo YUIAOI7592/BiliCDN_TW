@@ -2,6 +2,7 @@ import { test, type TestContext } from 'node:test'
 import assert from 'node:assert/strict'
 import { PlayerAdapter } from '../../../src-v2/adapters/player/player.ts'
 import { RecoveryController } from '../../../src-v2/application/playback/recovery-controller.ts'
+import type { SeekRouteIntent } from '../../../src-v2/application/playback/recovery-contracts.ts'
 import { FakeClock } from '../../support/clock.ts'
 import { testScope } from '../../support/scope.ts'
 import { TransportAdapter } from '../../../src-v2/adapters/transport/transport.ts'
@@ -77,6 +78,10 @@ function dragFixture(
     active: true,
     protected: false,
     eligible: true,
+    grouped: true,
+    groupRevision: 0,
+    route: null as SeekRouteIntent | null,
+    offers: [] as SeekRouteIntent[],
     bufferedTo: 20,
     frames: 5,
     onFrameRead: () => {},
@@ -131,7 +136,7 @@ function dragFixture(
       now: clock.now,
       isActuallyVisible: () => state.visible,
       subscribeControlLoss: () => () => undefined,
-      onSeekRelease: (intent) => recovery.offerSeekKick(intent),
+      onSeekRelease: (intent, reason) => recovery.offerSeekKick(intent, reason),
       captureSeekStart: () => recovery.captureSeekStart(),
     },
   )
@@ -143,7 +148,19 @@ function dragFixture(
       () => state.active,
       () => () => state.eligible,
       () => state.protected,
-      { scheduler: clock, monotonicNow: clock.monotonicNow, captureQuiet },
+      {
+        scheduler: clock,
+        monotonicNow: clock.monotonicNow,
+        captureQuiet,
+        captureRoute: () => {
+          const revision = state.groupRevision
+          return state.grouped ? () => state.grouped && state.groupRevision === revision : null
+        },
+        onSeekRoute: (intent) => {
+          state.route = intent
+          if (intent) state.offers.push(intent)
+        },
+      },
     ),
   )
   player.controls()
@@ -167,6 +184,222 @@ function dragFixture(
   }
   return { clock, state, video, player, recovery, send, drag, seeking, volume: new Hit('volume') }
 }
+
+for (const rate of [1, 2]) {
+  test(`V241 SeekRoute busy release admits one early request without a wake at ${rate}x`, (t) => {
+    const traffic = trafficFixture(t)
+    const f = dragFixture(t, traffic.quiet)
+    f.video.playbackRate = rate
+    const old = traffic.open(videoUrl)
+    old.send()
+    f.send('pointerdown')
+    f.send('pointerup')
+    assert.equal(f.state.offers.length, 0)
+    f.clock.advance(5)
+    f.seeking()
+    f.video.addEventListener('seeking', () => f.state.wakes++)
+    const route = f.state.route
+    assert.ok(route)
+    assert.equal(route.rate, rate)
+    assert.equal(f.clock.pendingCount, 0)
+    f.clock.advance(2)
+    old.abort()
+    f.clock.advance(32)
+    assert.equal(route.current(), true)
+    const next = traffic.open(videoUrl)
+    next.send()
+    f.clock.advance(5000)
+    assert.equal(route.current(), true)
+    assert.equal(f.state.offers.length, 1)
+    assert.equal(f.state.wakes, 0)
+    assert.equal(next.nativeSends, 1)
+    next.abort()
+    f.video.seeking = false
+    f.video.dispatchEvent(new Event('seeked'))
+    assert.equal(route.current(), false)
+    assert.equal(f.state.route, null)
+  })
+}
+
+test('V241 SeekRoute buffered data while saving ends eligibility but preserves the delivered target', (t) => {
+  const f = dragFixture(t)
+  f.drag()
+  const intent = f.state.route
+  assert.ok(intent && intent.current())
+  // Append completes after consumer EOF and before native seeked.
+  f.state.bufferedTo = 100
+  f.video.readyState = 3
+  assert.equal(intent.current(), false)
+  assert.equal(intent.owned?.(), true)
+  f.video.currentTime = 105
+  assert.equal(intent.owned?.(), false)
+})
+
+for (const change of [
+  'normal',
+  'jumped',
+  'new seek',
+  'core',
+  'network',
+  'rate',
+  'another gesture',
+] as const)
+  test(`V241 SeekRoute after successful delivery still owns only the same landing: ${change}`, (t) => {
+    const f = dragFixture(t)
+    f.drag()
+    const intent = f.state.route
+    assert.ok(intent && intent.current())
+    f.video.seeking = false
+    f.video.readyState = 4
+    f.state.bufferedTo = 100
+    if (change === 'jumped') f.video.currentTime = 110
+    f.video.dispatchEvent(
+      new (class extends Event {
+        override get isTrusted() {
+          return true
+        }
+      })('seeked'),
+    )
+    assert.equal(f.clock.pendingCount, 0)
+    assert.equal(intent.current(), false)
+    if (change === 'new seek') f.seeking(90)
+    if (change === 'core') f.state.core = { state: { initialized: true } }
+    if (change === 'network') f.state.groupRevision++
+    if (change === 'rate') f.video.playbackRate = 2
+    if (change === 'another gesture') f.send('pointerdown')
+    assert.equal(intent.owned?.() === true, change === 'normal')
+    f.clock.advance(100)
+    assert.equal(f.state.wakes, 0)
+  })
+
+for (const first of ['release', 'seeking']) {
+  test(`V241 SeekRoute activity after ${first} only vetoes the wake`, (t) => {
+    let revision = 0
+    const f = dragFixture(t, () => {
+      const captured = revision
+      return () => captured === revision
+    })
+    f.send('pointerdown')
+    if (first === 'release') f.send('pointerup')
+    else f.seeking()
+    assert.equal(f.state.offers.length, 0)
+    revision++
+    f.clock.advance(99)
+    if (first === 'release') f.seeking()
+    else f.send('pointerup')
+    f.video.addEventListener('seeking', () => f.state.wakes++)
+    assert.equal(f.state.route?.current(), true)
+    assert.equal(f.clock.pendingCount, 0)
+    f.clock.advance(200)
+    assert.equal(f.state.wakes, 0)
+    assert.equal(f.state.offers.length, 1)
+  })
+
+  for (const condition of ['expired', 'switched']) {
+    test(`V241 SeekRoute rejects ${condition} pairing after ${first}`, (t) => {
+      const f = dragFixture(t, () => null)
+      f.send('pointerdown')
+      if (first === 'release') f.send('pointerup')
+      else f.seeking()
+      if (condition === 'expired') f.clock.advance(100)
+      else f.state.groupRevision++
+      if (first === 'release') f.seeking()
+      else f.send('pointerup')
+      assert.equal(f.state.offers.length, 0)
+      assert.equal(f.clock.pendingCount, 0)
+    })
+  }
+}
+
+test('V241 SeekRoute outlives the timer until a second seek or network change', (t) => {
+  const f = dragFixture(t)
+  f.drag()
+  const first = f.state.route
+  assert.ok(first)
+  f.clock.advance(500)
+  assert.equal(first.current(), true)
+  f.seeking(85)
+  assert.equal(first.current(), false)
+  assert.equal(f.state.route, null)
+  f.drag(95)
+  const second = f.state.offers[1]
+  assert.ok(second)
+  assert.equal(second.current(), true)
+  f.state.groupRevision++
+  assert.equal(second.current(), false)
+  assert.equal(f.state.offers.length, 2)
+})
+
+test('V241 SeekRoute group absence cannot prevent the ordinary wake', (t) => {
+  const f = dragFixture(t)
+  f.state.grouped = false
+  f.drag()
+  f.video.addEventListener('seeking', () => f.state.wakes++)
+  f.clock.advance(100)
+  assert.equal(f.state.wakes, 1)
+  assert.equal(f.state.offers.length, 0)
+})
+
+test('V241 SeekRoute a busy release cannot become wakeable when the old request ends', (t) => {
+  const traffic = trafficFixture(t)
+  const f = dragFixture(t, traffic.quiet)
+  const old = traffic.open(videoUrl)
+  old.send()
+  f.send('pointerdown')
+  f.send('pointerup')
+  old.abort()
+  assert.equal(traffic.quiet()?.(), true)
+  f.clock.advance(5)
+  f.seeking()
+  f.video.addEventListener('seeking', () => f.state.wakes++)
+  assert.equal(f.state.route?.current(), true)
+  assert.equal(f.clock.pendingCount, 0)
+  f.clock.advance(200)
+  assert.equal(f.state.wakes, 0)
+})
+
+test('V241 SeekRoute a rate change during a frame read revokes the trial immediately', (t) => {
+  const f = dragFixture(t)
+  f.drag()
+  const first = f.state.route
+  assert.ok(first)
+  f.state.onFrameRead = () => {
+    f.video.playbackRate = 2
+  }
+  assert.equal(first.current(), false)
+})
+
+test('V241 SeekRoute a failed release reading cannot be retried to arm the wake', (t) => {
+  const f = dragFixture(t)
+  f.send('pointerdown')
+  f.seeking()
+  f.state.onFrameRead = () => {
+    f.state.onFrameRead = () => {}
+    throw Error('unavailable')
+  }
+  f.send('pointerup')
+  assert.equal(f.state.offers.length, 0)
+  assert.equal(f.clock.pendingCount, 0)
+})
+
+test('V241 SeekRoute recovery revokes the previous offer and excludes new drags', (t) => {
+  const f = dragFixture(t)
+  f.drag()
+  const first = f.state.route
+  assert.ok(first)
+  f.recovery.armStall(f.player.snapshot(), {
+    id: 1,
+    startedAt: f.clock.now(),
+    targetSec: f.video.currentTime,
+    valid: () => true,
+  })
+  assert.equal(f.recovery.isRecovering(), true)
+  assert.equal(first.current(), false)
+  f.drag(100)
+  assert.equal(f.state.offers.length, 1)
+  assert.equal(f.state.route, null)
+  assert.equal(f.clock.pendingCount, 0)
+})
 
 for (const rate of [1, 2]) {
   test(`V240 SeekKick wakes once after 100 ms without a segment request at ${rate}x`, (t) => {
@@ -324,6 +557,7 @@ for (const [name, act] of Object.entries({
   test(`V240 SeekKick rejects ${name} before arming`, (t) => {
     const f = dragFixture(t)
     act(f)
+    assert.equal(f.state.offers.length, 0)
     f.video.addEventListener('seeking', () => f.state.wakes++)
     assert.equal(f.clock.pendingCount, 0)
     f.clock.advance(200)
@@ -399,11 +633,14 @@ for (const [name, act] of Object.entries({
   test(`V240 SeekKick withdraws after ${name} while waiting`, (t) => {
     const f = dragFixture(t)
     f.drag()
+    const route = f.state.route
+    assert.ok(route)
     f.video.addEventListener('seeking', () => f.state.wakes++)
     assert.equal(f.clock.pendingCount, 1)
     f.clock.advance(99)
     act(f)
     f.clock.advance(200)
+    assert.equal(route.current(), false)
     assert.equal(f.state.wakes, 0)
     assert.equal(f.clock.pendingCount, 0)
     assert.equal(f.state.reloads, 0)

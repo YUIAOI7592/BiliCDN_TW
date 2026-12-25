@@ -108,12 +108,17 @@ export class SlowTransfers {
     )
   }
 
+  // Seeking invalidates buffer samples but never clears a confirmed departure.
+  cooldownMs(now: number): number {
+    const previous = this.#switches.at(-1)
+    return previous ? Math.max(0, previous.tick + SWITCH_GAP_MS - now) : 0
+  }
+
   state(now: number) {
     const last = this.#buffers.at(-1)
     if (!last || now < last.sampledTick || now - last.sampledTick > 2000) return null
     const pressured = bufferTrend(this.#buffers) === 'pressure'
-    const previous = this.#switches.at(-1)
-    const remaining = previous ? Math.max(0, previous.tick + SWITCH_GAP_MS - now) : 0
+    const remaining = this.cooldownMs(now)
     return {
       pressured,
       severe: last.playableBufferSec >= STABLE_BUFFER_SEC && this.sustained(now, SLOW_RATIO),

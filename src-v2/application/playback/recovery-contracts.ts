@@ -5,14 +5,20 @@ import {
 } from './player-contracts.ts'
 import type { TimeoutSchedulerPort } from '../scheduler-contracts.ts'
 
-// Only the clock and observed transport activity cross the player boundary.
+// The same gesture can authorize routing even when media activity precludes a wake.
 export interface SeekKickWindow {
   readonly at: number
-  readonly quiet: () => boolean
+  readonly quiet: (() => boolean) | null
+  readonly route: (() => boolean) | null
 }
-export interface SeekKickIntent {
-  readonly window: SeekKickWindow
+export interface SeekRouteIntent {
+  readonly rate: number
   readonly current: () => boolean
+  /** Only after a verified delivery, while the evidence write is pending. */
+  readonly owned?: () => boolean
+}
+export interface SeekKickIntent extends SeekRouteIntent {
+  readonly window: SeekKickWindow
   readonly wake: (permit: () => boolean) => void
 }
 
@@ -20,6 +26,8 @@ export interface SeekKickEnvironment {
   readonly scheduler: TimeoutSchedulerPort
   readonly monotonicNow: () => number | null
   readonly captureQuiet: () => (() => boolean) | null
+  readonly captureRoute?: () => (() => boolean) | null
+  readonly onSeekRoute?: (intent: SeekRouteIntent | null) => void
 }
 export type RecoverySource =
   | 'trusted-player-play'

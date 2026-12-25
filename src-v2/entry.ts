@@ -61,7 +61,7 @@ export const start = (): void => {
   const player: PlayerAdapter = new PlayerAdapter(playurl, {
     scheduler,
     now,
-    onSeekRelease: (intent) => recovery.offerSeekKick(intent),
+    onSeekRelease: (intent, reason) => recovery.offerSeekKick(intent, reason),
     captureSeekStart: () => recovery.captureSeekStart(),
     isActuallyVisible: () => visibility.isActuallyVisible(),
     subscribeControlLoss: (listener) => visibility.subscribeControlLoss(listener),
@@ -82,6 +82,12 @@ export const start = (): void => {
     {
       scheduler,
       monotonicNow,
+      captureRoute: () => {
+        const revision = network.revision()
+        const owns = network.grouped() && transport.captureSeekOwnership()
+        return owns ? () => owns() && revision === network.revision() : null
+      },
+      onSeekRoute: (intent) => routes.offerSeekRoute(intent),
       captureQuiet: () => {
         const revision = network.revision()
         const quiet = transport.captureSeekQuiet()

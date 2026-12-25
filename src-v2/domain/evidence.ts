@@ -10,9 +10,9 @@ import { type TimingBasis } from './measurement-time.ts'
 import { failedCircuit } from './circuit-policy.ts'
 
 export const EVIDENCE_TTL_MS = 24 * 60 * 60 * 1000
-const FRESH_EVIDENCE_MS = 5 * 60 * 1000
+export const FRESH_EVIDENCE_MS = 5 * 60 * 1000
 export const MAX_EVIDENCE_SAMPLES = 12
-const MIN_THROUGHPUT_BYTES = 64 * 1024
+export const MIN_THROUGHPUT_BYTES = 64 * 1024
 const PROVEN_FAILURE_QUIET_MS = 30 * 60 * 1000
 const positive = (value: unknown): value is number =>
   typeof value === 'number' && Number.isFinite(value) && value > 0

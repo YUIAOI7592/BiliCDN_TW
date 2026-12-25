@@ -256,6 +256,10 @@ export class EvidenceStore implements EvidencePort, CurrentCircuitControlReader 
     return { confirmed, ...(error !== undefined ? { error } : {}) }
   }
 
+  grouped(): boolean {
+    return this.network?.grouped() === true
+  }
+
   get(host: string, kind: MediaKind): RouteEvidence | null {
     const row = this.#payload.records[recordKey(host, kind)]
     return row ? (this.network?.project(row) ?? row) : null

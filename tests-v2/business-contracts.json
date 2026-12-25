@@ -1,6 +1,63 @@
 {
   "v2.4 播放與網路整合": [
     {
+      "id": "v241-fetch-termination",
+      "rule": "原生讀取器終止能釋放未再拉取的活動，明確取消須等結算，不得提前確認交付或誤清另一筆傳輸。",
+      "tests": [
+        ["adapters", "V241 Fetch abort releases queued activity without another consumer read"],
+        ["adapters", "V241 Fetch native close releases activity but only consumed EOF confirms success"],
+        ["adapters", "V241 Fetch pending cancel waits for native rejection and keeps both reasons"],
+        ["adapters", "V241 Fetch concurrent read and reader failure cannot release a parallel request"]
+      ]
+    },
+    {
+      "id": "v241-seek-eligibility",
+      "rule": "可信尋位可在舊請求尚忙時選路，僅比較同組同計時方式的近期實傳。小於 64 KiB 的片段保留機會。",
+      "tests": [
+        ["application", "V241 SeekRoute busy release admits one early request without a wake at 1x"],
+        ["application", "V241 SeekRoute busy release admits one early request without a wake at 2x"],
+        ["application", "V241 seek route: a short range keeps the original route and reserves the first measurable video transfer"],
+        ["domain", "V241 seek route requires two recent real transfers per video host"],
+        ["domain", "V241 seek route compares only grouped video transfers with the same timing basis"],
+        ["domain", "V241 seek route requires inadequate supply and both improvement thresholds"]
+      ]
+    },
+    {
+      "id": "v241-seek-delivery",
+      "rule": "僅完整交付且重新比較仍合格的首筆試用才改選路與親和，並行片段不能提前換站或奪回已確認的計畫。",
+      "tests": [
+        ["application", "V241 seek route: fetch-consumer at 1x promotes only the completed trial"],
+        ["application", "V241 seek route: fetch-consumer at 2x promotes only the completed trial"],
+        ["application", "V241 seek route: xhr-terminal at 1x promotes only the completed trial"],
+        ["application", "V241 seek route: xhr-terminal at 2x promotes only the completed trial"],
+        ["application", "V241 seek route: slow trial invalidates the original estimate without a failure"],
+        ["native-transport", "V241 seek route: pre-opened XHR keeps Range and timeout and awaits body native=true"],
+        ["native-transport", "V241 seek route: pre-opened XHR keeps Range and timeout and awaits body native=false"]
+      ]
+    },
+    {
+      "id": "v241-seek-lifetime",
+      "rule": "已核實的同目標交付可在正常落地後提交。切網、新拖曳或表示變更都會撤銷等待寫入的選路。",
+      "tests": [
+        ["application", "V241 SeekRoute buffered data while saving ends eligibility but preserves the delivered target"],
+        ["application", "V241 seek route: rechecks landed across the evidence write"],
+        ["application", "V241 seek route: rechecks new group across the evidence write"],
+        ["application", "V241 seek route: rechecks new drag across the evidence write"],
+        ["application", "V241 seek route: rechecks changed representation across the evidence write"]
+      ]
+    },
+    {
+      "id": "v241-seek-failure",
+      "rule": "試用失敗只影響能歸因的路線與資源，不接管原站計畫，連線故障須有後續異站交付佐證。",
+      "tests": [
+        ["application", "V241 seek route: an invalid Native trial cannot spend the same authorization twice"],
+        ["application", "V241 seek route: a direct Catalog 403 excludes only the failed trial on that stream"],
+        ["application", "V241 seek route: only a later delivery by another host verifies a network failure"],
+        ["application", "V241 seek route: truncated never promotes the trial"],
+        ["application", "V241 seek route: abort never promotes the trial"]
+      ]
+    },
+    {
       "id": "v240-trim",
       "rule": "連續可播時間只計目前緩衝段並除一次實際倍速。連續前進不誤判，清空後仍辨識真實停滯。",
       "tests": [

@@ -25,7 +25,7 @@ export interface PlayerControlEnvironment {
   readonly isActuallyVisible: () => boolean
   readonly subscribeControlLoss: (listener: () => void) => () => void
   readonly now?: () => number
-  readonly onSeekRelease?: (intent: SeekKickIntent | null) => void
+  readonly onSeekRelease?: (intent: SeekKickIntent | null, reason?: 'landed') => void
   readonly captureSeekStart?: () => SeekKickWindow | null
 }
 interface ProgressDrag {
@@ -653,7 +653,6 @@ export class PlayerControlObserver {
       video = drag.video
     const owned = () =>
       this.#seek.goal === goal &&
-      !goal.completed &&
       !this.#seek.drag &&
       this.#seek.pending === null &&
       !this.#seek.internalDepth &&
@@ -663,27 +662,32 @@ export class PlayerControlObserver {
       goal.userRevision === this.#userRevision
     try {
       const { rate, frames } = start
+      const atTarget = () =>
+        video.seeking === true && video.playbackRate === rate && video.currentTime === goal.position
+      const samePlayback = () =>
+        owned() &&
+        this.#goalCurrent(goal) &&
+        !this.#reload.owner() &&
+        isRecord(goal.core) &&
+        isRecord(goal.core.state) &&
+        goal.core.state.initialized === true &&
+        video.isConnected === true &&
+        video.paused === false &&
+        video.ended === false &&
+        video.error === null &&
+        video.playbackRate === rate &&
+        Number.isInteger(video.readyState) &&
+        video.readyState >= 1 &&
+        owned()
       const current = () => {
         if (
-          !owned() ||
-          !this.#goalCurrent(goal) ||
-          this.#reload.owner() ||
-          !isRecord(goal.core) ||
-          !isRecord(goal.core.state) ||
-          goal.core.state.initialized !== true ||
-          video.isConnected !== true ||
-          video.paused !== false ||
-          video.ended !== false ||
-          video.error !== null ||
-          video.seeking !== true ||
-          !Number.isInteger(video.readyState) ||
-          video.readyState < 1 ||
+          goal.completed ||
+          !samePlayback() ||
           video.readyState >= 3 ||
           !Number.isFinite(video.duration) ||
           goal.position < 0 ||
           goal.position >= video.duration ||
-          video.playbackRate !== rate ||
-          video.currentTime !== goal.position ||
+          !atTarget() ||
           video.getVideoPlaybackQuality().totalVideoFrames !== frames
         )
           return false
@@ -702,12 +706,21 @@ export class PlayerControlObserver {
           )
             return false
         }
-        return ranges.length === count && owned() && this.#goalCurrent(goal) && owned()
+        return (
+          ranges.length === count &&
+          owned() &&
+          this.#goalCurrent(goal) &&
+          atTarget() &&
+          !goal.completed &&
+          owned()
+        )
       }
       let used = false
       notify({
         window: start.window,
+        rate,
         current,
+        owned: () => samePlayback() && (video.seeking ? atTarget() : !!goal.baseline) && owned(),
         wake: (permit) => {
           if (used || this.#wakeEvent) return
           used = true
@@ -823,22 +836,29 @@ export class PlayerControlObserver {
         released.rate === video.playbackRate &&
         start.at >= released.window.at &&
         start.at - released.window.at < 100 &&
-        released.window.quiet() &&
         released.drag.video === video &&
         released.drag.player === this.sources.player() &&
         released.drag.lifecycle === this.sources.lifecycleKey() &&
         released.drag.kickCore === safeCall(released.drag.player, '__core') &&
         released.drag.position !== position
       ) {
-        this.#startSeekKick(released.drag, position, start)
+        // Both observations must authorize the same action. A quiet native
+        // seek cannot revive a wake that was already blocked at pointerup.
+        const quiet = released.window.quiet?.() ? start.quiet : null
+        const route = released.window.route?.() ? start.route : null
+        if (!quiet && !route) return
+        this.#startSeekKick(released.drag, position, { at: start.at, quiet, route })
         if (!released.drag.start) return
         this.#setGoal(video, position)
         this.#offerSeekKick(released.drag)
       }
     })
-    this.#inputs.listen(video, 'seeked', () => {
+    this.#inputs.listen(video, 'seeked', (event) => {
       this.#released = null
-      this.environment.onSeekRelease?.(null)
+      this.environment.onSeekRelease?.(
+        null,
+        event.isTrusted && !video.seeking ? 'landed' : undefined,
+      )
       this.#seek.pending = null
       this.#sampleGoal(video, video.currentTime)
       this.#restores.noteLanding()

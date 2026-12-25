@@ -3,6 +3,7 @@ import { installProgressEvent } from '../../support/progress-event.ts'
 import { createRuntimeIds } from '../../../src-v2/platform/runtime-ids.ts'
 import { deferred } from '../../support/deferred.ts'
 import { test } from 'node:test'
+import { setImmediate as nextTurn } from 'node:timers/promises'
 import assert from 'node:assert/strict'
 import { type TestContext } from 'node:test'
 import { playurlResult } from '../../support/playurl.ts'
@@ -957,6 +958,128 @@ test('managed Fetch uses one response reader and reports caller cancellation onc
     base.observations.at(-1)?.finalHost,
     null,
     'empty response URL never invents a response host',
+  )
+})
+
+async function queuedFetch(
+  t: TestContext,
+  cancel: (reason: unknown) => void | Promise<void> = () => {},
+) {
+  let native!: ReadableStreamDefaultController<Uint8Array>
+  let signal!: AbortSignal
+  const abort = new AbortController()
+  const source = new ReadableStream<Uint8Array>({
+    start(controller) {
+      native = controller
+      controller.enqueue(new Uint8Array(70 * 1024))
+    },
+    cancel,
+  })
+  const base = await createTransportFixture(t, (_, resources) => {
+    resources.fakeWindow.fetch = async (input, init) => {
+      if (signal) return resources.nativeFetch(input, init)
+      assert.ok(input instanceof Request)
+      signal = input.signal
+      return new Response(source, { status: 206 })
+    }
+  })
+  const response = await base.fakeWindow.fetch(base.gatedUrl, { signal: abort.signal })
+  await nextTurn()
+  assert.equal(source.locked, true)
+  assert.equal(native.desiredSize, 1, 'the first chunk has left the native queue')
+  assert.equal(response.bodyUsed, false)
+  const quiet = () => base.transport.captureSeekQuiet()
+  assert.equal(quiet(), null)
+  assert.equal(base.observations.length, 0)
+  return { base, response, abort, signal, native, quiet }
+}
+
+test('V241 Fetch abort releases queued activity without another consumer read', async (t) => {
+  const { base, response, abort, signal, native, quiet } = await queuedFetch(t)
+  const reason = { from: 'site' }
+  abort.abort(reason)
+  await nextTurn()
+  assert.equal(signal.reason, reason)
+  assert.equal(quiet(), null, 'a signal alone does not confirm native termination')
+  native.error(reason)
+  await nextTurn()
+  assert.equal(quiet()?.(), true)
+  assert.equal(response.bodyUsed, false)
+  assert.equal(base.observations[0]?.outcome, 'abort')
+  assert.equal(base.observations[0]?.failureKind, undefined)
+  await assert.rejects(response.arrayBuffer(), (error) => error === reason)
+  assert.equal(base.observations.length, 1)
+})
+
+test('V241 Fetch queued body failure keeps the native error and its attribution', async (t) => {
+  const { base, response, abort, native, quiet } = await queuedFetch(t)
+  const error = new TypeError('native delivery failed')
+  native.error(error)
+  await nextTurn()
+  assert.equal(quiet()?.(), true)
+  assert.equal(base.observations[0]?.outcome, 'failure')
+  assert.equal(base.observations[0]?.failureKind, 'body')
+  abort.abort('late')
+  await assert.rejects(response.arrayBuffer(), (reason) => reason === error)
+  assert.equal(base.observations.length, 1)
+})
+
+test('V241 Fetch native close releases activity but only consumed EOF confirms success', async (t) => {
+  const { base, response, native, quiet } = await queuedFetch(t)
+  native.close()
+  await nextTurn()
+  assert.equal(quiet()?.(), true)
+  assert.equal(base.observations.length, 0)
+  assert.equal((await response.arrayBuffer()).byteLength, 70 * 1024)
+  assert.equal(base.observations.length, 1)
+  assert.equal(base.observations[0]?.outcome, 'success')
+  assert.equal(base.observations[0]?.bytes, 70 * 1024)
+})
+
+test('V241 Fetch pending cancel waits for native rejection and keeps both reasons', async (t) => {
+  const done = deferred<void>()
+  const reasons: unknown[] = []
+  const { base, response, quiet, abort } = await queuedFetch(t, (reason) => {
+    reasons.push(reason)
+    return done.promise
+  })
+  const reason = { from: 'consumer' }
+  const failure = new Error('native cleanup failed')
+  const cancelled = assert.rejects(response.body!.cancel(reason), (error) => error === failure)
+  abort.abort('late')
+  await nextTurn()
+  assert.equal(quiet(), null, 'reader.closed can resolve before cancellation finishes')
+  done.reject(failure)
+  await cancelled
+  assert.equal(quiet()?.(), true)
+  assert.equal(reasons.length, 1)
+  assert.equal(reasons[0], reason)
+  assert.deepEqual(
+    base.observations.map((entry) => entry.outcome),
+    ['abort'],
+  )
+})
+
+test('V241 Fetch concurrent read and reader failure cannot release a parallel request', async (t) => {
+  const { base, response, native, quiet, abort } = await queuedFetch(t)
+  const second = await base.fakeWindow.fetch(base.gatedUrl)
+  const reader = response.body!.getReader()
+  base.scope.defer(() => reader.releaseLock())
+  assert.equal((await reader.read()).value?.byteLength, 70 * 1024)
+  const pending = assert.rejects(reader.read(), (reason) => reason === false)
+  abort.abort(false)
+  native.error(false)
+  await pending
+  await nextTurn()
+  assert.equal(quiet(), null)
+  assert.equal(base.observations.length, 1)
+  assert.equal(base.observations[0]?.outcome, 'abort')
+  await second.body!.cancel('other request')
+  assert.equal(quiet()?.(), true)
+  assert.equal(base.observations.length, 2)
+  assert.notEqual(
+    base.observations[0]?.request?.requestId,
+    base.observations[1]?.request?.requestId,
   )
 })
 

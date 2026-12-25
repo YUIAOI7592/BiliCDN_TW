@@ -215,7 +215,7 @@ export interface RouteSessionPort extends Pick<
 export interface RouteRestrictionsPort extends Pick<RestrictionPort, 'snapshot'> {}
 export interface RouteEvidencePort extends Pick<
   EvidencePort,
-  'get' | 'list' | 'record' | 'control' | 'commit' | 'tryDowngrade' | 'tryReconnect'
+  'get' | 'grouped' | 'list' | 'record' | 'control' | 'commit' | 'tryDowngrade' | 'tryReconnect'
 > {}
 export interface RouteVaultPort extends Pick<
   SignedRouteVaultPort,

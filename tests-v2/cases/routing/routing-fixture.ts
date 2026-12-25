@@ -4,6 +4,7 @@ import { PlayurlAdapter } from '../../../src-v2/adapters/playurl/playurl.ts'
 import { PlayurlController } from '../../../src-v2/application/playurl/playurl-controller.ts'
 import { RouteCoordinator } from '../../../src-v2/application/routing/route-coordinator.ts'
 import { EvidenceStore } from '../../../src-v2/state/evidence-store.ts'
+import { NetworkStore } from '../../../src-v2/state/network-store.ts'
 import { RestrictionStore } from '../../../src-v2/state/restriction-store.ts'
 import { SessionStore } from '../../../src-v2/state/session-store.ts'
 import { SignedRouteVault } from '../../../src-v2/state/signed-route-vault.ts'
@@ -11,7 +12,11 @@ import { testScope } from '../../support/scope.ts'
 import { FakeStorage } from '../../support/storage.ts'
 import { FakeClock } from '../../support/clock.ts'
 
-export const fixture = (scope: ReturnType<typeof testScope>, storage = new FakeStorage()) => {
+export const fixture = (
+  scope: ReturnType<typeof testScope>,
+  storage = new FakeStorage(),
+  withNetwork = false,
+) => {
   const clock = scope.own(new FakeClock())
   const session = new SessionStore(),
     vault = new SignedRouteVault()
@@ -19,7 +24,8 @@ export const fixture = (scope: ReturnType<typeof testScope>, storage = new FakeS
   vault.reset(state.generation, state.epoch)
   const settings = scope.own(new CatalogSettingsStore(storage, clock.now))
   const restrictions = scope.own(new RestrictionStore(storage, clock.now))
-  const evidence = scope.own(new EvidenceStore(storage, clock.now, createRuntimeIds()))
+  const network = withNetwork ? scope.own(new NetworkStore(storage, clock.now)) : undefined
+  const evidence = scope.own(new EvidenceStore(storage, clock.now, createRuntimeIds(), network))
   const routes = new RouteCoordinator(
     clock,
     session,
@@ -29,6 +35,7 @@ export const fixture = (scope: ReturnType<typeof testScope>, storage = new FakeS
     vault,
     createRuntimeIds(),
   )
+  if (network) scope.defer(network.subscribeRevision(() => routes.networkChanged()))
   const controller = new PlayurlController(session, vault, routes)
   const adapter = new PlayurlAdapter(controller)
   return {
@@ -39,6 +46,7 @@ export const fixture = (scope: ReturnType<typeof testScope>, storage = new FakeS
     settings,
     restrictions,
     evidence,
+    ...(network ? { network } : {}),
     routes,
     controller,
     adapter,
