@@ -10,7 +10,7 @@
 
 ## 版本
 
-- [v2.4.6 播放流程簡化與防護驗證（2026-12-25）](TEST_REPORT.md#驗收結論)。
+- [v2.4.6 播放流程簡化與防護驗證（2026-12-25）](TEST_REPORT.md#驗收結論)，含[公開交付核對](TEST_REPORT.md#v246-公開交付核對2026-12-25)。
 - [v2.4.5 原生尋位與 100 毫秒補發（2026-12-25）](../archive/retired/docs/TEST_REPORT_HISTORY.md#v245-完整正文保存2026-12-25)，含[公開交付核對](../archive/retired/docs/TEST_REPORT_HISTORY.md#v245-公開交付核對2026-12-25)及[安裝後觸發驗證](../archive/retired/docs/TEST_REPORT_HISTORY.md#v245-iab-r1)。
 - [v2.4.4 共用速度紀錄、主站確認與按需測速（2026-12-25）](../archive/retired/docs/TEST_REPORT_HISTORY.md#v244-完整正文保存2026-12-25)，含[公開交付核對](../archive/retired/docs/TEST_REPORT_HISTORY.md#v244-公開交付核對2026-12-25)、[首次更新查證](../archive/retired/docs/TEST_REPORT_HISTORY.md#v244-更新查證2026-12-25)及[安裝與實站驗收](../archive/retired/docs/TEST_REPORT_HISTORY.md#v244-iab-r1)。
 - [v2.4.3 緩衝外拖曳與順播備站取樣（2026-12-25）](../archive/retired/docs/TEST_REPORT_HISTORY.md#v243-完整正文保存2026-12-25)，含[公開交付核對](../archive/retired/docs/TEST_REPORT_HISTORY.md#v243-公開交付核對2026-12-25)及[安裝與實站驗收](../archive/retired/docs/TEST_REPORT_HISTORY.md#v243-iab-r1)。

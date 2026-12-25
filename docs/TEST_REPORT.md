@@ -2,6 +2,8 @@
 
 ## 驗收結論
 
+**[v2.4.6 已正式發布](https://github.com/YUIAOI7592/BiliCDN_TW/releases/tag/v2.4.6)，公開更新網址已核驗。**
+
 **播放流程簡化已通過來源測試與成品案例。** 起播測速可以讓路給尋位，冷起播備援只保留一個重載期限，短暫前進不再誤用重載名額。單一站點被拒、設定異動及換片時，限制只套用到符合條件的請求。停用、禁止規則、嚴格固定、重試次數和來源授權仍然生效。
 
 本版沒有執行安裝或實站驗收。以下秒數及派送順序來自模擬時鐘。保留[既有的 2× 非手動跳位調查](https://github.com/YUIAOI7592/BiliCDN_TW/blob/main/archive/retired/docs/TEST_REPORT_HISTORY.md#v241-investigation)及[緩衝外超時紀錄](https://github.com/YUIAOI7592/BiliCDN_TW/blob/main/archive/retired/docs/TEST_REPORT_HISTORY.md#v242-iab-r1)。本次未改動站方校正位置的行為。
@@ -46,6 +48,12 @@
 ## 封存與公開交付
 
 v2.4.5 五個原件共 843,042 bytes，已完成[公開封存](https://github.com/YUIAOI7592/BiliCDN_TW/blob/main/archive/retired/bundles/public-release-v2.4.5-2026-12-25.tar.gz)與獨立還原。壓縮包共 196,453 bytes，SHA-256 `1624bbd7f130cdbfbb295001742d490774acd67b6e3ea4021f0ae6523ed9b8d5`。28 個公開包共 662 個內容檔和 28 份索引。[前版完整驗收正文](https://github.com/YUIAOI7592/BiliCDN_TW/blob/main/archive/retired/docs/TEST_REPORT_HISTORY.md#v245-完整正文保存2026-12-25)共 26,261 bytes，已追加保存。
+
+### v2.4.6 公開交付核對（2026-12-25）
+
+正式封裝前通過 `npm run verify`。登記原件後，檢查發現公開封存索引缺少本版校驗清單。補登記全部五個原件後，最終 `npm run verify` 通過。正式腳本另外通過 165 個成品案例，133 個建置輸入、兩份文件快照、四列校驗及五個標籤內檔案均已核對。使用者腳本與文件快照保持封裝時的內容。
+
+推送當下，遠端 main 和 v2.4.6 標籤同指向 [`cc05e86`](https://github.com/YUIAOI7592/BiliCDN_TW/commit/cc05e8619e15ce9686249e41682a25cbe6b5fe5c)。[正式版](https://github.com/YUIAOI7592/BiliCDN_TW/releases/tag/v2.4.6)於 `2026-12-25T13:32:29Z` 發布，唯一附件為 `BiliCDN_TW.user.js`。[公開 latest 下載](https://github.com/YUIAOI7592/BiliCDN_TW/releases/latest/download/BiliCDN_TW.user.js)回應 HTTP 200，版本 2.4.6，共 717,103 bytes，SHA-256 `544cf5e0bcf393553a1bb2f3e1cd12f4e20565dcaf870d6962672ed60513a547`。公開下載逐位元組符合正式檔案，GitHub 附件雜湊一致。本節為發布後追加。
 
 ## 來源隔離與實際安裝
 
