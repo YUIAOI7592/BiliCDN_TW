@@ -2,7 +2,7 @@
 
 ## 驗收結論
 
-**v2.4.8 已完成模組精簡並通過發行前驗證。** 本快照包含自動驗證與差異審查，公開交付及安裝結果另行記錄。
+**[v2.4.8 已正式發布](https://github.com/YUIAOI7592/BiliCDN_TW/releases/tag/v2.4.8)。** 發行前驗證及[公開交付核對](https://github.com/YUIAOI7592/BiliCDN_TW/blob/main/docs/TEST_REPORT.md#v248-release)均通過。尚未執行本版瀏覽器安裝和實站驗收。
 
 腳本從 15,570 行縮至 15,417 行，減少 153 行（0.98%）。檔案少 6,124 位元組（0.86%），主要來自選路與傳輸。移除未使用的 `GM_deleteValue` 權限和空白頁尾，保留「清除紀錄」、「還原預設」、精確來源授權、影音故障隔離及尋位後 100 毫秒提醒。
 
@@ -77,6 +77,14 @@
 ## 封存與公開交付
 
 v2.4.7 五份原件與[原標籤](https://github.com/YUIAOI7592/BiliCDN_TW/tree/v2.4.7)、原校驗表及保護清單相符。[封存包](https://github.com/YUIAOI7592/BiliCDN_TW/blob/main/archive/retired/bundles/public-release-v2.4.7-2026-12-26.tar.gz) 201,128 位元組，SHA-256 為 `d2996846ab85d390cffdc4bfccfe50948760d7297ccb1780339f0a1b7eb46030`。全部 30 包獨立解壓後，以 `npm run archive:check -- --restore-root` 指定獨立還原目錄核對 672 份原件、30 份清單及 109 份校驗表的 478 列，退出 0，才移除舊散件。未操作私有封存。
+
+<a name="v248-release"></a>
+
+### v2.4.8 公開交付核對（2026-12-26）
+
+`npm run package` 退出 0，共五份原件。核對 134 份建置輸入、四列校驗值、兩份文件快照及兩個更新網址。補登前第一次封裝後檢查因新校驗表缺少公開封存登記而退出 1。按實際原件補齊五份登記後，完整 `npm run verify`、`git diff --check` 及 `git diff --cached --check` 均退出 0。正式腳本與已通過成品測試的建置結果相同。
+
+推送後，遠端 main 與 [v2.4.8 標籤](https://github.com/YUIAOI7592/BiliCDN_TW/tree/v2.4.8)均指向 [`5acab3e`](https://github.com/YUIAOI7592/BiliCDN_TW/commit/5acab3ef4f439835283c87def9db04d8126e2164)。GitHub 在 `2026-12-26T04:04:53Z` 發布最新穩定版，唯一附件為 `BiliCDN_TW.user.js`。[公開更新網址](https://github.com/YUIAOI7592/BiliCDN_TW/releases/latest/download/BiliCDN_TW.user.js)回應 HTTP 200，讀回版本 2.4.8、710,100 位元組，SHA-256 `b3a501b2f73b82df296a69bb26196d9b0216612a9f16a824bf5a669b541f6b9f`。雜湊與 GitHub 附件一致，下載內容與本機正式檔逐位元組相符。本節於發布後補記，保留[封裝時的報告](https://github.com/YUIAOI7592/BiliCDN_TW/blob/v2.4.8/Release/v2.4.8/TEST_REPORT_v2.4.8.md)原樣。
 
 ## 來源隔離與實際安裝
 

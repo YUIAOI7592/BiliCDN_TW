@@ -10,7 +10,7 @@
 
 ## 版本
 
-- [v2.4.8 選路、傳輸與播放控制精簡（2026-12-26）](TEST_REPORT.md#驗收結論)，含[成品變化](TEST_REPORT.md#成品統計)和[行為核對](TEST_REPORT.md#受控案例)。
+- [v2.4.8 選路、傳輸與播放控制精簡（2026-12-26）](TEST_REPORT.md#驗收結論)，含[成品變化](TEST_REPORT.md#成品統計)、[行為核對](TEST_REPORT.md#受控案例)與[公開交付核對](TEST_REPORT.md#v248-release)。
 - [v2.4.7 起播精簡、恢復時間與候選限制（2026-12-26）](../archive/retired/docs/TEST_REPORT_HISTORY.md#v247-完整正文保存2026-12-26)，含[公開交付核對](../archive/retired/docs/TEST_REPORT_HISTORY.md#v247-release)及[更新後實站驗收](../archive/retired/docs/TEST_REPORT_HISTORY.md#v247-iab-r1)。
 - [v2.4.6 播放流程簡化與防護驗證（2026-12-25）](../archive/retired/docs/TEST_REPORT_HISTORY.md#v246-完整正文保存2026-12-26)，含[公開交付核對](../archive/retired/docs/TEST_REPORT_HISTORY.md#v246-公開交付核對2026-12-25)及[安裝後實站驗收](../archive/retired/docs/TEST_REPORT_HISTORY.md#v246-iab-r1)。
 - [v2.4.5 原生尋位與 100 毫秒補發（2026-12-25）](../archive/retired/docs/TEST_REPORT_HISTORY.md#v245-完整正文保存2026-12-25)，含[公開交付核對](../archive/retired/docs/TEST_REPORT_HISTORY.md#v245-公開交付核對2026-12-25)及[安裝後觸發驗證](../archive/retired/docs/TEST_REPORT_HISTORY.md#v245-iab-r1)。
