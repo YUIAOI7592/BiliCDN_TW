@@ -2,7 +2,7 @@
 
 ## 驗收結論
 
-**五階段開發及發行前驗收通過。** 正式發布、公開下載核對與安裝後驗收分開記錄。
+**[v2.4.7 已正式發布](https://github.com/YUIAOI7592/BiliCDN_TW/releases/tag/v2.4.7)。** 五階段開發及發行前驗收通過，公開更新檔已核對。安裝與實站結果另記。
 
 本版精簡起播選站、修正跨分頁讀取失敗與恢復倒數，並改善單站停用的說明。固定輸入的 15 站起播，速度彙總從 60 次減至 15 次，派送順序相同。計算次數不能推算真實起播延遲、節省流量或拖曳耗時。選站途中若最後一筆速度過期且仍入選，單站測速上限會增加。
 
@@ -82,7 +82,13 @@ Codex Security 固定差異風險評估核對 Git 物件、實際呼叫路徑及
 
 v2.4.6 的五份原件與 [`cc05e86`](https://github.com/YUIAOI7592/BiliCDN_TW/commit/cc05e8619e15ce9686249e41682a25cbe6b5fe5c) 及封存前工作樹逐位元組一致。[公開封存包](https://github.com/YUIAOI7592/BiliCDN_TW/blob/main/archive/retired/bundles/public-release-v2.4.6-2026-12-26.tar.gz) 為 198,827 bytes，SHA-256 `a463ec58769f6d286eeb440a8b9b57cc35716b0ef3b8ec76e77b266afd241118`。全量獨立解壓後 `npm run archive:check -- --restore-root .work/archive246-247/restored --json` 退出 0，29 包共 696 個成員，含 667 份檔案，108 組校驗表共 474 列。核對後才移除前版散件。未操作私有封存。
 
-本節的正式交付核對將於發布後另記。
+<a name="v247-release"></a>
+
+### v2.4.7 公開交付核對（2026-12-26）
+
+五階段通過後執行 `npm run package`，退出 0。正式目錄只有五份檔案，腳本、建置清單、變更紀錄、驗收報告與封裝前輸入逐位元組相符，四列 SHA-256 校驗全部一致。登記後 `npm run test:artifact` 直接測試正式檔，165 案全過。再跑 `npm run verify` 及 `git diff --cached --check` 均退出 0。
+
+推送當下遠端 main 和 [v2.4.7 標籤](https://github.com/YUIAOI7592/BiliCDN_TW/tree/v2.4.7)同指 [`c480c4a`](https://github.com/YUIAOI7592/BiliCDN_TW/commit/c480c4a868053660b548ad767d2a3f221a52e4a2)。GitHub 於 `2026-12-26T02:30:11Z` 發布，列為最新正式版。唯一附件為 `BiliCDN_TW.user.js`。[公開 latest 下載](https://github.com/YUIAOI7592/BiliCDN_TW/releases/latest/download/BiliCDN_TW.user.js)回應 HTTP 200，版本 2.4.7，716,224 bytes，SHA-256 `e4df2af559e290c9b09c0a172d7b2f6ce428197d11ff26e52e5a6c5ed153ccde`。附件雜湊一致，下載內容與正式檔逐位元組相符。此節為交付後追加，不回寫發行快照。
 
 ## 來源隔離與實際安裝
 
