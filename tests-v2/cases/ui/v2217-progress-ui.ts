@@ -25,7 +25,6 @@ for (const [phase, active, watchdog, expected] of [
         phase,
         action: 'spent',
         startedAt: 1000,
-        fallbackAt: 7000,
         reloadAt: 13000,
         fallbackAvailable: false,
       },

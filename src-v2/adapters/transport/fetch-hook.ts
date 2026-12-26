@@ -1,4 +1,5 @@
-import { closedByteRange } from '../../domain/route-completion.ts'
+import { closedByteRange, type ClosedByteRange } from '../../domain/route-completion.ts'
+import { type AppliedRouteDecision } from '../../application/routing/route-contracts.ts'
 import { mediaRangeResponse } from './media-range-response.ts'
 import {
   responseFailure,
@@ -67,6 +68,103 @@ function rewritePlayurlBody(
     if (catalogOnly()) return blocked()
   }
   return rebuildResponse(response, text)
+}
+
+function observeMediaResponse(
+  self: TransportContext,
+  response: Response,
+  sourceRequest: Request,
+  originalUrl: string,
+  request: RequestContext,
+  applied: AppliedRouteDecision,
+  mediaRange: ClosedByteRange | null,
+  startedTick: number | null,
+): Response {
+  const responseAt = self.now()
+  const responseTick = self.tick()
+  const segment = mediaRangeResponse(self.routes, request, mediaRange)
+  const checkRange = (delivered = 0): void => {
+    if (!segment || segment.reported) return
+    try {
+      const status = response.status
+      if (status !== 200 && status !== 206) return
+      if (response.redirected || !applied.url || !sameUrl(response.url, applied.url)) return
+      const length = response.headers.get('Content-Length')
+      const interval = status === 206 ? response.headers.get('Content-Range') : null
+      segment.read(status, length, interval, delivered)
+    } catch {
+      /* Optional header inspection must not change native stream delivery. */
+    }
+  }
+  const nativeBody = response.body
+  checkRange()
+  // Bodyless responses resolve their target before reading the HTTP outcome.
+  const bodylessTarget = nativeBody ? null : applied.url
+  let bytes = 0,
+    settled = false
+  const settle = (outcome: 'success' | 'abort' | 'failure', failure?: FailureKind): void => {
+    if (settled) return
+    const measurement = self.freezeMeasurement(startedTick, responseTick, 'fetch-consumer')
+    settled = true
+    if (nativeBody && outcome === 'success') checkRange(bytes)
+    self.observeInBackground(
+      self.observeFetch(
+        request,
+        applied,
+        bodylessTarget ?? applied.url ?? originalUrl,
+        response,
+        request.startedAt,
+        responseAt,
+        bytes,
+        outcome,
+        failure,
+        measurement,
+        segment?.issue(response.status),
+      ),
+    )
+  }
+  const complete = () =>
+    settle(
+      response.ok ? 'success' : 'failure',
+      responseFailure(applied.decision.routeType, response.status),
+    )
+  if (!nativeBody) {
+    complete()
+    return response
+  }
+  const reader = nativeBody.getReader()
+  const failBody = (controller: ReadableStreamDefaultController<Uint8Array>, error: unknown) => {
+    if (settled) return
+    if (sourceRequest.signal.aborted) settle('abort')
+    else settle('failure', 'body')
+    controller.error(error)
+  }
+  const body = new ReadableStream<Uint8Array>({
+    start(controller) {
+      // A queued chunk can prevent another pull even after the native reader terminates.
+      self.observeInBackground(reader.closed.catch((error) => failBody(controller, error)))
+    },
+    async pull(controller) {
+      try {
+        const result = await reader.read()
+        if (settled) return
+        if (result.done) {
+          complete()
+          controller.close()
+          return
+        }
+        bytes += result.value.byteLength
+        controller.enqueue(result.value)
+      } catch (error) {
+        failBody(controller, error)
+      }
+    },
+    async cancel(reason) {
+      settle('abort')
+      await reader.cancel(reason)
+    },
+  })
+  return rebuildResponse(response, body)
 }
 
 export class FetchHookAdapter {
@@ -250,104 +348,16 @@ export class FetchHookAdapter {
         )
         throw error
       }
-      const responseAt = self.now()
-      const responseTick = self.tick()
-      const segment = mediaRangeResponse(self.routes, request, mediaRange)
-      const checkRange = (delivered = 0): void => {
-        if (!segment || segment.reported) return
-        try {
-          const status = response.status
-          if (status !== 200 && status !== 206) return
-          if (response.redirected || !applied.url || !sameUrl(response.url, applied.url)) return
-          const length = response.headers.get('Content-Length')
-          const interval = status === 206 ? response.headers.get('Content-Range') : null
-          segment.read(status, length, interval, delivered)
-        } catch {
-          /* Optional header inspection must not change native stream delivery. */
-        }
-      }
-      const nativeBody = response.body
-      checkRange()
-      if (!nativeBody) {
-        self.observeInBackground(
-          self.observeFetch(
-            request,
-            applied,
-            applied.url,
-            response,
-            startedAt,
-            responseAt,
-            0,
-            response.ok ? 'success' : 'failure',
-            responseFailure(applied.decision.routeType, response.status),
-            self.freezeMeasurement(startedTick, responseTick, 'fetch-consumer'),
-            segment?.issue(response.status),
-          ),
-        )
-        return response
-      }
-      const reader = nativeBody.getReader()
-      let bytes = 0,
-        settled = false
-      const settle = (outcome: 'success' | 'abort' | 'failure', failure?: FailureKind): void => {
-        if (settled) return
-        const measurement = self.freezeMeasurement(startedTick, responseTick, 'fetch-consumer')
-        settled = true
-        if (outcome === 'success') checkRange(bytes)
-        self.observeInBackground(
-          self.observeFetch(
-            request,
-            applied,
-            applied.url ?? originalUrl,
-            response,
-            startedAt,
-            responseAt,
-            bytes,
-            outcome,
-            failure,
-            measurement,
-            segment?.issue(response.status),
-          ),
-        )
-      }
-      const failBody = (
-        controller: ReadableStreamDefaultController<Uint8Array>,
-        error: unknown,
-      ) => {
-        if (settled) return
-        if (sourceRequest.signal.aborted) settle('abort')
-        else settle('failure', 'body')
-        controller.error(error)
-      }
-      const body = new ReadableStream<Uint8Array>({
-        start(controller) {
-          // A queued chunk can prevent another pull even after the native reader terminates.
-          self.observeInBackground(reader.closed.catch((error) => failBody(controller, error)))
-        },
-        async pull(controller) {
-          try {
-            const result = await reader.read()
-            if (settled) return
-            if (result.done) {
-              settle(
-                response.ok ? 'success' : 'failure',
-                responseFailure(applied.decision.routeType, response.status),
-              )
-              controller.close()
-              return
-            }
-            bytes += result.value.byteLength
-            controller.enqueue(result.value)
-          } catch (error) {
-            failBody(controller, error)
-          }
-        },
-        async cancel(reason) {
-          settle('abort')
-          await reader.cancel(reason)
-        },
-      })
-      return rebuildResponse(response, body)
+      return observeMediaResponse(
+        self,
+        response,
+        sourceRequest,
+        originalUrl,
+        request,
+        applied,
+        mediaRange,
+        startedTick,
+      )
     }
     try {
       unsafeWindow.fetch = wrapped

@@ -1,10 +1,10 @@
-import { type ControlViewFrame, type ControlViewActions } from './control-contracts.ts'
+import { type ControlViewActions } from './control-contracts.ts'
 import { type ControlCommandPort } from '../application/control-ports.ts'
 import { createButton } from './elements.ts'
 
 export function renderMaintenance(
   commands: ControlCommandPort,
-  frame: ControlViewFrame,
+  body: HTMLDivElement,
   actions: ControlViewActions,
 ): null {
   const confirmation = document.createElement('div')
@@ -87,9 +87,9 @@ export function renderMaintenance(
     })
     buttons.push(button)
     card.append(heading, description, button)
-    frame.body.append(card)
+    body.append(card)
   }
 
-  frame.body.append(confirmation, status)
+  body.append(confirmation, status)
   return null
 }

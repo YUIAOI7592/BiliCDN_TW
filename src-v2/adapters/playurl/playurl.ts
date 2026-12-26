@@ -64,6 +64,45 @@ const rewriteItem = (item: UnknownRecord, primary: string, backups: readonly str
   if ('backup_url' in item || !('backupUrl' in item)) item.backup_url = [...backups]
 }
 
+function normalizeItem(
+  item: UnknownRecord,
+  index: number,
+  branch: string,
+  sourceLimit: number,
+  segment?: { primary: string; format: 'mp4' | 'flv'; backups: readonly unknown[] },
+): PlayurlItem {
+  const primary = segment ? segment.primary : baseUrl(item)
+  const frameRate = declaredFrameRate(item.frame_rate ?? item.frameRate)
+  const id = segment ? finite(item.quality) : String(item.id ?? index)
+  const codec = segment ? segment.format : codecName(item)
+  const height = finite(item.height)
+  return {
+    token: item,
+    key: segment
+      ? `${branch}:${codec}:${id}:${index}`
+      : `${branch ? branch + ':' : ''}${id}:${codec}:${height}`,
+    height,
+    codec,
+    bandwidth: finite(item.bandwidth),
+    ...(frameRate !== undefined ? { frameRate } : {}),
+    primary,
+    urls: [
+      primary,
+      ...backupUrls(segment ? segment.backups : item.backupUrl || item.backup_url, sourceLimit),
+    ],
+    ...(segment ? { progressive: true } : {}),
+  }
+}
+
+function segmentFormat(primary: string, declared: string): 'mp4' | 'flv' | null {
+  const extension = parseMediaUrl(primary)
+    ?.url.pathname.match(/\.(mp4|flv)$/i)?.[1]
+    ?.toLowerCase()
+  const fallback = declared.startsWith('mp4') ? 'mp4' : declared.startsWith('flv') ? 'flv' : null
+  if (declared && !fallback) return null
+  return extension === 'mp4' || extension === 'flv' ? extension : fallback
+}
+
 export class PlayurlAdapter {
   constructor(private readonly controller: PlayurlIngestionPort) {}
   retirePlayerManifest(): void {
@@ -119,37 +158,7 @@ export class PlayurlAdapter {
     const addFormat = (format: PlayurlFormat): void => {
       if (!formats.includes(format)) formats.push(format)
     }
-    const normalize = (
-      item: UnknownRecord,
-      index: number,
-      branch: string,
-      segment?: { primary: string; format: 'mp4' | 'flv'; backups: readonly unknown[] },
-    ): PlayurlItem => {
-      const primary = segment ? segment.primary : baseUrl(item)
-      const frameRate = declaredFrameRate(item.frame_rate ?? item.frameRate)
-      const id = segment ? finite(item.quality) : String(item.id ?? index)
-      const codec = segment ? segment.format : codecName(item)
-      const height = finite(item.height)
-      return {
-        token: item,
-        key: segment
-          ? `${branch}:${codec}:${id}:${index}`
-          : `${branch ? branch + ':' : ''}${id}:${codec}:${height}`,
-        height,
-        codec,
-        bandwidth: finite(item.bandwidth),
-        ...(frameRate !== undefined ? { frameRate } : {}),
-        primary,
-        urls: [
-          primary,
-          ...backupUrls(
-            segment ? segment.backups : item.backupUrl || item.backup_url,
-            source === 'trusted-api' ? TRUSTED_SOURCE_SCAN : PROVISIONAL_SOURCE_SCAN,
-          ),
-        ],
-        ...(segment ? { progressive: true } : {}),
-      }
-    }
+    const sourceLimit = source === 'trusted-api' ? TRUSTED_SOURCE_SCAN : PROVISIONAL_SOURCE_SCAN
     const inventory: {
       readonly items: readonly unknown[]
       readonly count: number
@@ -247,7 +256,7 @@ export class PlayurlAdapter {
             continue
           }
           if (!group.progressive) {
-            output.push(normalize(item, index, group.branch))
+            output.push(normalizeItem(item, index, group.branch, sourceLimit))
             continue
           }
           const primary = text(item.url)
@@ -257,25 +266,19 @@ export class PlayurlAdapter {
             continue
           }
           declared ??= text(group.container.format).toLowerCase()
-          const extension = parseMediaUrl(primary)
-            ?.url.pathname.match(/\.(mp4|flv)$/i)?.[1]
-            ?.toLowerCase()
-          const format =
-            extension === 'mp4' || extension === 'flv'
-              ? extension
-              : declared.startsWith('mp4')
-                ? 'mp4'
-                : declared.startsWith('flv')
-                  ? 'flv'
-                  : null
-          if (!format || (declared && !declared.startsWith('mp4') && !declared.startsWith('flv'))) {
+          const format = segmentFormat(primary, declared)
+          if (!format) {
             failure = 'unsupported-format'
             continue
           }
           addFormat(format)
           segmentCount++
           quality ??= finite(group.container.quality)
-          entry = normalize(item, index, `${group.branch}:${quality}`, { primary, format, backups })
+          entry = normalizeItem(item, index, `${group.branch}:${quality}`, sourceLimit, {
+            primary,
+            format,
+            backups,
+          })
         } catch {
           return result('malformed-payload')
         }
@@ -297,25 +300,21 @@ export class PlayurlAdapter {
       context,
     )
     if (!outputs) return result(this.controller.active() ? 'no-legal-route' : 'inactive')
-    if (this.controller.catalogOnly() && outputs.some((output) => !output.primary)) {
-      // DASH page hints retain their existing cleared-field safety contract.
-      // Progressive and mixed responses require an intact, atomic rejection.
-      if (!segmentCount)
-        for (const output of outputs)
-          if (isRecord(output.token)) rewriteItem(output.token, output.primary, output.backups)
-      return result('no-legal-route')
-    }
+    // A rejected DASH-only hint may clear unsafe fields. Reject required segments before any write.
+    const blocked = this.controller.catalogOnly() && outputs.some((output) => !output.primary)
     if (
       segmentCount &&
-      outputs.some(
-        (output) =>
-          !output.primary && video.some((item) => item.progressive && item.token === output.token),
-      )
+      (blocked ||
+        outputs.some(
+          (output) =>
+            !output.primary &&
+            video.some((item) => item.progressive && item.token === output.token),
+        ))
     )
       return result('no-legal-route')
-    // Atomic writeback keeps all required segments and aliases intact on rejection.
     for (const output of outputs)
       if (isRecord(output.token)) rewriteItem(output.token, output.primary, output.backups)
+    if (blocked) return result('no-legal-route')
     if (source === 'trusted-api') this.controller.acceptResponse(context)
     return result(null)
   }

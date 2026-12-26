@@ -206,6 +206,7 @@ test('UP141-DIAG qualified early release displays measured waiting and an unambi
     },
   })
   f.center.show()
+  assert.ok(f.doc.flatten().some((e) => /^起播：.* · 376 ms$/.test(e.textContent)))
   const text = readSummary(f)!.textContent
   assert.match(
     text,
@@ -231,6 +232,9 @@ for (const [reason, elapsedMs, expected] of [
       },
     })
     f.center.show()
+    const short = f.doc.flatten().find((e) => e.textContent.startsWith('起播：'))!.textContent
+    if (Number.isFinite(elapsedMs)) assert.match(short, / · 3000 ms$/)
+    else assert.doesNotMatch(short, / ms|Infinity|NaN/)
     const text = readSummary(f)!.textContent
     assert.ok(text.includes(expected))
     assert.doesNotMatch(text, /Infinity|NaN/)
@@ -238,9 +242,9 @@ for (const [reason, elapsedMs, expected] of [
   })
 }
 
-for (const [mode, sizeKnown, expected] of [
-  ['middle', true, '健康探測：中段｜大小已驗證（不代表未快取）'],
-  ['head', false, '健康探測：首段｜大小未知（不代表未快取）'],
+for (const [mode, sizeKnown, expected, short] of [
+  ['middle', true, '健康探測：中段｜大小已驗證（不代表未快取）', ' · 中段 · 大小已驗證'],
+  ['head', false, '健康探測：首段｜大小未知（不代表未快取）', ' · 首段 · 大小未知'],
 ] as const) {
   test(`UP141-DIAG ${mode} probe summary exposes bounded facts without request details`, (t) => {
     const f = ui(t),
@@ -257,6 +261,7 @@ for (const [mode, sizeKnown, expected] of [
       ),
     })
     f.center.show()
+    assert.ok(f.doc.flatten().some((e) => e.textContent.endsWith(short)))
     const text = readSummary(f)!.textContent
     assert.ok(text.includes(expected))
     assert.doesNotMatch(text, /example\.invalid|private-path|summary-secret|123456789|1048576/)

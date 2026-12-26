@@ -38,13 +38,11 @@ export function describeStatus(model: ControlCenterSnapshot, now: number): strin
   if (measurement.startup) {
     const startup = measurement.startup
     summary += `\n起播前測試：${startup.state === 'complete' && startup.reason === 'qualified-early' ? '已測試並選好起播路線' : startupLabel(startup.state, startup.reason, startup.result)}`
-    if (startup.elapsedMs != null && Number.isFinite(startup.elapsedMs))
-      summary += `｜等待 ${Math.max(0, Math.round(startup.elapsedMs))} ms`
+    if (display.startupMs !== null) summary += `｜等待 ${Math.max(0, display.startupMs)} ms`
     if (startup.state === 'complete')
       summary += `｜結束：${plain(startup.reason, { measured: '已取得有效量測', 'qualified-early': '已找到足夠快的候選，提早放行', inconclusive: '證據不足' })}`
   }
-  if (measurement.range)
-    summary += `\n健康探測：${measurement.range.mode === 'middle' ? '中段' : '首段'}｜${measurement.range.sizeKnown ? '大小已驗證' : '大小未知'}（不代表未快取）`
+  if (display.probeRange) summary += `\n健康探測：${display.probeRange.join('｜')}（不代表未快取）`
   if (monitor.stall)
     summary += `
 停滯段：${monitor.stall.id}｜${plain(monitor.stall.phase, { stalled: '等待進度', confirming: '確認短暫前進', settling: '等待穩定', 'stable-retained': '播放穩定，保留本段額度' })}｜備援${monitor.stall.fallbackAvailable ? '尚可提交' : '已提交'}｜原段重載期限剩餘 ${Math.max(0, Math.ceil((monitor.stall.reloadAt - now) / 1000))} 秒`

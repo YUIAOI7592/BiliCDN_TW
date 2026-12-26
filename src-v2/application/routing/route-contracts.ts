@@ -87,7 +87,6 @@ export interface StartupOptions {
   readonly requestBytes?: number | null
   readonly candidates: readonly StartupCandidate[]
   readonly demand: PlaybackDemand
-  readonly originalHost: string
   readonly deferredToVideo?: boolean
 }
 

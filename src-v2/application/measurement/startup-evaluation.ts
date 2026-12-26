@@ -1,4 +1,5 @@
 import type { TimingBasis } from '../../domain/measurement-time.ts'
+import { MIN_THROUGHPUT_BYTES } from '../../domain/evidence.ts'
 import type {
   FailureKind,
   CapacityConfidence,
@@ -37,7 +38,7 @@ export function probeResultUsable(candidate: StartupCandidate, result: RangeProb
     result.payloadValid !== false &&
     (candidate.cachedSafeMbps !== null
       ? result.bytes >= STARTUP_CACHED_REACHABILITY_BYTES
-      : result.bytes >= 64 * 1024)
+      : result.bytes >= MIN_THROUGHPUT_BYTES)
   )
 }
 export function evaluatedProbeResult(
@@ -72,13 +73,14 @@ export function rankStartupResults(
   now: number,
 ) {
   const ordered = orderCapacityRows(rows, budget, now).map((row) => row.result)
-  const compare = (a: ProbeResult, b: ProbeResult) => ordered.indexOf(a) - ordered.indexOf(b)
-  const ranked = [...qualified].sort(compare)
-  const fastestValid = rows.map((row) => row.result).sort(compare)[0]?.candidate ?? null
-  return { ranked, fastestValid, compare }
+  const adequate = ordered.find((result) => qualified.includes(result))
+  const winner = (adequate ?? ordered[0])?.candidate ?? null
+  const grade = adequate ? 'adequate' : winner ? 'insufficient' : null
+  return { ordered, winner, grade } as const
 }
 export function classifyProbeOutcome(applied: AppliedRouteDecision, result: RangeProbeResult) {
-  const ok = result.directRange && result.payloadValid !== false && result.bytes >= 64 * 1024
+  const ok =
+    result.directRange && result.payloadValid !== false && result.bytes >= MIN_THROUGHPUT_BYTES
   const failure: FailureKind | null =
     applied.decision.routeType === 'native-signed' && [403, 451, 959].includes(result.status ?? 0)
       ? 'native-invalid'

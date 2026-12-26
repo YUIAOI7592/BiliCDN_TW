@@ -2165,7 +2165,11 @@
         "v243-公開交付核對2026-12-25",
         "v246-完整正文保存2026-12-26",
         "v246-公開交付核對2026-12-25",
-        "v246-iab-r1"
+        "v246-iab-r1",
+        "v247-完整正文保存2026-12-26",
+        "v247-release",
+        "v247-install-check",
+        "v247-iab-r1"
       ]
     },
     {
@@ -2974,7 +2978,7 @@
         "verification"
       ],
       "versions": [
-        "v2.4.7"
+        "v2.4.8"
       ],
       "date": "2026-12-26",
       "requiredAnchors": [
@@ -4748,7 +4752,7 @@
       "requiredAnchors": []
     },
     {
-      "path": "Release/v2.4.7/CHANGELOG_v2.4.7.md",
+      "path": "archive/retired/releases/Release/v2.4.7/CHANGELOG_v2.4.7.md",
       "kind": "immutable",
       "topics": [
         "history"
@@ -4760,13 +4764,37 @@
       "requiredAnchors": []
     },
     {
-      "path": "Release/v2.4.7/TEST_REPORT_v2.4.7.md",
+      "path": "archive/retired/releases/Release/v2.4.7/TEST_REPORT_v2.4.7.md",
       "kind": "immutable",
       "topics": [
         "history"
       ],
       "versions": [
         "v2.4.7"
+      ],
+      "date": "2026-12-26",
+      "requiredAnchors": []
+    },
+    {
+      "path": "Release/v2.4.8/CHANGELOG_v2.4.8.md",
+      "kind": "immutable",
+      "topics": [
+        "history"
+      ],
+      "versions": [
+        "v2.4.8"
+      ],
+      "date": "2026-12-26",
+      "requiredAnchors": []
+    },
+    {
+      "path": "Release/v2.4.8/TEST_REPORT_v2.4.8.md",
+      "kind": "immutable",
+      "topics": [
+        "history"
+      ],
+      "versions": [
+        "v2.4.8"
       ],
       "date": "2026-12-26",
       "requiredAnchors": []
@@ -9926,38 +9954,73 @@
       "mode": "exact"
     },
     {
-      "path": "Release/v2.4.7/BUILD_MANIFEST_v2.4.7.json",
+      "path": "archive/retired/releases/Release/v2.4.7/BUILD_MANIFEST_v2.4.7.json",
       "encoding": "raw",
       "bytes": 15481,
       "sha256": "4ac80166a2576e71f5fb23e667f7c7cb7419b5cd34ee4f899a0299c76808e17d",
       "mode": "exact"
     },
     {
-      "path": "Release/v2.4.7/BiliCDN_TW.user.js",
+      "path": "archive/retired/releases/Release/v2.4.7/BiliCDN_TW.user.js",
       "encoding": "raw",
       "bytes": 716224,
       "sha256": "e4df2af559e290c9b09c0a172d7b2f6ce428197d11ff26e52e5a6c5ed153ccde",
       "mode": "exact"
     },
     {
-      "path": "Release/v2.4.7/CHANGELOG_v2.4.7.md",
+      "path": "archive/retired/releases/Release/v2.4.7/CHANGELOG_v2.4.7.md",
       "encoding": "raw",
       "bytes": 91826,
       "sha256": "463c52254c348bfc9c7ea15228b878132bbbddf77462b53089c3342e500d32d5",
       "mode": "exact"
     },
     {
-      "path": "Release/v2.4.7/SHA256SUMS_v2.4.7.txt",
+      "path": "archive/retired/releases/Release/v2.4.7/SHA256SUMS_v2.4.7.txt",
       "encoding": "raw",
       "bytes": 412,
       "sha256": "a6816abf85f3cafeef5c5e11c32cf34892fe90826c6fd76c87e814e81a7b4b4f",
       "mode": "exact"
     },
     {
-      "path": "Release/v2.4.7/TEST_REPORT_v2.4.7.md",
+      "path": "archive/retired/releases/Release/v2.4.7/TEST_REPORT_v2.4.7.md",
       "encoding": "raw",
       "bytes": 30415,
       "sha256": "0cbd5574b63597a9809c07dad84047375b30eac584b65f8941ca398f98fda7f4",
+      "mode": "exact"
+    },
+    {
+      "path": "Release/v2.4.8/BUILD_MANIFEST_v2.4.8.json",
+      "encoding": "raw",
+      "bytes": 15481,
+      "sha256": "08532a274a043303dc38cf922e243e954e38c4ed066846b5ebd2581fea2d052e",
+      "mode": "exact"
+    },
+    {
+      "path": "Release/v2.4.8/BiliCDN_TW.user.js",
+      "encoding": "raw",
+      "bytes": 710100,
+      "sha256": "b3a501b2f73b82df296a69bb26196d9b0216612a9f16a824bf5a669b541f6b9f",
+      "mode": "exact"
+    },
+    {
+      "path": "Release/v2.4.8/CHANGELOG_v2.4.8.md",
+      "encoding": "raw",
+      "bytes": 92570,
+      "sha256": "f4c5290ceec2309eb127abfe5b1c9d430256de565668d6f65bbb27fc25b2c722",
+      "mode": "exact"
+    },
+    {
+      "path": "Release/v2.4.8/SHA256SUMS_v2.4.8.txt",
+      "encoding": "raw",
+      "bytes": 412,
+      "sha256": "daa0e8c6ada925b5539515b71cbbc4a9c4a0029ea92cddf48abc8d288bfd9209",
+      "mode": "exact"
+    },
+    {
+      "path": "Release/v2.4.8/TEST_REPORT_v2.4.8.md",
+      "encoding": "raw",
+      "bytes": 27984,
+      "sha256": "4e0335c3237ade7138269e492a3523004b9130f0f52f55b7c0784055b32b73d3",
       "mode": "exact"
     }
   ],

@@ -10,6 +10,10 @@ export function isDeadVideoCore(video: VideoSnapshot): boolean {
   )
 }
 
+export function stallFallbackDelay(longSeek: boolean | undefined): number {
+  return longSeek === false ? 6000 : 15_000
+}
+
 export function stallReloadDelay(longSeek: boolean): number {
   return longSeek ? 30_000 : 12_000
 }

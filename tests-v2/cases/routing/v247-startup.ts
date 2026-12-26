@@ -3,9 +3,44 @@ import assert from 'node:assert/strict'
 import { MeasurementController } from '../../../src-v2/application/measurement/measurement-controller.ts'
 import { TRUSTED_CATALOG } from '../../../src-v2/domain/catalog.ts'
 import { FRESH_EVIDENCE_MS } from '../../../src-v2/domain/evidence.ts'
+import { startupCapacityPool, startupSelection } from '../../../src-v2/domain/startup-policy.ts'
 import { MeasurementMetaStore } from '../../../src-v2/state/measurement-meta-store.ts'
 import { testScope } from '../../support/scope.ts'
 import { dash, fixture, media } from './routing-fixture.ts'
+
+test('V248 startup: exploration shares three slots and keeps cursor order within a priority', () => {
+  const fresh = {
+    capacityConfidence: 'sufficient' as const,
+    demandRatio: 2,
+    safeThroughputMbps: 40,
+    revalidationRequired: false,
+    safePayloadMbps: null,
+    predictionTtfbMs: null,
+    candidateOrder: 0,
+  }
+  const second = { ...fresh, candidateOrder: 1 }
+  const third = { ...fresh, candidateOrder: 2 }
+  const missing = {
+    ...fresh,
+    capacityConfidence: 'missing' as const,
+    demandRatio: null,
+    safeThroughputMbps: null,
+    candidateOrder: 3,
+  }
+  const past = { ...fresh, capacityConfidence: 'historical' as const, candidateOrder: 4 }
+  const due = { ...past, revalidationRequired: true, candidateOrder: 5 }
+  const later = { ...due, safeThroughputMbps: 80, candidateOrder: 6 }
+  const input = [later, past, third, due, missing, second, fresh]
+  const { ranked, exploration } = startupCapacityPool(input)
+  assert.equal(exploration, due)
+  assert.deepEqual(startupSelection(ranked, exploration), [fresh, second, due])
+  assert.deepEqual(startupSelection(ranked, null), [fresh, second, third])
+  assert.deepEqual(startupSelection([fresh, due, missing, past], due), [fresh, due, missing])
+  assert.equal(startupCapacityPool([fresh, past, missing]).exploration, missing)
+  assert.equal(startupCapacityPool([fresh, past]).exploration, past)
+  assert.equal(startupCapacityPool([later, missing]).exploration, null)
+  assert.deepEqual(startupSelection([], undefined), [])
+})
 
 function setup(t: TestContext, highDemand = false) {
   const scope = testScope(t)

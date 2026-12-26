@@ -145,7 +145,7 @@ function createNavigationPlayback(t: TestContext) {
 test('V224 tracking navigation after page expiry preserves confirmed decisions and independent media summaries', async (t) => {
   const f = createNavigationPlayback(t),
     body = f.payload('A')
-  assert.equal(f.lifecycle.acceptPageAssignment(body, 1), true)
+  assert.equal(f.lifecycle.acceptPageAssignment(body), true)
   const video = body.data.dash.video[0]!.base_url,
     audio = body.data.dash.audio[0]!.base_url
   await f.finish(f.start(video, 'video'))
@@ -322,7 +322,7 @@ test('UP142 watchlater keeps the ordinary reset when other query state changes',
 test('V224 real part change clears old summaries, rejects late work and rebuilds from new transfers', async (t) => {
   const f = createNavigationPlayback(t),
     body = f.payload('A')
-  assert.equal(f.lifecycle.acceptPageAssignment(body, 1), true)
+  assert.equal(f.lifecycle.acceptPageAssignment(body), true)
   const old = f.start(body.data.dash.video[0]!.base_url, 'video')
   await f.finish(old)
   await f.finish(f.start(body.data.dash.video[0]!.base_url, 'video'))
@@ -338,7 +338,7 @@ test('V224 real part change clears old summaries, rejects late work and rebuilds
   await f.finish(old)
   assert.deepEqual(f.routes.snapshot().latest, {}, 'late old completion cannot refill current UI')
   const next = f.payload('B')
-  assert.equal(f.lifecycle.acceptPageAssignment(next, 2), true)
+  assert.equal(f.lifecycle.acceptPageAssignment(next), true)
   await f.finish(f.start(next.data.dash.audio[0]!.base_url, 'audio'))
   assert.ok(f.routes.snapshot().latest.audio)
   assert.equal(f.routes.snapshot().latest.video, undefined)

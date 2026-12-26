@@ -23,69 +23,55 @@ interface XhrResponseState {
   transformedJson: unknown
 }
 
-// The hook selects the request owner and resets these caches when policy changes.
-// Conversion keeps only that owner's state, including during synchronous reentry.
-export function transformXhrText(
+type TransformInputs = [
   context: XhrResponseContext,
   state: XhrResponseState,
-  raw: string,
+  xhr: Pick<XMLHttpRequest, 'status'>,
   strict: boolean,
-  status: () => number,
-): string {
-  if (state.requestContext.auxiliary && !strict) return raw
-  if (state.transformedText === null) {
-    try {
-      const payload: unknown = JSON.parse(raw),
-        result = context.playurl.transform(
-          payload,
-          'trusted-api',
-          state.responseKey,
-          state.requestContext,
-        )
-      context.notePlayurl('xhr', status(), result, state.apiEndpoint ?? 'playurl')
-      state.transformedText =
-        strict && !result.accepted ? blockedPlayurlText() : JSON.stringify(payload)
-    } catch {
-      context.notePlayurl(
-        'xhr',
-        status(),
-        rejectedPlayurl('malformed-payload'),
-        state.apiEndpoint ?? 'playurl',
-      )
-      state.transformedText = strict ? blockedPlayurlText() : raw
-    }
-  }
-  return state.transformedText
-}
+]
 
-export function transformXhrJson(
+// The hook selects the owner. Read status only when reporting, even during synchronous reentry.
+export function transformXhrResponse(...args: [...TransformInputs, raw: string]): string
+export function transformXhrResponse(
+  ...args: [...TransformInputs, raw: unknown, format: 'json']
+): unknown
+export function transformXhrResponse(
   context: XhrResponseContext,
   state: XhrResponseState,
-  raw: unknown,
+  xhr: Pick<XMLHttpRequest, 'status'>,
   strict: boolean,
-  status: () => number,
+  raw: unknown,
+  format?: 'json',
 ): unknown {
   if (state.requestContext.auxiliary && !strict) return raw
-  if (state.transformedJson === undefined) {
+  const text = format !== 'json' && typeof raw === 'string'
+  if (text ? state.transformedText === null : state.transformedJson === undefined) {
     try {
-      const payload = state.requestContext.auxiliary ? structuredClone(raw) : raw
+      const payload: unknown = text
+        ? JSON.parse(raw)
+        : state.requestContext.auxiliary
+          ? structuredClone(raw)
+          : raw
       const result = context.playurl.transform(
         payload,
         'trusted-api',
         state.responseKey,
         state.requestContext,
       )
-      context.notePlayurl('xhr', status(), result, state.apiEndpoint ?? 'playurl')
-      state.transformedJson = strict && !result.accepted ? blockedPlayurl() : payload
+      context.notePlayurl('xhr', xhr.status, result, state.apiEndpoint ?? 'playurl')
+      const blocked = strict && !result.accepted
+      if (text) state.transformedText = blocked ? blockedPlayurlText() : JSON.stringify(payload)
+      else state.transformedJson = blocked ? blockedPlayurl() : payload
     } catch {
       context.notePlayurl(
         'xhr',
-        status(),
+        xhr.status,
         rejectedPlayurl('malformed-payload'),
         state.apiEndpoint ?? 'playurl',
       )
-      state.transformedJson = strict ? blockedPlayurl() : raw
+      if (text) state.transformedText = strict ? blockedPlayurlText() : raw
+      else state.transformedJson = strict ? blockedPlayurl() : raw
     }
   }
-  return state.transformedJson
+  return text ? state.transformedText : state.transformedJson
 }

@@ -360,6 +360,21 @@ test('XHR response convergence: throwing transforms cache the existing failure p
   assert.equal(f.context.snapshot().lastPlayurl?.reason, 'malformed-payload')
 })
 
+test('XHR response convergence: serialization failure reports after transform and caches the rejection', (t) => {
+  const f = fixture(t),
+    xhr = f.createXhr()
+  xhr.receive({ code: 0 })
+  f.behavior.beforeTransform = (payload) => {
+    responseObject(payload).cycle = payload
+  }
+  const blocked = xhr.responseText
+  assert.deepEqual(f.reads, ['native-responseText', 'transform', 'status', 'status'])
+  assert.equal(JSON.parse(blocked).code, -1)
+  assert.equal(f.context.snapshot().lastPlayurl?.reason, 'malformed-payload')
+  assert.equal(xhr.response, blocked)
+  assert.equal(f.calls.length, 1)
+})
+
 test('XHR response convergence: synchronous getter reentry completes before outer cache publication', (t) => {
   const f = fixture(t),
     xhr = f.createXhr()

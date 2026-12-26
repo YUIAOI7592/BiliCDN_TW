@@ -47,10 +47,7 @@ export function* startupCandidates(input: StartupAssemblyInput): Generator<Start
     const original = add(parsed.host, 'root-original', parsed.url.href, true)
     if (original) yield original
     if (originalOnly) return
-    const native = policy.vault.candidates(
-      context.representation,
-      policy.unlockedNative(context.representation),
-    ).native
+    const native = policy.nativeCandidates(context.representation)
     for (const route of native) {
       const exact = policy.vault.resolve(route.handle, context)
       if (exact && route.host !== parsed.host) {

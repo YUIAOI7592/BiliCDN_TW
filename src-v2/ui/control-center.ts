@@ -3,7 +3,7 @@ import {
   type ControlCenterSnapshot,
   type ShowControlCenterPort,
   type ControlViewActions,
-  type ControlViewBinding,
+  type ControlViewRefresh,
   type ControlPage,
 } from './control-contracts.ts'
 import { createControlCenterStyle } from './styles.ts'
@@ -19,9 +19,9 @@ export class ControlCenter implements ShowControlCenterPort {
   #queuedRefresh: { readonly version: number } | null = null
   #open = false
   #releaseKeyboard: (() => void) | null = null
-  #binding: ControlViewBinding | null = null
+  #refreshView: ControlViewRefresh | null = null
   #subscriptions: (() => void)[] = []
-  #frame: { body: HTMLDivElement; foot: HTMLElement } | null = null
+  #body: HTMLDivElement | null = null
   #tabs: Partial<Record<ControlPage, HTMLButtonElement>> = {}
   #power: HTMLButtonElement | null = null
   #notice: HTMLElement | null = null
@@ -39,7 +39,7 @@ export class ControlCenter implements ShowControlCenterPort {
     this.#subscriptions.push(
       this.deps.model.subscribe((source) => {
         if (source === 'settings') this.#refresh()
-        else if (this.#binding) this.#queueRefresh()
+        else if (this.#refreshView) this.#queueRefresh()
       }),
     )
   }
@@ -49,7 +49,7 @@ export class ControlCenter implements ShowControlCenterPort {
     this.#viewVersion++
     this.#clearKeyboard()
     this.#releaseView()
-    this.#frame = null
+    this.#body = null
     this.#tabs = {}
     this.#power = null
     this.#notice = null
@@ -113,8 +113,7 @@ export class ControlCenter implements ShowControlCenterPort {
   #releaseView(): void {
     this.#queuedRefresh = null
     for (const release of this.#subscriptions.splice(0)) release()
-    this.#binding?.dispose?.()
-    this.#binding = null
+    this.#refreshView = null
   }
 
   #shell(): void {
@@ -168,15 +167,13 @@ export class ControlCenter implements ShowControlCenterPort {
     }
     const body = document.createElement('div')
     body.className = 'body'
-    const foot = document.createElement('footer')
-    foot.className = 'foot'
     const notice = document.createElement('p')
     notice.className = 'notice'
     notice.setAttribute('aria-live', 'polite')
     this.#notice = notice
-    dialog.append(head, nav, body, foot, notice)
+    dialog.append(head, nav, body, notice)
     backdrop.append(dialog)
-    this.#frame = { body, foot }
+    this.#body = body
     this.#shadow?.replaceChildren(createControlCenterStyle(), backdrop)
     queueMicrotask(() => {
       if (this.#open && this.#power === power && close.isConnected) close.focus()
@@ -184,13 +181,11 @@ export class ControlCenter implements ShowControlCenterPort {
   }
 
   #navigate(page: ControlPage): void {
-    if (!this.#frame) return
+    if (!this.#body) return
     this.#queuedRefresh = null
     const version = ++this.#viewVersion
-    this.#binding?.dispose?.()
-    this.#binding = null
-    this.#frame.body.replaceChildren()
-    this.#frame.foot.replaceChildren()
+    this.#refreshView = null
+    this.#body.replaceChildren()
     for (const [name, tab] of Object.entries(this.#tabs))
       tab.setAttribute('aria-current', name === page ? 'page' : 'false')
     if (this.#notice) this.#notice.textContent = ''
@@ -203,12 +198,12 @@ export class ControlCenter implements ShowControlCenterPort {
     }
     const model = this.deps.model.snapshot()
     if (!this.#ownsView(version)) return
-    this.#binding =
+    this.#refreshView =
       page === 'overview'
-        ? renderOverview(this.#frame, actions, this.deps.now, model)
+        ? renderOverview(this.#body, actions, this.deps.now, model)
         : page === 'cdn'
-          ? renderCdn(this.deps.commands, this.#frame, actions, model)
-          : renderMaintenance(this.deps.commands, this.#frame, actions)
+          ? renderCdn(this.deps.commands, this.#body, actions, model)
+          : renderMaintenance(this.deps.commands, this.#body, actions)
     this.#refresh(model)
   }
 
@@ -227,7 +222,7 @@ export class ControlCenter implements ShowControlCenterPort {
       this.#power.textContent = enabled ? '停用腳本' : '啟用腳本'
       this.#power.setAttribute('aria-pressed', String(enabled))
     }
-    this.#binding?.refresh(model)
+    this.#refreshView?.(model)
   }
 
   #queueRefresh(): void {

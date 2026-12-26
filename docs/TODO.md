@@ -1,12 +1,14 @@
 # 目前工作
 
-現行版本 **v2.4.7**。本頁只維護工作狀態、未完成項目及停止邊界。驗收結果見 [TEST_REPORT](TEST_REPORT.md)，歷史證據由 [HISTORY](HISTORY.md) 追溯。
+現行版本 **v2.4.8**。本頁只維護工作狀態、未完成項目及停止邊界。驗收結果見 [TEST_REPORT](TEST_REPORT.md)，歷史證據由 [HISTORY](HISTORY.md) 追溯。
 
 <a name="另案處理的產品契約"></a>
 
 ## 目前狀態
 
-**v2.4.7 已[正式發布](TEST_REPORT.md#v247-release)，[更新後實站驗收](TEST_REPORT.md#v247-iab-r1)已結束。** 新版載入、設定還原、主線容量、順播、拖曳及補發判斷通過。停用站未進入當前影片排名，且沒有可試切的備站，兩項實站證據不足。若日後另行驗收，需分別取得停用前仍在影片排名的內建站，以及符合試切條件的備站。本輪不追加窗口。
+**v2.4.8 產品修改及發行前驗證已通過，待完成公開交付。** [本版結果](TEST_REPORT.md#驗收結論)記錄自動檢查與差異審查。未啟動新的實站窗口。
+
+[v2.4.7 實站驗收](../archive/retired/docs/TEST_REPORT_HISTORY.md#v247-iab-r1)已結束。停用站未進入當前影片排名，且沒有可試切的備站。兩項實站證據維持不足，不追加窗口。
 
 [v2.4.6 公開交付](../archive/retired/docs/TEST_REPORT_HISTORY.md#v246-公開交付核對2026-12-25)與[安裝後實站驗收](../archive/retired/docs/TEST_REPORT_HISTORY.md#v246-iab-r1)已結束。未自然出現的補發、試切與恢復情境保留原判，不追加窗口。
 
@@ -26,7 +28,7 @@
 
 先前 [v2.3.2 IAB 安裝查證](../archive/retired/docs/TEST_REPORT_HISTORY.md#v232-installed-auto)載入的仍為 v2.3.1，BV1hNHxzhEDv P1 單次 2× Auto 120 秒窗口未啟動。原案須核對相符版本的完整本體，保留設定和歷史，不注入故障，不為自然未觸發的條件追加窗口。換版不自動重啟或移轉該窗口。
 
-**2× 掉幀研究暫緩。** 保留 Auto 選到 2160p／60 fps 時的原始觀察，本版不加測解碼、呈現或背景排程。見 [v2.4.7 順播](TEST_REPORT.md#v247-iab-r1)、[v2.4.6 順播](../archive/retired/docs/TEST_REPORT_HISTORY.md#v246-iab-r1)、[v2.4.4 順播](../archive/retired/docs/TEST_REPORT_HISTORY.md#v244-iab-r1)及 [2× 順播紀錄](../archive/retired/docs/TEST_REPORT_HISTORY.md#v243-iab-r1)，歷史供片判斷見 [R1 報告](TEST_REPORT.md#v2226-r1-安裝驗收與供片調查)。
+**2× 掉幀研究暫緩。** 保留 Auto 選到 2160p／60 fps 時的原始觀察，本版不加測解碼、呈現或背景排程。見 [v2.4.7 順播](../archive/retired/docs/TEST_REPORT_HISTORY.md#v247-iab-r1)、[v2.4.6 順播](../archive/retired/docs/TEST_REPORT_HISTORY.md#v246-iab-r1)、[v2.4.4 順播](../archive/retired/docs/TEST_REPORT_HISTORY.md#v244-iab-r1)及 [2× 順播紀錄](../archive/retired/docs/TEST_REPORT_HISTORY.md#v243-iab-r1)，歷史供片判斷見 [R1 報告](TEST_REPORT.md#v2226-r1-安裝驗收與供片調查)。
 
 管理器識別、自然健康完整協定、安裝壓力與跨重載保存等未驗證項目保留於原報告。原 FAIL／INVALID 與停止決定保留，低緩衝與提前重試效益研究維持暫緩。
 

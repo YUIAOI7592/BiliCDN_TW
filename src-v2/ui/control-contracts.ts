@@ -78,14 +78,7 @@ export interface ControlCenterDependencies {
   readonly now: () => number
 }
 export type ControlPage = 'overview' | 'cdn' | 'maintenance'
-export interface ControlViewFrame {
-  readonly body: HTMLDivElement
-  readonly foot: HTMLElement
-}
-export interface ControlViewBinding {
-  refresh(model: ControlCenterSnapshot): void
-  dispose?(): void
-}
+export type ControlViewRefresh = (model: ControlCenterSnapshot) => void
 /** The modal owns subscriptions and asynchronous command lifetimes. */
 export interface ControlViewActions {
   ownsView(): boolean

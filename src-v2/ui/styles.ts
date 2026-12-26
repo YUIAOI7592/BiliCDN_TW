@@ -9,7 +9,6 @@ h2,h3,p{margin:0}h2{font-size:21px;font-weight:600}h3{font-size:15px;font-weight
 .tab{font:inherit;color:var(--muted);background:transparent;border:0;border-bottom:3px solid transparent;padding:13px 0;cursor:pointer}
 .tab[aria-current=page]{color:var(--blue);border-bottom-color:var(--blue)}
 .body{overflow:auto;padding:24px 28px;display:grid;gap:20px}
-.foot{display:flex;gap:9px;flex-wrap:wrap;padding:16px 28px;border-top:1px solid var(--line)}.foot:empty{display:none}
 .notice:empty{display:none}.notice{padding:10px 28px;color:light-dark(#b14242,#f59b9b)}
 .btn,select{font:inherit;color:var(--ink);background:var(--surface);border:1px solid var(--line);border-radius:8px;padding:9px 13px;cursor:pointer}
 .btn:disabled,.btn[aria-disabled=true]{opacity:.55;cursor:wait}.btn.danger{color:light-dark(#b14242,#f59b9b)}.power[aria-pressed=true]{color:var(--green)}
@@ -28,7 +27,7 @@ h2,h3,p{margin:0}h2{font-size:21px;font-weight:600}h3{font-size:15px;font-weight
 .confirmation:empty,.tool-status:empty{display:none}.confirmation{padding:16px;display:flex;gap:10px;flex-wrap:wrap;justify-content:flex-end;border:1px solid var(--line);border-radius:10px}
 .confirmation p{flex-basis:100%}.tool-status{font-size:13px}
 .summary{font-size:12px;white-space:pre-wrap;overflow-wrap:anywhere;color:var(--muted)}.status-details:empty{display:none}
-@media(max-width:560px){.backdrop{padding:8px}.head{padding:18px}.tabs{padding:0 18px;gap:8px}.body{padding:20px 18px}.metrics,.routes{grid-template-columns:1fr}.metric{display:grid;grid-template-columns:1fr 1fr;gap:6px;align-items:center}.metric .detail:last-child{grid-column:1/-1}.number{margin:0}.route+.route{border-left:0;border-top:1px solid var(--line)}.foot{padding:14px 18px}h2{font-size:19px}.brand{min-width:170px}.row select{width:100%}}
+@media(max-width:560px){.backdrop{padding:8px}.head{padding:18px}.tabs{padding:0 18px;gap:8px}.body{padding:20px 18px}.metrics,.routes{grid-template-columns:1fr}.metric{display:grid;grid-template-columns:1fr 1fr;gap:6px;align-items:center}.metric .detail:last-child{grid-column:1/-1}.number{margin:0}.route+.route{border-left:0;border-top:1px solid var(--line)}h2{font-size:19px}.brand{min-width:170px}.row select{width:100%}}
 `
 export function createControlCenterStyle(): HTMLStyleElement {
   const style = document.createElement('style')

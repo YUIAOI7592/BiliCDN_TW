@@ -42,7 +42,6 @@ export function startupAbortFixture(t: TestContext, onOptions: () => void = () =
               },
             ],
             demand: { kind: 'video', requiredMbps: 2, highDemand: false },
-            originalHost: host,
           }
         },
         isCatalogOnly: () => true,

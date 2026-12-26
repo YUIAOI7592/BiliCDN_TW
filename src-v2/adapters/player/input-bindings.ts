@@ -1,3 +1,5 @@
+import type { TimeoutSchedulerPort } from '../../application/scheduler-contracts.ts'
+
 /** Owned by one observer; event registration carries no operation or reload revision. */
 export class PlayerInputBindings {
   #stops: (() => void)[] = []
@@ -27,6 +29,25 @@ export class PlayerInputBindings {
   }
   clear(): void {
     for (const stop of this.#stops.splice(0).reverse()) stop()
+  }
+}
+
+// A bubble observer can confirm a direct media change only during the same dispatch.
+// The timer releases the candidate if the event never reaches the window.
+export function bindKeyboardDispatch(
+  event: KeyboardEvent,
+  environment: { readonly scheduler: TimeoutSchedulerPort },
+  seekType: string | undefined,
+  handle: (phase: 'bubble' | 'expired') => void,
+): () => void {
+  const finish = (observed: Event): void => {
+    if (observed === event) handle('bubble')
+  }
+  window.addEventListener(seekType ?? event.type, finish)
+  const cancel = environment.scheduler.timeout(() => handle('expired'), 0)
+  return () => {
+    cancel()
+    window.removeEventListener(seekType ?? event.type, finish)
   }
 }
 

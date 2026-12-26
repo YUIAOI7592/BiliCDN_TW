@@ -130,6 +130,8 @@ import {
   type RouteRejection,
   lockedBackupSample,
   circuitCreditEligible,
+  deliverySequence,
+  timeoutDisposition,
   retryTransportEligible,
   seekTrialMatches,
   seekTrialDelivered,
@@ -138,9 +140,14 @@ import {
 } from './transport-result.ts'
 import { type RuntimeIdPort } from '../../platform/runtime-id-port.ts'
 
-interface RequestRanges {
-  readonly mediaRange?: ClosedByteRange | null
-  readonly mpdRevision?: number
+const CHALLENGE_COOLDOWN_MS = 6 * 60 * 60_000
+const EMPTY_RANKING = Object.freeze([])
+
+interface RequestHints {
+  readonly requestBytes?: number | null
+  readonly timingBasis?: TimingBasis | undefined
+  mediaRange?: ClosedByteRange | null
+  mpdRevision?: number
 }
 
 interface SeekTrial {
@@ -985,15 +992,8 @@ export class RouteCoordinator implements RouteCoordinatorPort {
       host: pending.host,
       kind: 'video',
     }
-    const decision: RouteDecision = this.#retryPermits.applied(pending)?.decision ?? {
-      action: 'rewrite',
-      id: this.#nextId(),
-      reason: 'early-retry',
-      routeType: 'catalog-generated',
-      host: pending.host,
-      candidate,
-      ranking: Object.freeze([]),
-    }
+    const decision =
+      this.#retryPermits.applied(pending)?.decision ?? this.#rewrite('early-retry', candidate)
     const output = this.#materialize(url, decision, matched.context)
     if (!output) return null
     this.#remember(decision.id)
@@ -1148,36 +1148,21 @@ export class RouteCoordinator implements RouteCoordinatorPort {
   #inspectOriginal(url: string, parsed: ReturnType<typeof parseMediaUrl>): AppliedRouteDecision {
     const match = this.vault.match(url)
     const context = match.context
-    if (!parsed && this.isCatalogOnly() && this.isBilibiliMedia(url)) {
-      return {
-        decision: this.#block('catalog-only-non-get', null),
-        url: null,
-        context,
-        streamKey: null,
-        sourceHost: null,
-      }
-    }
-    if (!parsed)
-      return {
-        decision: this.#pass('invalid-url', null, 'video'),
-        url,
-        context: null,
-        streamKey: null,
-        sourceHost: null,
-      }
     if (this.isCatalogOnly() && this.isBilibiliMedia(url)) {
+      const host = parsed?.host ?? null
       return {
-        decision: this.#block('catalog-only-non-get', parsed.host),
+        decision: this.#block('catalog-only-non-get', host),
         url: null,
         context,
-        streamKey: mediaIdentity(url),
-        sourceHost: parsed.host,
+        streamKey: parsed ? mediaIdentity(url) : null,
+        sourceHost: host,
       }
     }
+    if (!parsed) return this.#invalidRequest(url)
     const restriction = this.#hardRestriction(parsed.host, context?.kind ?? null)
     const decision = restriction
       ? this.#block(restriction, parsed.host)
-      : this.#pass('non-get-original', parsed.host, context?.kind ?? 'video')
+      : this.#pass('non-get-original', parsed.host)
     return {
       decision,
       url: restriction ? null : url,
@@ -1360,7 +1345,7 @@ export class RouteCoordinator implements RouteCoordinatorPort {
             source,
             catalogCursor,
           })
-    return { context, originalHost: parsedSource.host, sources }
+    return { context, sources }
   }
 
   hasStartupCandidate(url: string): boolean {
@@ -1373,9 +1358,9 @@ export class RouteCoordinator implements RouteCoordinatorPort {
   ): (StartupOptions & { readonly exploration?: StartupCandidate | null }) | null {
     const input = this.#startupSources(url, catalogCursor)
     if (!input) return null
-    const { context, originalHost, sources } = input
+    const { context, sources } = input
     const demand = this.#demandFor(context.representation, context.kind)
-    if (!sources) return { candidates: [], demand, originalHost, deferredToVideo: true }
+    if (!sources) return { candidates: [], demand, deferredToVideo: true }
     const candidates = [...sources]
     // At the five-minute boundary the ranking and probe size must agree.
     const now = this.clock.now()
@@ -1400,7 +1385,6 @@ export class RouteCoordinator implements RouteCoordinatorPort {
       candidates: pool.ranked.map((row) => row.candidate),
       exploration: pool.exploration?.candidate ?? null,
       demand,
-      originalHost,
     }
   }
 
@@ -1510,10 +1494,7 @@ export class RouteCoordinator implements RouteCoordinatorPort {
     if (!source) return null
     let decision: RouteDecision
     if (selected.original) {
-      const candidates = this.vault.candidates(
-        context.representation,
-        this.#unlockedNative.get(context.representation) ?? new Set(),
-      )
+      const candidates = this.#candidatesFor(context.representation)
       const candidate = [candidates.root, ...candidates.native].find(
         (route) =>
           route?.handle &&
@@ -1528,7 +1509,7 @@ export class RouteCoordinator implements RouteCoordinatorPort {
         reason,
         routeType: 'root-original',
         host: selected.host,
-        ranking: [],
+        ranking: EMPTY_RANKING,
       }
     } else if (selected.type === 'catalog-generated') {
       const catalogIndex = TRUSTED_CATALOG.indexOf(
@@ -1545,42 +1526,14 @@ export class RouteCoordinator implements RouteCoordinatorPort {
         host: selected.host,
         kind: context.kind,
       }
-      decision = {
-        action: 'rewrite',
-        id: this.#nextId(),
-        reason,
-        routeType: 'catalog-generated',
-        host: selected.host,
-        candidate,
-        ranking: [],
-      }
+      decision = this.#rewrite(reason, candidate)
     } else {
-      const native = this.vault
-        .candidates(
-          context.representation,
-          this.#unlockedNative.get(context.representation) ?? new Set(),
-        )
-        .native.find(
-          (candidate) =>
-            candidate.host === selected.host &&
-            this.vault.resolve(candidate.handle, context) === selected.url,
-        )
+      const native = this.#findExactNative(context, selected.host, selected.url)
       if (!native) return null
-      decision = {
-        action: 'rewrite',
-        id: this.#nextId(),
-        reason,
-        routeType: 'native-signed',
-        host: selected.host,
-        candidate: native,
-        ranking: [],
-      }
+      decision = this.#rewrite(reason, native)
     }
     this.#savePlan(context.representation, decision)
-    this.session.noteDecision(decision.id)
-    this.#remember(decision.id)
-    this.#emit({ type: 'route-planned', at: this.clock.now(), decision })
-    return decision
+    return this.#recordPlan(decision)
   }
 
   async recordStartupSuccess(
@@ -1591,7 +1544,8 @@ export class RouteCoordinator implements RouteCoordinatorPort {
     workCurrent: () => boolean = () => true,
     measurement?: Pick<TransportObservation, 'timingBasis' | 'speedEligible'>,
   ): Promise<void> {
-    if (bytes < 64 * 1024 || elapsedMs <= 0 || measurement?.speedEligible === false) return
+    if (bytes < MIN_THROUGHPUT_BYTES || elapsedMs <= 0 || measurement?.speedEligible === false)
+      return
     if (this.isCatalogOnly() && candidate.type !== 'catalog-generated') return
     const context = candidate.context
     const valid = (): boolean =>
@@ -1652,7 +1606,7 @@ export class RouteCoordinator implements RouteCoordinatorPort {
     timingBasis?: TimingBasis,
   ): RouteDecision {
     const context = this.vault.identity(representation)
-    if (!context) return this.#pass('missing-representation', null, demand.kind)
+    if (!context) return this.#pass('missing-representation', null)
     const preview = boundary === 'output-preview'
     const previous = preview
       ? this.#planIdentities.get(representation) === context
@@ -1666,9 +1620,7 @@ export class RouteCoordinator implements RouteCoordinatorPort {
       failedHost,
       undefined,
       previous,
-      requestBytes,
-      timingBasis,
-      { preview },
+      { requestBytes, timingBasis, preview },
     )
     if (!preview) this.#savePlan(representation, decision)
     return decision
@@ -1764,24 +1716,12 @@ export class RouteCoordinator implements RouteCoordinatorPort {
           }
         : original
     }
-    if (!parsed && this.isCatalogOnly() && (trustedPlayurl || this.isBilibiliMedia(url))) {
-      return {
-        decision: this.#block('catalog-unreplaceable', null),
-        url: null,
-        context: null,
-        streamKey: null,
-        sourceHost: null,
-      }
-    }
     if (!parsed)
-      return {
-        decision: this.#pass('invalid-url', null, kindHint ?? 'video'),
+      return this.#invalidRequest(
         url,
-        context: null,
-        streamKey: null,
-        sourceHost: null,
-      }
-    let eligible: RequestRanges = {}
+        this.isCatalogOnly() && (trustedPlayurl || this.isBilibiliMedia(url)),
+      )
+    const hints: RequestHints = { requestBytes, timingBasis }
     if (
       mediaRange &&
       mediaRange.length === requestBytes &&
@@ -1793,7 +1733,7 @@ export class RouteCoordinator implements RouteCoordinatorPort {
       mediaRange.start >= 0 &&
       mediaRange.end - mediaRange.start + 1 === requestBytes
     ) {
-      if (this.#isTrustedMediaResource(parsed, startupContext)) eligible = { mediaRange }
+      if (this.#isTrustedMediaResource(parsed, startupContext)) hints.mediaRange = mediaRange
       else if (
         startupContext?.kind === 'video' &&
         parsed.kind === 'normal' &&
@@ -1803,35 +1743,18 @@ export class RouteCoordinator implements RouteCoordinatorPort {
         this.vault.mpdEntry(startupContext, parsed.url.href)
       ) {
         const mpdRevision = this.vault.mpdRevision(startupContext)
-        if (mpdRevision) eligible = { mpdRevision }
+        if (mpdRevision) hints.mpdRevision = mpdRevision
       }
     }
     if (this.isCatalogOnly() && (trustedPlayurl || this.isBilibiliMedia(url))) {
-      return this.#applyCatalogOnly(
-        url,
-        parsed,
-        kindHint,
-        demand,
-        requestBytes,
-        timingBasis,
-        eligible,
-      )
+      return this.#applyCatalogOnly(url, parsed, kindHint, demand, hints)
     }
     const streamKey = mediaIdentity(url)
     const source = classifyRequestSource({ kind: parsed.kind })
     if (source.type === 'opaque') return this.#applyOpaque(url, parsed, kindHint, streamKey)
     if (source.type === 'unreplaceable')
       return this.#applyUnreplaceable(url, parsed, kindHint, streamKey, source.reason)
-    return this.#applyNormal(
-      url,
-      parsed,
-      kindHint,
-      streamKey,
-      demand,
-      requestBytes,
-      timingBasis,
-      eligible,
-    )
+    return this.#applyNormal(url, parsed, kindHint, streamKey, demand, hints)
   }
 
   #isTrustedMediaResource(
@@ -1870,11 +1793,7 @@ export class RouteCoordinator implements RouteCoordinatorPort {
     const restriction = this.#hardRestriction(parsed.host, context?.kind ?? kindHint)
     const decision = restriction
       ? this.#block(restriction, parsed.host)
-      : this.#pass(
-          'opaque-media-observation-only',
-          parsed.host,
-          context?.kind ?? kindHint ?? 'video',
-        )
+      : this.#pass('opaque-media-observation-only', parsed.host)
     const outputRole = context ? this.vault.outputRole(context.representation, url) : null
     return appliedRoute(
       decision,
@@ -1920,6 +1839,18 @@ export class RouteCoordinator implements RouteCoordinatorPort {
       : result
   }
 
+  #invalidRequest(url: string, blocked = false): AppliedRouteDecision {
+    return {
+      decision: blocked
+        ? this.#block('catalog-unreplaceable', null)
+        : this.#pass('invalid-url', null),
+      url: blocked ? null : url,
+      context: null,
+      streamKey: null,
+      sourceHost: null,
+    }
+  }
+
   #applyUnreplaceable(
     url: string,
     parsed: NonNullable<ReturnType<typeof parseMediaUrl>>,
@@ -1929,17 +1860,11 @@ export class RouteCoordinator implements RouteCoordinatorPort {
   ): AppliedRouteDecision {
     // These URLs cannot be safely rewritten, but that never grants an exception to a host restriction.
     const restriction = this.#hardRestriction(parsed.host, kindHint)
-    if (restriction)
-      return {
-        decision: this.#block(restriction, parsed.host),
-        url: null,
-        context: null,
-        streamKey,
-        sourceHost: parsed.host,
-      }
     return {
-      decision: this.#pass(reason, parsed.host, kindHint ?? 'video'),
-      url,
+      decision: restriction
+        ? this.#block(restriction, parsed.host)
+        : this.#pass(reason, parsed.host),
+      url: restriction ? null : url,
       context: null,
       streamKey,
       sourceHost: parsed.host,
@@ -1959,28 +1884,38 @@ export class RouteCoordinator implements RouteCoordinatorPort {
     )
   }
 
+  #candidatesFor(rep: RepresentationId) {
+    return this.vault.candidates(rep, this.#unlockedNative.get(rep))
+  }
+
+  #findExactNative(context: RouteIdentity, host: string, url: string) {
+    return this.#candidatesFor(context.representation).native.find(
+      (candidate) =>
+        candidate.host === host && this.vault.resolve(candidate.handle, context) === url,
+    )
+  }
+
+  #requestPlan(context: RouteIdentity | null, streamKey: string | null) {
+    if (context) return this.#currentPlan(context.representation)
+    return streamKey ? this.#streamPlans.get(streamKey) : null
+  }
+
   #applyNormal(
     url: string,
     parsed: NonNullable<ReturnType<typeof parseMediaUrl>>,
     kindHint: MediaKind | null,
     streamKey: string | null,
-    demand?: PlaybackDemand,
-    requestBytes: number | null = null,
-    timingBasis?: TimingBasis,
-    ranges: RequestRanges = {},
+    demand: PlaybackDemand | undefined,
+    hints: RequestHints,
   ): AppliedRouteDecision {
     const match = this.vault.match(url)
     const context = match.status === 'matched' ? match.context : null
     const kind = context?.kind ?? kindHint ?? null
     if (streamKey && this.#hostLocked(streamKey))
-      return this.#applyHostLocked(url, parsed, context, streamKey, kind, ranges)
+      return this.#applyHostLocked(url, parsed, context, streamKey, kind, hints)
     const playbackDemand =
       demand ?? this.#demandFor(context?.representation ?? null, kind ?? 'video')
-    let decision = context
-      ? this.#currentPlan(context.representation)
-      : streamKey
-        ? this.#streamPlans.get(streamKey)
-        : null
+    let decision = this.#requestPlan(context, streamKey)
     const outputRole = context ? this.vault.outputRole(context.representation, url) : null
     // Playurl preplans every quality before any route has proved successful.
     // On first use, prefer the now-observed video affinity, not that cold plan.
@@ -1996,28 +1931,10 @@ export class RouteCoordinator implements RouteCoordinatorPort {
       !this.settings.get().fixedHost &&
       !this.#hardRestriction(parsed.host, kind)
     ) {
-      const catalogIndex = TRUSTED_CATALOG.indexOf(parsed.host as (typeof TRUSTED_CATALOG)[number])
-      const native = this.vault
-        .candidates(
-          context.representation,
-          this.#unlockedNative.get(context.representation) ?? new Set(),
-        )
-        .native.find(
-          (candidate) =>
-            candidate.host === parsed.host &&
-            this.vault.resolve(candidate.handle, context) === parsed.url.href,
-        )
-      const candidate =
-        catalogIndex >= 0
-          ? {
-              type: 'catalog-generated' as const,
-              host: parsed.host,
-              kind: context.kind,
-            }
-          : native
-      if (candidate) {
-        decision = this.#planPlayerFallback(candidate)
-      }
+      const candidate = isCatalogHost(parsed.host)
+        ? { type: 'catalog-generated' as const, host: parsed.host, kind: context.kind }
+        : this.#findExactNative(context, parsed.host, parsed.url.href)
+      if (candidate) decision = this.#planPlayerFallback(candidate)
     }
     if (
       context &&
@@ -2025,17 +1942,7 @@ export class RouteCoordinator implements RouteCoordinatorPort {
       decision.action !== 'block' &&
       this.#decisionAllowed(decision, context, kind)
     ) {
-      decision = this.#choose(
-        context,
-        playbackDemand,
-        'request',
-        null,
-        url,
-        decision,
-        requestBytes,
-        timingBasis,
-        ranges,
-      )
+      decision = this.#choose(context, playbackDemand, 'request', null, url, decision, hints)
     }
     if (
       !decision ||
@@ -2043,19 +1950,9 @@ export class RouteCoordinator implements RouteCoordinatorPort {
       !this.#decisionAllowed(decision, context, kind)
     ) {
       if (context)
-        decision = this.#choose(
-          context,
-          playbackDemand,
-          'request',
-          null,
-          url,
-          undefined,
-          requestBytes,
-          timingBasis,
-          ranges,
-        )
+        decision = this.#choose(context, playbackDemand, 'request', null, url, undefined, hints)
       else if (!this.settings.get().fixedHost && !this.#hardRestriction(parsed.host, kind)) {
-        decision = this.#pass('unattributed-original-no-preflight', parsed.host, kind ?? 'video')
+        decision = this.#pass('unattributed-original-no-preflight', parsed.host)
       } else decision = this.#catalogOnly(playbackDemand, parsed.host, kind)
     }
     let applied = this.#materialize(url, decision, context)
@@ -2067,7 +1964,7 @@ export class RouteCoordinator implements RouteCoordinatorPort {
       const restriction = this.#hardRestriction(parsed.host, kind)
       decision = restriction
         ? this.#block(restriction, parsed.host)
-        : this.#pass('catalog-host-not-replaceable', parsed.host, kind ?? 'video')
+        : this.#pass('catalog-host-not-replaceable', parsed.host)
       applied = restriction ? null : url
     }
     const finalHost = applied === url ? parsed.host : applied ? parseMediaUrl(applied)?.host : null
@@ -2090,7 +1987,7 @@ export class RouteCoordinator implements RouteCoordinatorPort {
       match,
       outputRole,
     )
-    return this.#mediaRangeResult(result, !!ranges.mediaRange, ranges.mpdRevision)
+    return this.#mediaRangeResult(result, !!hints.mediaRange, hints.mpdRevision)
   }
 
   #lockedCurrent(request: RequestContext): boolean {
@@ -2141,7 +2038,7 @@ export class RouteCoordinator implements RouteCoordinatorPort {
     context: RouteIdentity | null,
     streamKey: string,
     kind: MediaKind | null,
-    ranges: RequestRanges,
+    ranges: RequestHints,
   ): AppliedRouteDecision {
     const original = context ? (this.vault.rootUrl(context.representation) ?? url) : url
     const originalHost = parseMediaUrl(original)?.host ?? parsed.host
@@ -2177,7 +2074,7 @@ export class RouteCoordinator implements RouteCoordinatorPort {
         plan.host === parsed.host &&
         this.#decisionAllowed(plan, context, kind)
       if (entry && (primary || (entry.role === 'backup' && parsed.host !== originalHost))) {
-        const decision = primary ? plan : this.#pass('locked-backup', parsed.host, context.kind)
+        const decision = primary ? plan : this.#pass('locked-backup', parsed.host)
         this.#remember(decision.id)
         return this.#mediaRangeResult(
           {
@@ -2197,7 +2094,7 @@ export class RouteCoordinator implements RouteCoordinatorPort {
     }
     const decision = hard
       ? this.#block(hard, originalHost)
-      : this.#pass('host-locked', originalHost, kind ?? 'video')
+      : this.#pass('host-locked', originalHost)
     this.#remember(decision.id)
     return { decision, url: hard ? null : original, context, streamKey, sourceHost: originalHost }
   }
@@ -2206,10 +2103,8 @@ export class RouteCoordinator implements RouteCoordinatorPort {
     url: string,
     parsed: NonNullable<ReturnType<typeof parseMediaUrl>>,
     kindHint: MediaKind | null,
-    demand?: PlaybackDemand,
-    requestBytes: number | null = null,
-    timingBasis?: TimingBasis,
-    ranges: RequestRanges = {},
+    demand: PlaybackDemand | undefined,
+    hints: RequestHints,
   ): AppliedRouteDecision {
     const match = this.vault.match(url),
       context = match.status === 'matched' ? match.context : null
@@ -2244,11 +2139,7 @@ export class RouteCoordinator implements RouteCoordinatorPort {
     const kind = context?.kind ?? kindHint
     const playbackDemand =
       demand ?? this.#demandFor(context?.representation ?? null, kind ?? 'video')
-    let decision = context
-      ? this.#currentPlan(context.representation)
-      : streamKey
-        ? this.#streamPlans.get(streamKey)
-        : null
+    let decision = this.#requestPlan(context, streamKey)
     if (this.#reuseObservedAffinity(context, outputRole)) {
       decision = this.#choose(context, playbackDemand, 'representation', null, url)
     }
@@ -2284,24 +2175,12 @@ export class RouteCoordinator implements RouteCoordinatorPort {
         'request',
         null,
         url,
-        decision!,
-        requestBytes,
-        timingBasis,
-        ranges,
+        decision ?? undefined,
+        hints,
       )
     if (!allowed(decision)) {
       decision = context
-        ? this.#choose(
-            context,
-            playbackDemand,
-            'request',
-            null,
-            url,
-            undefined,
-            requestBytes,
-            timingBasis,
-            ranges,
-          )
+        ? this.#choose(context, playbackDemand, 'request', null, url, undefined, hints)
         : this.#catalogOnly(playbackDemand, parsed.host, kind, url)
     }
     if (!decision || decision.action !== 'rewrite' || !allowed(decision)) {
@@ -2321,7 +2200,7 @@ export class RouteCoordinator implements RouteCoordinatorPort {
     this.#saveAppliedPlan(decision, context, streamKey)
     if (context) this.vault.registerAlias(context.representation, target)
     const result = appliedRoute(decision, target, context, streamKey, sourceHost, match, outputRole)
-    return this.#mediaRangeResult(result, !!ranges.mediaRange, ranges.mpdRevision)
+    return this.#mediaRangeResult(result, !!hints.mediaRange, hints.mpdRevision)
   }
 
   previewCatalogOutput(urls: readonly string[], kind: MediaKind) {
@@ -2357,8 +2236,7 @@ export class RouteCoordinator implements RouteCoordinatorPort {
     source: 'trusted-api' | 'page-hint',
   ): { primary: string; backups: readonly string[] } {
     const context = this.vault.identity(representation)
-    if (!context) return { primary: '', backups: [] }
-    if (this.isCatalogOnly()) return { primary: '', backups: [] }
+    if (!context || this.isCatalogOnly()) return { primary: '', backups: [] }
     const { primary, backups } = opaquePlayerOutput(
       this.#policyReader(),
       representation,
@@ -2370,7 +2248,6 @@ export class RouteCoordinator implements RouteCoordinatorPort {
       const decision = this.#pass(
         primary === original ? 'opaque-original' : 'opaque-original-backup',
         host,
-        context.kind,
       )
       this.#remember(decision.id)
       this.#emit({ type: 'route-planned', at: this.clock.now(), decision })
@@ -2391,42 +2268,30 @@ export class RouteCoordinator implements RouteCoordinatorPort {
     if (!context) return { primary: '', backups: [] }
     const policy = this.#policyReader()
     const allowed = (url: string): boolean => outputAllowed(policy, representation, context, url)
-    if (this.isCatalogOnly()) {
-      const sourceUrl = this.#catalogSource(context, original)
-      const output = catalogPlayerOutput(sourceUrl, decision, allowed, (url, host) =>
-        this.#incompatible(url, host),
-      )
-      if (!output || !sourceUrl) return { primary: '', backups: [] }
-      const { primary, backups } = output
-      this.vault.registerAlias(representation, primary)
-      for (const backup of backups) this.vault.registerAlias(representation, backup)
-      if (recordOutput)
-        this.vault.registerOutput(
-          representation,
-          sourceUrl,
-          primary,
-          backups,
-          decision.id,
-          source,
-          true,
+    const catalogOnly = this.isCatalogOnly()
+    const sourceUrl = catalogOnly ? this.#catalogSource(context, original) : original
+    const output = catalogOnly
+      ? catalogPlayerOutput(sourceUrl, decision, allowed, (url, host) =>
+          this.#incompatible(url, host),
         )
-      return { primary, backups: Object.freeze(backups) }
-    }
-    const output = normalPlayerOutput(
-      representation,
-      original,
-      decision,
-      originals,
-      policy,
-      allowed,
-      () => this.#materialize(original, decision, context),
-    )
-    if (!output) return { primary: '', backups: [] }
+      : normalPlayerOutput(representation, original, decision, originals, policy, allowed, () =>
+          this.#materialize(original, decision, context),
+        )
+    if (!output || sourceUrl === null) return { primary: '', backups: [] }
     const { primary, backups } = output
     this.vault.registerAlias(representation, primary)
     for (const url of backups) this.vault.registerAlias(representation, url)
     if (recordOutput)
-      this.vault.registerOutput(representation, original, primary, backups, decision.id, source)
+      this.vault.registerOutput(
+        representation,
+        sourceUrl,
+        primary,
+        backups,
+        decision.id,
+        source,
+        catalogOnly,
+      )
+    if (catalogOnly) return { primary, backups: Object.freeze(backups) }
     // Alias and output indexes are bounded. Prune a cap-skipped Native backup
     // before the page can retain it across a later switch to Catalog-only mode.
     return this.isBilibiliMedia(primary)
@@ -2460,9 +2325,9 @@ export class RouteCoordinator implements RouteCoordinatorPort {
     const native =
       this.isCatalogOnly() || priority?.allowNative === false
         ? []
-        : this.vault
-            .candidates(representation, this.#unlockedNative.get(representation) ?? new Set())
-            .native.filter((candidate) => candidate.activelyExplorable)
+        : this.#candidatesFor(representation).native.filter(
+            (candidate) => candidate.activelyExplorable,
+          )
     const candidates = challengerCandidates(context.kind, native, preferNative, catalogCursor)
     const now = this.clock.now(),
       currentHost = this.session.get().affinity?.host
@@ -2504,9 +2369,10 @@ export class RouteCoordinator implements RouteCoordinatorPort {
       prioritized ??
       legal.find((candidate) => {
         const attemptKey = `${context.representation}:${candidate.host}`
-        if (now - (this.#challengeAttempts.get(attemptKey) ?? 0) < 6 * 60 * 60_000) return false
+        if (now - (this.#challengeAttempts.get(attemptKey) ?? 0) < CHALLENGE_COOLDOWN_MS)
+          return false
         const evidence = this.evidence.get(candidate.host, candidate.kind)
-        return !evidence || !evidence.updatedAt || now - evidence.updatedAt >= 6 * 60 * 60 * 1000
+        return !evidence || !evidence.updatedAt || now - evidence.updatedAt >= CHALLENGE_COOLDOWN_MS
       })
     if (!selected) return null
     // Claims take precedence. A previous probe in this round cannot be probed
@@ -2586,17 +2452,12 @@ export class RouteCoordinator implements RouteCoordinatorPort {
           parseMediaUrl(proposal.url)?.kind === 'normal'
         : proof.allowNative &&
           !this.isCatalogOnly() &&
-          this.vault
-            .candidates(
-              context.representation,
-              this.#unlockedNative.get(context.representation) ?? new Set(),
-            )
-            .native.some(
-              (route) =>
-                route.handle === candidate.handle &&
-                route.host === candidate.host &&
-                route.activelyExplorable,
-            ) &&
+          this.#candidatesFor(context.representation).native.some(
+            (route) =>
+              route.handle === candidate.handle &&
+              route.host === candidate.host &&
+              route.activelyExplorable,
+          ) &&
           this.vault.resolve(candidate.handle, context) === proposal.url
     const priorityCurrent = this.#challengePriorityCurrent(proposal)
     const latest = this.session.get(),
@@ -2637,22 +2498,14 @@ export class RouteCoordinator implements RouteCoordinatorPort {
       const row = this.evidence.get(candidate.host, candidate.kind)
       if (
         now - (this.#challengeAttempts.get(`${context.representation}:${candidate.host}`) ?? 0) <
-          6 * 60 * 60_000 ||
-        (row?.updatedAt && now - row.updatedAt < 6 * 60 * 60_000)
+          CHALLENGE_COOLDOWN_MS ||
+        (row?.updatedAt && now - row.updatedAt < CHALLENGE_COOLDOWN_MS)
       )
         return null
     }
     if (!this.#challengeCurrent(proposal, proof)) return null
     this.#challengeProposals.delete(proposal)
-    const decision: RouteDecision = {
-      action: 'rewrite',
-      id: this.#nextId(),
-      reason: 'safe-challenger',
-      routeType: candidate.type,
-      host: candidate.host,
-      candidate,
-      ranking: Object.freeze([]),
-    }
+    const decision = this.#rewrite('safe-challenger', candidate)
     const attemptKey = `${context.representation}:${candidate.host}`
     this.#challengeAttempts.set(attemptKey, now)
     this.#remember(decision.id)
@@ -2717,7 +2570,7 @@ export class RouteCoordinator implements RouteCoordinatorPort {
         source: 'challenge',
         outcome,
         throughputMbps:
-          measurement?.speedEligible !== false && bytes >= 64 * 1024 && elapsedMs > 0
+          measurement?.speedEligible !== false && bytes >= MIN_THROUGHPUT_BYTES && elapsedMs > 0
             ? (bytes * 8) / elapsedMs / 1000
             : null,
         ttfbMs,
@@ -2735,7 +2588,7 @@ export class RouteCoordinator implements RouteCoordinatorPort {
       started != null &&
       measurement?.timingBasis === 'probe-reader' &&
       measurement.speedEligible === true &&
-      bytes >= 64 * 1024 &&
+      bytes >= MIN_THROUGHPUT_BYTES &&
       Number.isSafeInteger(bytes) &&
       elapsedMs > 0 &&
       Number.isFinite(elapsedMs)
@@ -2870,7 +2723,7 @@ export class RouteCoordinator implements RouteCoordinatorPort {
         },
       }),
     ]
-    const native = this.vault.candidates(rep, policy.unlockedNative(rep)).native
+    const native = this.#candidatesFor(rep).native
     const permitted = pool
       .filter((c) => directProbeUrl(c.url, c.host))
       .filter(
@@ -2892,8 +2745,6 @@ export class RouteCoordinator implements RouteCoordinatorPort {
       'request',
       null,
       source,
-      undefined,
-      null,
       undefined,
       { preview: true },
     )
@@ -3125,8 +2976,7 @@ export class RouteCoordinator implements RouteCoordinatorPort {
         this.#latest.set(key, transportSnapshot(observation))
       }
       const result = classifyTransportResult(observation)
-      if (result.type === 'ignore') return
-      if (result.type === 'request-rejected') return
+      if (result.type === 'ignore' || result.type === 'request-rejected') return
       const trial = seek?.trial
       if (
         trial &&
@@ -3158,29 +3008,16 @@ export class RouteCoordinator implements RouteCoordinatorPort {
       const pending = connection.waiting(kind, terminalTick)
       if (result.type === 'success' && expired()) return
       if (result.type === 'failure') {
-        if (
-          networkFailure(sample.failureKind) &&
-          (!direct ||
-            expired() ||
-            (sample.failureKind === 'timeout' &&
-              observation.timingBasis === 'xhr-terminal' &&
-              ((kind === 'video' && !observation.nativeXhrTimeout) ||
-                sequence === undefined ||
-                terminalTick === null)))
-        )
-          return
-        if (
-          observation.nativeXhrTimeout === true &&
-          observation.status === 0 &&
-          result.kind === 'video' &&
-          result.sample.failureKind === 'timeout' &&
-          result.host === observation.targetHost &&
-          terminalTick !== null &&
-          canReport()
-        )
-          this.#notePendingXhrTimeout(observation, receipt, result.host, terminalTick)
-        releaseFailure = this.#circuits.failure(result.host, result.kind)
-        if (networkFailure(sample.failureKind)) {
+        const network = networkFailure(sample.failureKind)
+        if (network && (!direct || expired())) return
+        if (sample.failureKind === 'timeout') {
+          const disposition = timeoutDisposition(observation, sequence, terminalTick)
+          if (disposition === 'ignore') return
+          if (disposition === 'pending' && terminalTick !== null && canReport())
+            this.#notePendingXhrTimeout(observation, receipt, host, terminalTick)
+        }
+        releaseFailure = this.#circuits.failure(host, kind)
+        if (network) {
           if (!context || !canReport()) return
           if (this.networkProtected(kind)) return
           if (pending && pending.host === host) return
@@ -3189,17 +3026,9 @@ export class RouteCoordinator implements RouteCoordinatorPort {
             !connection.online ||
             this.settings.get().fixedHost ||
             pending ||
-            this.#choose(
-              context,
-              demand,
-              'verified-failure',
-              host,
-              undefined,
-              undefined,
-              null,
-              undefined,
-              { preview: true },
-            ).action === 'block'
+            this.#choose(context, demand, 'verified-failure', host, undefined, undefined, {
+              preview: true,
+            }).action === 'block'
           ) {
             if (controlsCurrent()) this.#protect(context)
             return
@@ -3235,16 +3064,8 @@ export class RouteCoordinator implements RouteCoordinatorPort {
         if (pending?.host === host) connection.discard(pending)
       }
       const delivered =
-        result.type === 'success' &&
-        direct &&
-        observation.status >= 200 &&
-        observation.status < 300 &&
-        sequence !== undefined &&
-        observation.responseUrlMatchesRequest !== false &&
-        observation.speedEligible !== false &&
-        observation.bytes > 0 &&
-        observation.elapsedMs > 0
-      const qualifies = delivered && circuitCreditEligible(observation, sample)
+        result.type === 'success' && direct ? deliverySequence(observation, sequence) : undefined
+      const qualifies = delivered !== undefined && circuitCreditEligible(observation, sample)
       const outage = connection.current(kind)
       if (
         outage &&
@@ -3252,15 +3073,20 @@ export class RouteCoordinator implements RouteCoordinatorPort {
         (sequence === undefined || sequence <= outage.through)
       )
         return
-      if (delivered && pending && host === pending.host && sequence > pending.through)
+      if (
+        delivered !== undefined &&
+        pending &&
+        host === pending.host &&
+        delivered > pending.through
+      )
         connection.discard(pending)
       const deliveredTrial =
         seek && qualifies && sample.ttfbMs !== null && trialCurrent() ? seek : null
       if (mpdTrial && !deliveredTrial) return
       const saved = await this.evidence.commit(
-        result.host,
-        result.kind,
-        result.sample,
+        host,
+        kind,
+        sample,
         receipt,
         () =>
           valid() &&
@@ -3272,7 +3098,7 @@ export class RouteCoordinator implements RouteCoordinatorPort {
               (!outage || (connection.current(kind) === outage && controlsCurrent())))),
       )
       confirmed = saved.status === 'committed'
-      this.#circuits.persisted(result.host, result.kind, confirmed)
+      this.#circuits.persisted(host, kind, confirmed)
       if (saved.status === 'unconfirmed') throw saved.error ?? Error('Evidence write unconfirmed')
       if (
         deliveredTrial &&
@@ -3296,11 +3122,11 @@ export class RouteCoordinator implements RouteCoordinatorPort {
           this.#confirmObservedTransport(observation, representation)
         return
       }
-      if (delivered && context && controlsCurrent() && !expired()) {
+      if (delivered !== undefined && context && controlsCurrent() && !expired()) {
         if (
           outage &&
           connection.current(kind) === outage &&
-          sequence > outage.through &&
+          delivered > outage.through &&
           confirmed
         ) {
           connection.restore(context, this.#ownership.dispatchSequence)
@@ -3311,7 +3137,7 @@ export class RouteCoordinator implements RouteCoordinatorPort {
           if (
             pending &&
             pending.host !== host &&
-            sequence > pending.through &&
+            delivered > pending.through &&
             connection.waiting(kind, this.#circuitTick()) === pending
           ) {
             const committed = await this.evidence.commit(
@@ -3336,24 +3162,24 @@ export class RouteCoordinator implements RouteCoordinatorPort {
         confirmed &&
         !outage &&
         !this.networkProtected(kind) &&
-        circuitCreditEligible(observation, result.sample)
+        circuitCreditEligible(observation, sample)
       )
         credit = {
-          host: result.host,
-          kind: result.kind,
+          host,
+          kind,
           valid: () => controlsCurrent() && catalogObserved(),
         }
       if (
         result.type === 'success' &&
-        result.kind === 'video' &&
+        kind === 'video' &&
         observation.representation &&
         controlsCurrent()
       ) {
         const identity = this.vault.identity(observation.representation)
         if (identity)
           this.#lastVideoEvidence = {
-            host: result.host,
-            requestId: result.sample.requestId,
+            host,
+            requestId: sample.requestId,
             identity,
             source: 'current-transport',
           }
@@ -3969,8 +3795,7 @@ export class RouteCoordinator implements RouteCoordinatorPort {
   ): Pick<RankRoutesInput, 'candidates' | 'evidenceFor' | 'restrictions'> | null {
     const { disabledCatalogHosts, defaultUnavailableHosts } = catalogRestrictions(overrides)
     const restriction = this.restrictions.snapshot(context.kind)
-    const unlocked = this.#unlockedNative.get(context.representation) ?? new Set<string>()
-    const routes = this.vault.candidates(context.representation, unlocked)
+    const routes = this.#candidatesFor(context.representation)
     const root = this.isCatalogOnly()
       ? (this.#catalogSource(context, sourceUrl) ?? '')
       : (sourceUrl ?? this.vault.rootUrl(context.representation) ?? '')
@@ -4003,9 +3828,13 @@ export class RouteCoordinator implements RouteCoordinatorPort {
     failedHost: string | null,
     sourceUrl?: string,
     reuse?: RouteDecision,
-    requestBytes: number | null = null,
-    timingBasis?: TimingBasis,
-    { preview = false, mediaRange = null, mpdRevision }: RequestRanges & { preview?: boolean } = {},
+    {
+      requestBytes = null,
+      timingBasis,
+      preview = false,
+      mediaRange = null,
+      mpdRevision,
+    }: RequestHints & { preview?: boolean } = {},
   ): RouteDecision {
     const settings = this.settings.get()
     const pool = this.#selectionPool(context, settings.catalogOverrides, sourceUrl)
@@ -4201,6 +4030,10 @@ export class RouteCoordinator implements RouteCoordinatorPort {
       }
     }
     if (preview || decision === reuse) return decision
+    return this.#recordPlan(decision)
+  }
+
+  #recordPlan(decision: RouteDecision): RouteDecision {
     this.session.noteDecision(decision.id)
     this.#remember(decision.id)
     this.#emit({ type: 'route-planned', at: this.clock.now(), decision })
@@ -4712,7 +4545,7 @@ export class RouteCoordinator implements RouteCoordinatorPort {
       const forbidden = this.#hardRestriction(originalHost, knownKind)
       return forbidden
         ? this.#block(forbidden, originalHost)
-        : this.#pass('catalog-unavailable', originalHost, demand.kind)
+        : this.#pass('catalog-unavailable', originalHost)
     }
     return decision
   }
@@ -4727,7 +4560,19 @@ export class RouteCoordinator implements RouteCoordinatorPort {
     )
   }
 
-  #pass(reason: string, host: string | null, _kind: MediaKind): RouteDecision {
+  #rewrite(reason: string, candidate: CatalogCandidate | NativeCandidate): RouteDecision {
+    return {
+      action: 'rewrite',
+      id: this.#nextId(),
+      reason,
+      routeType: candidate.type,
+      host: candidate.host,
+      candidate,
+      ranking: EMPTY_RANKING,
+    }
+  }
+
+  #pass(reason: string, host: string | null): RouteDecision {
     return {
       action: 'pass',
       target: { type: 'request' },
@@ -4735,7 +4580,7 @@ export class RouteCoordinator implements RouteCoordinatorPort {
       reason: reason.slice(0, 64),
       routeType: 'root-original',
       host,
-      ranking: Object.freeze([]),
+      ranking: EMPTY_RANKING,
     }
   }
 
@@ -4758,7 +4603,7 @@ export class RouteCoordinator implements RouteCoordinatorPort {
       reason,
       routeType: 'root-original',
       host,
-      ranking: Object.freeze([]),
+      ranking: EMPTY_RANKING,
     }
   }
 
@@ -4799,7 +4644,7 @@ export class RouteCoordinator implements RouteCoordinatorPort {
       hardRestriction: (host, kind) => this.#hardRestriction(host, kind),
       catalogSource: (context, requested) => this.#catalogSource(context, requested),
       incompatible: (url, host) => this.#incompatible(url, host),
-      unlockedNative: (representation) => this.#unlockedNative.get(representation) ?? new Set(),
+      nativeCandidates: (rep) => this.#candidatesFor(rep).native,
     }
   }
 
@@ -4825,15 +4670,7 @@ export class RouteCoordinator implements RouteCoordinatorPort {
   }
 
   #planPlayerFallback(candidate: CatalogCandidate | NativeCandidate): RouteDecision {
-    const decision: RouteDecision = {
-      action: 'rewrite',
-      id: this.#nextId(),
-      reason: 'player-fallback',
-      routeType: candidate.type,
-      host: candidate.host,
-      candidate,
-      ranking: [],
-    }
+    const decision = this.#rewrite('player-fallback', candidate)
     this.session.noteDecision(decision.id)
     this.#emit({ type: 'route-planned', at: this.clock.now(), decision })
     return decision

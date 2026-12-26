@@ -1,8 +1,7 @@
 import {
   type ControlCenterSnapshot,
-  type ControlViewFrame,
   type ControlViewActions,
-  type ControlViewBinding,
+  type ControlViewRefresh,
 } from './control-contracts.ts'
 import { DEFAULT_UNAVAILABLE_HOSTS, TRUSTED_CATALOG } from '../domain/catalog.ts'
 import { type ControlCommandPort } from '../application/control-ports.ts'
@@ -13,10 +12,10 @@ import { circuitPresentation } from './circuit-presentation.ts'
 import { routePresentation } from './overview-presentation.ts'
 export function renderCdn(
   commands: ControlCommandPort,
-  frame: ControlViewFrame,
+  body: HTMLDivElement,
   actions: ControlViewActions,
   initialModel: ControlCenterSnapshot,
-): ControlViewBinding {
+): ControlViewRefresh {
   const mode = document.createElement('select')
   mode.setAttribute('aria-label', 'CDN 選擇方式')
   mode.append(
@@ -71,13 +70,13 @@ export function renderCdn(
   supply.className = 'supply'
   measurement.className = 'detail'
   status.append(route, supply, capacity, measurement)
-  frame.body.append(
+  body.append(
     status,
     createRow('CDN 選擇方式', mode, '嚴格固定時，節點過慢或斷線也不換站。指定節點受限時會等待。'),
     native.row,
     list,
   )
-  const refresh: ControlViewBinding['refresh'] = (model) => {
+  return (model) => {
     currentModel = model
     const display = routePresentation(model)
     route.textContent = display.route
@@ -117,5 +116,4 @@ export function renderCdn(
         .join('；')
     }
   }
-  return { refresh }
 }

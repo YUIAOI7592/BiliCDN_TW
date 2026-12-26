@@ -43,6 +43,8 @@ Range 大小與 Monitor 緩衝只提供有界數字提示，不授予 Native、�
 
 ## 持久資料
 
+腳本透過 `GM_getValue` 和 `GM_setValue` 讀寫資料，並用值變動監聽器接收其他分頁的更新。清除操作按各自的儲存格式寫回及核對，不申請 `GM_deleteValue` 權限。
+
 日常讀寫限於[四個現行鍵](docs/ARCHITECTURE.md#狀態層)。只在使用者明確清除紀錄時處理既存的 `bilicdn.v2.network`，移除舊分組樣本並保留停用值，防止舊分頁恢復查詢。無舊鍵時不建立。不得保存或輸出 IP、地區、業者或可關聯的網路代號。
 
 `SettingsStore`、`RestrictionStore` 及 `EvidenceStore` 依解析器實作的限制重建已知欄位；Tampermonkey API 可用時訂閱值變更。設定寫入與限制／證據修改使用各自儲存鎖。集合及樣本上限不能推論為每個原始外層欄位都有有限上界。

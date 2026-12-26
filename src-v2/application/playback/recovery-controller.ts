@@ -77,8 +77,8 @@ interface RestoreProgressObservation {
 }
 
 export class RecoveryController implements RecoveryPort {
-  #kick: { cancel?: () => void } | null = null
-  #routeRevision = 0
+  #wake: { cancel?: () => void } | null = null
+  #offerRevision = 0
   #seekRoute: SeekRouteIntent | null = null
   #pauseAt = 0
   #hadHealthy = false
@@ -111,23 +111,16 @@ export class RecoveryController implements RecoveryPort {
     private readonly seek?: SeekKickEnvironment,
   ) {}
 
-  cancelSeekWake(): void {
-    const pending = this.#kick
-    this.#kick = null
-    pending?.cancel?.()
-  }
-
+  // A reset, connection change or recovery invalidates both independent operations.
   cancelSeekKick(): void {
     this.cancelSeekWake()
-    this.#cancelRoute()
+    this.#cancelSeekRoute()
   }
 
-  #cancelRoute(): void {
-    this.#routeRevision++
-    if (this.#seekRoute) {
-      this.#seekRoute = null
-      this.seek?.onSeekRoute?.(null)
-    }
+  cancelSeekWake(): void {
+    const pending = this.#wake
+    this.#wake = null
+    pending?.cancel?.()
   }
 
   // SeekKick (v1.5.1) starts on native seeking, independently of a drag or route offer.
@@ -136,25 +129,34 @@ export class RecoveryController implements RecoveryPort {
     const seek = this.seek
     if (!seek) return
     const owner: { cancel?: () => void } = {}
-    this.#kick = owner
+    this.#wake = owner
     try {
       const noSegment = seek.captureSegmentWindow()
-      if (!noSegment || this.#kick !== owner) return
-      const permit = () => this.#kick === owner && noSegment() && this.#kick === owner
+      if (!noSegment || this.#wake !== owner) return
+      const permit = () => this.#wake === owner && noSegment() && this.#wake === owner
       owner.cancel = seek.scheduler.timeout(() => {
         try {
           if (permit()) wake(permit)
         } catch {
           // A detached video or a failed dispatch leaves normal seeking to the site.
         } finally {
-          if (this.#kick === owner) this.#kick = null
+          if (this.#wake === owner) this.#wake = null
         }
       }, 100)
-      if (this.#kick !== owner) owner.cancel()
+      if (this.#wake !== owner) owner.cancel()
     } catch {
       // The transport or scheduler may have been disposed.
     } finally {
-      if (this.#kick === owner && !owner.cancel) this.#kick = null
+      if (this.#wake === owner && !owner.cancel) this.#wake = null
+    }
+  }
+
+  // A drag may qualify before the wake or outlive it. No timer owns the offer.
+  #cancelSeekRoute(): void {
+    this.#offerRevision++
+    if (this.#seekRoute) {
+      this.#seekRoute = null
+      this.seek?.onSeekRoute?.(null)
     }
   }
 
@@ -181,10 +183,10 @@ export class RecoveryController implements RecoveryPort {
   }
 
   offerSeekRoute(intent: SeekRouteOffer | null): void {
-    this.#cancelRoute()
+    this.#cancelSeekRoute()
     const seek = this.seek
     if (!intent || !seek?.onSeekRoute || this.#token) return
-    const revision = this.#routeRevision
+    const revision = this.#offerRevision
     try {
       const { at, route } = intent.window
       const eligible = this.captureEligibility()
@@ -197,7 +199,7 @@ export class RecoveryController implements RecoveryPort {
         !Number.isFinite(now) ||
         now < at ||
         now - at >= 100 ||
-        this.#routeRevision !== revision
+        this.#offerRevision !== revision
       )
         return
       const valid = () =>

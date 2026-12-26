@@ -110,7 +110,6 @@ async function checkMeasurementMetadataDefaultsToFirstCatalogCursor1(
             },
           ],
           demand: { kind: 'video', requiredMbps: 2, highDemand: false },
-          originalHost: host,
         }),
         commitStartupChoice: () => {
           commits++

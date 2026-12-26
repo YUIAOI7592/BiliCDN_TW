@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Bilibili CDN 台灣優化
 // @namespace    BiliCDN_TW
-// @version      2.4.7
+// @version      2.4.8
 // @description  台灣 CDN 與播放整合：自動選路、香港節點、起播與健康量測、慢請求重試及三頁控制中心
 // @author       jiyunshi <chocosensei214@gmail.com>
 // @license      MIT
@@ -42,7 +42,6 @@
 // @match        https://www.bilibili.com/match/*
 // @grant        GM_getValue
 // @grant        GM_setValue
-// @grant        GM_deleteValue
 // @grant        GM_addValueChangeListener
 // @grant        GM_removeValueChangeListener
 // @grant        GM_registerMenuCommand
@@ -350,6 +349,127 @@
   }
   __name(createControlReadModel, "createControlReadModel");
 
+  // src-v2/domain/circuit-policy.ts
+  var CIRCUIT_OBSERVATION_MS = 3e5;
+  var CIRCUIT_SUCCESS_GAP_MS = 12e4;
+  var CIRCUIT_SETTLEMENT_GRACE_MS = 6e4;
+  var CIRCUIT_PENDING_LIMIT = 64;
+  var CIRCUIT_BACKOFF_MS = Object.freeze([6e5, 18e5, 72e5, 216e5]);
+  var sameCircuitStamp = /* @__PURE__ */ __name((a, b) => !!a && !!b && a.generation === b.generation && a.recordId === b.recordId && a.revision === b.revision, "sameCircuitStamp");
+  var startCircuitWindow = /* @__PURE__ */ __name((id2, stamp, now) => Object.freeze({
+    id: id2,
+    stamp,
+    start: now,
+    deadline: now + CIRCUIT_OBSERVATION_MS,
+    hardDeadline: now + CIRCUIT_OBSERVATION_MS + CIRCUIT_SETTLEMENT_GRACE_MS,
+    lastSuccess: now
+  }), "startCircuitWindow");
+  function advanceCircuitWindow(period, now) {
+    if (!period) return { period: null, reason: "awaiting-new-transfer" };
+    const reason = !Number.isFinite(now) || now < period.lastSuccess ? "clock-invalid" : now >= period.hardDeadline ? "settlement-expired" : now - period.lastSuccess > CIRCUIT_SUCCESS_GAP_MS ? "success-gap-expired" : null;
+    return { period: reason ? null : period, reason };
+  }
+  __name(advanceCircuitWindow, "advanceCircuitWindow");
+  var circuitWindowReady = /* @__PURE__ */ __name((period, now, pending) => advanceCircuitWindow(period, now).period !== null && now >= period.deadline && period.lastSuccess >= period.deadline && pending === 0, "circuitWindowReady");
+  function failedCircuit(level, until, now) {
+    const next = Math.min(4, Math.max(0, Math.ceil(level)) + 1);
+    return { circuitLevel: next, circuitUntil: Math.max(until, now + CIRCUIT_BACKOFF_MS[next - 1]) };
+  }
+  __name(failedCircuit, "failedCircuit");
+
+  // src-v2/domain/evidence.ts
+  var EVIDENCE_TTL_MS = 24 * 60 * 60 * 1e3;
+  var FRESH_EVIDENCE_MS = 5 * 60 * 1e3;
+  var MAX_EVIDENCE_SAMPLES = 12;
+  var MIN_THROUGHPUT_BYTES = 64 * 1024;
+  var PROVEN_FAILURE_QUIET_MS = 30 * 60 * 1e3;
+  var positive2 = /* @__PURE__ */ __name((value) => typeof value === "number" && Number.isFinite(value) && value > 0, "positive");
+  var speed = /* @__PURE__ */ __name((value) => positive2(value) ? Math.min(1e5, value) : null, "speed");
+  function sampleTiming(bytes, elapsedMs, ttfbMs) {
+    if (!Number.isSafeInteger(bytes) || !positive2(bytes) || !positive2(elapsedMs)) return null;
+    if (ttfbMs != null && (typeof ttfbMs !== "number" || !Number.isFinite(ttfbMs) || ttfbMs < 0 || ttfbMs >= elapsedMs))
+      return null;
+    return { bytes, elapsedMs };
+  }
+  __name(sampleTiming, "sampleTiming");
+  var emptyEvidence = /* @__PURE__ */ __name((host, kind) => ({
+    host,
+    kind,
+    samples: Object.freeze([]),
+    circuitLevel: 0,
+    circuitUntil: 0,
+    updatedAt: 0
+  }), "emptyEvidence");
+  var pruneSamples = /* @__PURE__ */ __name((samples, now) => Object.freeze(
+    samples.filter(
+      (sample) => Number.isFinite(sample.at) && sample.at <= now && now - sample.at <= EVIDENCE_TTL_MS
+    ).sort(
+      (a, b) => a.at - b.at || (a.requestId < b.requestId ? -1 : a.requestId > b.requestId ? 1 : 0)
+    ).slice(-MAX_EVIDENCE_SAMPLES)
+  ), "pruneSamples");
+  var hasSpeed = /* @__PURE__ */ __name((sample) => sample.outcome === "success" && speed(sample.throughputMbps) !== null && (sample.bytes === void 0 || sample.bytes >= MIN_THROUGHPUT_BYTES), "hasSpeed");
+  var addEvidenceSample = /* @__PURE__ */ __name((evidence, sample, now) => {
+    const samples = pruneSamples([...evidence.samples, Object.freeze({ ...sample })], now);
+    const failed = sample.outcome === "failure", verified = hasSpeed(sample);
+    const circuit = failed ? failedCircuit(evidence.circuitLevel, evidence.circuitUntil, now) : {
+      circuitLevel: evidence.circuitLevel,
+      circuitUntil: verified && evidence.circuitUntil <= now ? 0 : evidence.circuitUntil
+    };
+    return Object.freeze({ ...evidence, samples, ...circuit, updatedAt: now });
+  }, "addEvidenceSample");
+  function conservativeEwma(values) {
+    if (!values.length) return null;
+    let fast = values[0], slow = fast;
+    for (const value of values.slice(1)) {
+      fast += (1 - 2 ** (-1 / 2)) * (value - fast);
+      slow += (1 - 2 ** (-1 / 5)) * (value - slow);
+    }
+    return speed(Math.min(fast, slow, values.at(-1)) * (values.length === 1 ? 0.7 : 1));
+  }
+  __name(conservativeEwma, "conservativeEwma");
+  var evidenceMetrics = /* @__PURE__ */ __name((evidence, now, basis) => evidenceWithPayload(evidence, now, basis).metrics, "evidenceMetrics");
+  function evidenceWithPayload(evidence, now, basis) {
+    const unique = /* @__PURE__ */ new Map();
+    for (const sample of pruneSamples(evidence?.samples ?? [], now))
+      unique.set(sample.requestId || `${sample.at}:${sample.source}:${sample.outcome}`, sample);
+    const samples = [...unique.values()];
+    const successes = samples.filter((sample) => sample.outcome === "success");
+    const failures = samples.filter((sample) => sample.outcome === "failure");
+    const throughput = successes.filter(hasSpeed);
+    const fresh = throughput.filter((sample) => now - sample.at <= FRESH_EVIDENCE_MS);
+    const freshCount = new Set(
+      fresh.filter((sample) => sample.requestId).map((sample) => sample.requestId)
+    ).size;
+    const ttfb = successes.map((sample) => sample.ttfbMs).filter((value) => value !== null && Number.isFinite(value) && value >= 0).sort((a, b) => a - b);
+    const payload = fresh.flatMap((sample) => {
+      if (!basis || sample.timingBasis !== basis) return [];
+      const timing = sampleTiming(sample.bytes, sample.elapsedMs, sample.ttfbMs);
+      if (!timing || sample.ttfbMs === null) return [];
+      const rate = speed(timing.bytes * 8 / (timing.elapsedMs - sample.ttfbMs) / 1e3);
+      return rate === null ? [] : [{ rate, bytes: timing.bytes, ttfb: sample.ttfbMs }];
+    });
+    const revalidationRequired = !!evidence?.circuitUntil && evidence.circuitUntil <= now;
+    const recentFailure = failures.some((sample) => now - sample.at < PROVEN_FAILURE_QUIET_MS);
+    const state = evidence && evidence.circuitUntil > now ? "circuit-open" : successes.length >= 2 && !recentFailure ? "proven" : successes.length ? "usable" : failures.length ? "degraded" : "unknown";
+    const capacityConfidence = revalidationRequired ? "revalidation" : freshCount >= 2 ? "sufficient" : freshCount === 1 ? "provisional" : throughput.length ? "historical" : "missing";
+    const metrics = {
+      state,
+      capacityConfidence,
+      revalidationRequired,
+      safeThroughputMbps: conservativeEwma(throughput.map((sample) => sample.throughputMbps)),
+      medianTtfbMs: ttfb.length ? ttfb[Math.floor((ttfb.length - 1) / 2)] : null,
+      successCount: successes.length,
+      failureCount: failures.length,
+      speedSampleCount: throughput.length,
+      freshSpeedCount: freshCount,
+      newestSpeedAt: throughput.at(-1)?.at ?? null,
+      safePayloadMbps: conservativeEwma(payload.map((row) => row.rate)),
+      predictionTtfbMs: payload.length ? Math.max(...payload.map((row) => row.ttfb)) : null
+    };
+    return { metrics, payload };
+  }
+  __name(evidenceWithPayload, "evidenceWithPayload");
+
   // src-v2/domain/url-policy.ts
   var MEDIA_URL_MAX_LENGTH = 16 * 1024;
   var MEDIA_PATH_RE = /\.(?:m4s|mp4|flv|m3u8)$/i;
@@ -460,7 +580,7 @@
           timingBasis: "probe-reader",
           elapsedMs: timing.elapsedMs,
           ttfbMs: timing.ttfbMs,
-          speedEligible: directRange && payloadValid && timing.speedEligible && receivedBytes >= 64 * 1024
+          speedEligible: directRange && payloadValid && timing.speedEligible && receivedBytes >= MIN_THROUGHPUT_BYTES
         };
       }, "result");
       try {
@@ -966,23 +1086,8 @@
           context
         );
         this.#contentIdentity = next.identity;
-        if (next.changed) {
-          changedContent = true;
-          this.session.beginEpoch();
-          const state2 = this.session.get();
-          if (this.#ingestion !== owner || state2.disabled || state2.generation !== owner.generation)
-            return null;
-          owner.epoch = state2.epoch;
-          this.vault.reset(state2.generation, state2.epoch);
-          this.routes.resetEpoch();
-          if (!valid()) return null;
-          this.#trustedItems = /* @__PURE__ */ new WeakMap();
-          const identity = Object.freeze({ generation: state2.generation, epoch: state2.epoch });
-          for (const listener of this.#epochListeners) {
-            listener(identity);
-            if (!valid()) return null;
-          }
-        }
+        changedContent = next.changed;
+        if (changedContent && !this.#beginContent(owner, valid)) return null;
       }
       if (!valid()) return null;
       if (responseKey) {
@@ -1028,70 +1133,53 @@
               return;
             }
           }
-          if (!item.progressive && parseMediaUrl(primary)?.kind === "unknown") {
-            const rep2 = this.#registerItem(item, kind, state, urls, source, () => item.bandwidth);
-            if (rep2 && kind === "video") manifest?.add(rep2);
-            if (rep2 && source !== "trusted-api" && this.vault.source(rep2) === "trusted-api") {
-              if (source === "page-hint" && catalogOnly)
-                this.#sanitizeKnownItem(item, rep2, kind, "page-hint", false, rewriteItem2, valid);
-              return;
-            }
-            if (rep2 && source === "trusted-api" && catalogOnly) {
-              this.#sanitizeKnownItem(item, rep2, kind, source, true, rewriteItem2, valid);
-              return;
-            }
-            if (source !== "player-mpd") {
-              const output2 = rep2 ? this.routes.opaqueOutput(rep2, primary, this.vault.sourceURLs(rep2), source) : { primary: "", backups: [] };
-              rewriteItem2(item, output2.primary, output2.backups);
-            }
-            return;
-          }
-          const bandwidth = item.bandwidth;
-          const rep = this.#registerItem(item, kind, state, urls, source, () => bandwidth);
+          const opaque = !item.progressive && parseMediaUrl(primary)?.kind === "unknown";
+          const bandwidth = opaque ? null : item.bandwidth;
+          const rep = this.#registerItem(item, kind, state, urls, source, bandwidth);
           if (rep && kind === "video") manifest?.add(rep);
           if (rep && source !== "trusted-api" && this.vault.source(rep) === "trusted-api") {
             if (source === "page-hint" && catalogOnly)
               this.#sanitizeKnownItem(item, rep, kind, "page-hint", false, rewriteItem2, valid);
             return;
           }
-          if (!rep) {
-            if (source !== "player-mpd") {
-              if (item.progressive) {
-                rewriteItem2(item, "", []);
-                return;
-              }
-              const primaryOutput = this.routes.apply(primary, kind, void 0, true);
-              const admitted = admitSources(urls, source === "trusted-api").map((route) => route.url);
-              const backups = this.routes.isCatalogOnly() ? [] : primaryOutput.url ? [
-                ...new Set(
-                  admitted.map((url) => this.routes.apply(url).url).filter((url) => !!url && url !== primaryOutput.url)
-                )
-              ].slice(0, 5) : [];
-              const safePrimary = primaryOutput.url && (catalogOnly || this.routes.isBilibiliMedia(primaryOutput.url)) ? primaryOutput.url : "";
-              rewriteItem2(
-                item,
-                safePrimary,
-                safePrimary ? backups.filter((url) => catalogOnly || this.routes.isBilibiliMedia(url)) : []
+          if (source === "player-mpd") return;
+          if (bandwidth === null) {
+            if (rep && source === "trusted-api" && catalogOnly)
+              this.#sanitizeKnownItem(item, rep, kind, source, true, rewriteItem2, valid);
+            else if (rep) {
+              const output2 = this.routes.opaqueOutput(
+                rep,
+                primary,
+                this.vault.sourceURLs(rep),
+                source
               );
-            }
+              rewriteItem2(item, output2.primary, output2.backups);
+            } else rewriteItem2(item, "", []);
             return;
           }
-          if (source === "player-mpd") return;
-          const demand = controlPlaybackDemand(kind, bandwidth, this.routes.playbackRate());
-          const decision = this.routes.plan(
-            rep,
-            demand,
-            this.session.get().affinity ? "representation" : "startup"
-          );
-          if (!valid()) return;
-          const output = this.routes.playerOutput(
-            rep,
-            primary,
-            decision,
-            this.vault.sourceURLs(rep),
-            source
-          );
-          rewriteItem2(item, output.primary, output.backups);
+          if (!rep) {
+            if (item.progressive) {
+              rewriteItem2(item, "", []);
+              return;
+            }
+            const primaryOutput = this.routes.apply(primary, kind, void 0, true);
+            const admitted = admitSources(urls, source === "trusted-api");
+            const backups = /* @__PURE__ */ new Set();
+            if (!this.routes.isCatalogOnly() && primaryOutput.url)
+              for (const route of admitted) {
+                const url = this.routes.apply(route.url).url;
+                if (url && url !== primaryOutput.url && backups.size < 5) backups.add(url);
+              }
+            const safePrimary = primaryOutput.url && (catalogOnly || this.routes.isBilibiliMedia(primaryOutput.url)) ? primaryOutput.url : "";
+            rewriteItem2(
+              item,
+              safePrimary,
+              safePrimary ? [...backups].filter((url) => catalogOnly || this.routes.isBilibiliMedia(url)) : []
+            );
+            return;
+          }
+          const output = this.#planOutput(rep, primary, kind, bandwidth, source, valid);
+          if (output) rewriteItem2(item, output.primary, output.backups);
         });
       }
       if (!valid()) return null;
@@ -1105,9 +1193,24 @@
         };
       return outputs;
     }
-    // Called at each original branch boundary. Normal input already captured its
-    // demand bandwidth; opaque input reads it in the registration field order.
-    #registerItem(item, kind, state, urls, source, readBandwidth) {
+    #beginContent(owner, valid) {
+      this.session.beginEpoch();
+      const state = this.session.get();
+      if (this.#ingestion !== owner || state.disabled || state.generation !== owner.generation)
+        return false;
+      owner.epoch = state.epoch;
+      this.vault.reset(state.generation, state.epoch);
+      this.routes.resetEpoch();
+      if (!valid()) return false;
+      this.#trustedItems = /* @__PURE__ */ new WeakMap();
+      const identity = Object.freeze({ generation: state.generation, epoch: state.epoch });
+      for (const listener of this.#epochListeners) {
+        listener(identity);
+        if (!valid()) return false;
+      }
+      return true;
+    }
+    #registerItem(item, kind, state, urls, source, bandwidth) {
       const rep = this.vault.register({
         generation: state.generation,
         epoch: state.epoch,
@@ -1115,7 +1218,7 @@
         key: item.key,
         height: item.height,
         codec: item.codec,
-        bandwidth: readBandwidth(),
+        bandwidth: bandwidth ?? item.bandwidth,
         ...item.frameRate !== void 0 ? { frameRate: item.frameRate } : {},
         urls,
         source,
@@ -1162,14 +1265,26 @@
         return;
       }
       const bandwidth = this.vault.groupSummary(representation)?.bandwidth ?? 0;
+      const output = this.#planOutput(
+        representation,
+        original,
+        kind,
+        bandwidth,
+        source,
+        valid,
+        recordOutput
+      );
+      if (output) rewriteItem2(item, output.primary, output.backups);
+    }
+    #planOutput(representation, original, kind, bandwidth, source, valid, recordOutput = true) {
       const demand = controlPlaybackDemand(kind, bandwidth, this.routes.playbackRate());
       const decision = this.routes.plan(
         representation,
         demand,
         recordOutput ? this.session.get().affinity ? "representation" : "startup" : "output-preview"
       );
-      if (!valid()) return;
-      const output = this.routes.playerOutput(
+      if (!valid()) return null;
+      return this.routes.playerOutput(
         representation,
         original,
         decision,
@@ -1177,7 +1292,6 @@
         source,
         recordOutput
       );
-      rewriteItem2(item, output.primary, output.backups);
     }
   };
 
@@ -1734,34 +1848,6 @@
     }
   };
 
-  // src-v2/domain/circuit-policy.ts
-  var CIRCUIT_OBSERVATION_MS = 3e5;
-  var CIRCUIT_SUCCESS_GAP_MS = 12e4;
-  var CIRCUIT_SETTLEMENT_GRACE_MS = 6e4;
-  var CIRCUIT_PENDING_LIMIT = 64;
-  var CIRCUIT_BACKOFF_MS = Object.freeze([6e5, 18e5, 72e5, 216e5]);
-  var sameCircuitStamp = /* @__PURE__ */ __name((a, b) => !!a && !!b && a.generation === b.generation && a.recordId === b.recordId && a.revision === b.revision, "sameCircuitStamp");
-  var startCircuitWindow = /* @__PURE__ */ __name((id2, stamp, now) => Object.freeze({
-    id: id2,
-    stamp,
-    start: now,
-    deadline: now + CIRCUIT_OBSERVATION_MS,
-    hardDeadline: now + CIRCUIT_OBSERVATION_MS + CIRCUIT_SETTLEMENT_GRACE_MS,
-    lastSuccess: now
-  }), "startCircuitWindow");
-  function advanceCircuitWindow(period, now) {
-    if (!period) return { period: null, reason: "awaiting-new-transfer" };
-    const reason = !Number.isFinite(now) || now < period.lastSuccess ? "clock-invalid" : now >= period.hardDeadline ? "settlement-expired" : now - period.lastSuccess > CIRCUIT_SUCCESS_GAP_MS ? "success-gap-expired" : null;
-    return { period: reason ? null : period, reason };
-  }
-  __name(advanceCircuitWindow, "advanceCircuitWindow");
-  var circuitWindowReady = /* @__PURE__ */ __name((period, now, pending) => advanceCircuitWindow(period, now).period !== null && now >= period.deadline && period.lastSuccess >= period.deadline && pending === 0, "circuitWindowReady");
-  function failedCircuit(level, until, now) {
-    const next = Math.min(4, Math.max(0, Math.ceil(level)) + 1);
-    return { circuitLevel: next, circuitUntil: Math.max(until, now + CIRCUIT_BACKOFF_MS[next - 1]) };
-  }
-  __name(failedCircuit, "failedCircuit");
-
   // src-v2/state/measurement-meta-store.ts
   var MEASUREMENT_META_KEY = "bilicdn.v2.meta";
   var field = /* @__PURE__ */ __name((value, key) => {
@@ -1996,12 +2082,6 @@
     }
     set(key, value) {
       GM_setValue(key, value);
-    }
-    delete(key) {
-      try {
-        GM_deleteValue(key);
-      } catch {
-      }
     }
     listen(key, listener) {
       if (typeof GM_addValueChangeListener !== "function") return () => void 0;
@@ -2389,99 +2469,6 @@
     });
   }
   __name(correlatedFailure, "correlatedFailure");
-
-  // src-v2/domain/evidence.ts
-  var EVIDENCE_TTL_MS = 24 * 60 * 60 * 1e3;
-  var FRESH_EVIDENCE_MS = 5 * 60 * 1e3;
-  var MAX_EVIDENCE_SAMPLES = 12;
-  var MIN_THROUGHPUT_BYTES = 64 * 1024;
-  var PROVEN_FAILURE_QUIET_MS = 30 * 60 * 1e3;
-  var positive2 = /* @__PURE__ */ __name((value) => typeof value === "number" && Number.isFinite(value) && value > 0, "positive");
-  var speed = /* @__PURE__ */ __name((value) => positive2(value) ? Math.min(1e5, value) : null, "speed");
-  function sampleTiming(bytes, elapsedMs, ttfbMs) {
-    if (!Number.isSafeInteger(bytes) || !positive2(bytes) || !positive2(elapsedMs)) return null;
-    if (ttfbMs != null && (typeof ttfbMs !== "number" || !Number.isFinite(ttfbMs) || ttfbMs < 0 || ttfbMs >= elapsedMs))
-      return null;
-    return { bytes, elapsedMs };
-  }
-  __name(sampleTiming, "sampleTiming");
-  var emptyEvidence = /* @__PURE__ */ __name((host, kind) => ({
-    host,
-    kind,
-    samples: Object.freeze([]),
-    circuitLevel: 0,
-    circuitUntil: 0,
-    updatedAt: 0
-  }), "emptyEvidence");
-  var pruneSamples = /* @__PURE__ */ __name((samples, now) => Object.freeze(
-    samples.filter(
-      (sample) => Number.isFinite(sample.at) && sample.at <= now && now - sample.at <= EVIDENCE_TTL_MS
-    ).sort(
-      (a, b) => a.at - b.at || (a.requestId < b.requestId ? -1 : a.requestId > b.requestId ? 1 : 0)
-    ).slice(-MAX_EVIDENCE_SAMPLES)
-  ), "pruneSamples");
-  var hasSpeed = /* @__PURE__ */ __name((sample) => sample.outcome === "success" && speed(sample.throughputMbps) !== null && (sample.bytes === void 0 || sample.bytes >= MIN_THROUGHPUT_BYTES), "hasSpeed");
-  var addEvidenceSample = /* @__PURE__ */ __name((evidence, sample, now) => {
-    const samples = pruneSamples([...evidence.samples, Object.freeze({ ...sample })], now);
-    const failed = sample.outcome === "failure", verified = hasSpeed(sample);
-    const circuit = failed ? failedCircuit(evidence.circuitLevel, evidence.circuitUntil, now) : {
-      circuitLevel: evidence.circuitLevel,
-      circuitUntil: verified && evidence.circuitUntil <= now ? 0 : evidence.circuitUntil
-    };
-    return Object.freeze({ ...evidence, samples, ...circuit, updatedAt: now });
-  }, "addEvidenceSample");
-  function conservativeEwma(values) {
-    if (!values.length) return null;
-    let fast = values[0], slow = fast;
-    for (const value of values.slice(1)) {
-      fast += (1 - 2 ** (-1 / 2)) * (value - fast);
-      slow += (1 - 2 ** (-1 / 5)) * (value - slow);
-    }
-    return speed(Math.min(fast, slow, values.at(-1)) * (values.length === 1 ? 0.7 : 1));
-  }
-  __name(conservativeEwma, "conservativeEwma");
-  var evidenceMetrics = /* @__PURE__ */ __name((evidence, now, basis) => evidenceWithPayload(evidence, now, basis).metrics, "evidenceMetrics");
-  function evidenceWithPayload(evidence, now, basis) {
-    const unique = /* @__PURE__ */ new Map();
-    for (const sample of pruneSamples(evidence?.samples ?? [], now))
-      unique.set(sample.requestId || `${sample.at}:${sample.source}:${sample.outcome}`, sample);
-    const samples = [...unique.values()];
-    const successes = samples.filter((sample) => sample.outcome === "success");
-    const failures = samples.filter((sample) => sample.outcome === "failure");
-    const throughput = successes.filter(hasSpeed);
-    const fresh = throughput.filter((sample) => now - sample.at <= FRESH_EVIDENCE_MS);
-    const freshCount = new Set(
-      fresh.filter((sample) => sample.requestId).map((sample) => sample.requestId)
-    ).size;
-    const ttfb = successes.map((sample) => sample.ttfbMs).filter((value) => value !== null && Number.isFinite(value) && value >= 0).sort((a, b) => a - b);
-    const payload = fresh.flatMap((sample) => {
-      if (!basis || sample.timingBasis !== basis) return [];
-      const timing = sampleTiming(sample.bytes, sample.elapsedMs, sample.ttfbMs);
-      if (!timing || sample.ttfbMs === null) return [];
-      const rate = speed(timing.bytes * 8 / (timing.elapsedMs - sample.ttfbMs) / 1e3);
-      return rate === null ? [] : [{ rate, bytes: timing.bytes, ttfb: sample.ttfbMs }];
-    });
-    const revalidationRequired = !!evidence?.circuitUntil && evidence.circuitUntil <= now;
-    const recentFailure = failures.some((sample) => now - sample.at < PROVEN_FAILURE_QUIET_MS);
-    const state = evidence && evidence.circuitUntil > now ? "circuit-open" : successes.length >= 2 && !recentFailure ? "proven" : successes.length ? "usable" : failures.length ? "degraded" : "unknown";
-    const capacityConfidence = revalidationRequired ? "revalidation" : freshCount >= 2 ? "sufficient" : freshCount === 1 ? "provisional" : throughput.length ? "historical" : "missing";
-    const metrics = {
-      state,
-      capacityConfidence,
-      revalidationRequired,
-      safeThroughputMbps: conservativeEwma(throughput.map((sample) => sample.throughputMbps)),
-      medianTtfbMs: ttfb.length ? ttfb[Math.floor((ttfb.length - 1) / 2)] : null,
-      successCount: successes.length,
-      failureCount: failures.length,
-      speedSampleCount: throughput.length,
-      freshSpeedCount: freshCount,
-      newestSpeedAt: throughput.at(-1)?.at ?? null,
-      safePayloadMbps: conservativeEwma(payload.map((row) => row.rate)),
-      predictionTtfbMs: payload.length ? Math.max(...payload.map((row) => row.ttfb)) : null
-    };
-    return { metrics, payload };
-  }
-  __name(evidenceWithPayload, "evidenceWithPayload");
 
   // src-v2/state/evidence-store.ts
   var EVIDENCE_KEY = "bilicdn.v2.routeEvidence";
@@ -2939,6 +2926,27 @@
     registeredRepresentation(kind, key, codec, height) {
       return this.#byKey.get(`${kind}:${key}:${codec}:${height}`) ?? null;
     }
+    #groupFull(kind) {
+      let remaining = kind === "video" ? MAX_VIDEO_GROUPS : MAX_AUDIO_GROUPS;
+      if (this.#groups.size < remaining) return false;
+      for (const group of this.#groups.values())
+        if (group.identity.kind === kind && --remaining === 0) return true;
+      return false;
+    }
+    // Compare only exact URLs of the same media kind on opposite sides of the trust boundary.
+    #conflictingGroups(kind, trusted, sources) {
+      const conflicts = /* @__PURE__ */ new Set();
+      for (const { url } of sources) {
+        const owners = this.#byUrl.get(url);
+        if (!owners) continue;
+        for (const rep of owners) {
+          const group = this.#groups.get(rep);
+          if (group?.identity.kind === kind && group.source === "trusted-api" !== trusted)
+            conflicts.add(rep);
+        }
+      }
+      return conflicts;
+    }
     register(input) {
       if (input.generation !== this.#generation || input.epoch !== this.#epoch) return null;
       const key = `${input.kind}:${input.key}:${input.codec}:${input.height}`;
@@ -2946,43 +2954,29 @@
       if (prior?.source === "trusted-api" && input.source !== "trusted-api") return priorId ?? null;
       if (prior?.mpdRevision && (input.source === "page-hint" || input.source === "transport"))
         return priorId ?? null;
-      const admittedSources = admitSources(input.urls, input.source === "trusted-api");
-      const sharedExact = /* @__PURE__ */ new Set();
-      for (const route of admittedSources) {
-        for (const rep2 of this.#byUrl.get(route.url) ?? []) {
-          if (this.#groups.get(rep2)?.identity.kind === input.kind) sharedExact.add(rep2);
-        }
+      const trusted = input.source === "trusted-api";
+      const admitted = admitSources(input.urls, trusted);
+      const conflicts = this.#conflictingGroups(input.kind, trusted, admitted);
+      if (trusted) {
+        for (const rep2 of conflicts) if (rep2 !== priorId) this.#dropGroup(rep2);
+      } else if (conflicts.size) {
+        return conflicts.size === 1 ? conflicts.values().next().value ?? null : null;
       }
-      if (input.source !== "trusted-api") {
-        const authoritative = [...sharedExact].filter(
-          (rep2) => this.#groups.get(rep2)?.source === "trusted-api"
-        );
-        if (authoritative.length)
-          return authoritative.length === 1 ? authoritative[0] ?? null : null;
-      } else {
-        for (const rep2 of sharedExact) {
-          if (rep2 === priorId || this.#groups.get(rep2)?.source === "trusted-api") continue;
-          this.#dropGroup(rep2);
-        }
-      }
-      const admitted = admittedSources.map((route) => route.url);
-      const refresh = !!prior && input.source === "trusted-api" && prior.source === "trusted-api" && input.refreshTrustedSources === true;
-      const refreshed = refresh && (admitted.length !== prior.routes.length || admitted.some((url) => !prior.routes.some((route) => route.url === url)));
-      const promoted = !!prior && input.source === "trusted-api" && prior.source !== "trusted-api";
+      const refresh = !!prior && trusted && prior.source === "trusted-api" && input.refreshTrustedSources === true;
+      const refreshed = refresh && (admitted.length !== prior.routes.length || admitted.some(({ url }) => !prior.routes.some((route) => route.url === url)));
+      const promoted = !!prior && trusted && prior.source !== "trusted-api";
       const playerVideo = input.source === "player-mpd" && input.kind === "video";
-      if (playerVideo && prior?.mpdRevision && admittedSources[0]?.rawIndex === 0 && prior.bandwidth === input.bandwidth && prior.frameRate === declaredFrameRate(input.frameRate) && admitted.length === prior.routes.length && admitted.every((url, index) => prior.routes[index]?.url === url))
+      if (playerVideo && prior?.mpdRevision && admitted[0]?.rawIndex === 0 && prior.bandwidth === input.bandwidth && prior.frameRate === declaredFrameRate(input.frameRate) && admitted.length === prior.routes.length && admitted.every(({ url }, index) => prior.routes[index]?.url === url))
         return priorId ?? null;
       const replaced = promoted || refreshed || playerVideo && !!prior;
-      const cap = input.kind === "video" ? MAX_VIDEO_GROUPS : MAX_AUDIO_GROUPS;
-      if (!prior && [...this.#groups.values()].filter((group) => group.identity.kind === input.kind).length >= cap)
-        return null;
+      if (!prior && this.#groupFull(input.kind)) return null;
       const rep = priorId ?? representationId(`${input.kind}:group-${++this.#serial}`);
       if (replaced && priorId && prior) {
         this.#revokeGroupRoutes(priorId, prior);
         if (!playerVideo) this.#invalid.delete(priorId);
       }
-      const routes = replaced ? [] : refresh ? admitted.map((url) => prior.routes.find((route) => route.url === url)) : [...prior?.routes ?? []];
-      for (const source of admittedSources) {
+      const routes = replaced ? [] : refresh ? admitted.map(({ url }) => prior.routes.find((route) => route.url === url)) : [...prior?.routes ?? []];
+      for (const source of admitted) {
         if (this.#urlChars + source.url.length > MAX_URL_CHARS) continue;
         if (routes.some((route) => route.url === source.url)) continue;
         if (routes.length >= MAX_URLS_PER_GROUP) {
@@ -3020,8 +3014,8 @@
         kind: input.kind,
         authorityRevision: ++this.#authoritySerial
       });
-      const mpd = playerVideo && admittedSources[0]?.rawIndex === 0 && admittedSources[0].url === routes[0]?.url && routes[0]?.selectable && Number.isSafeInteger(input.height) && input.height > 0 && ["avc", "av1", "hevc"].includes(input.codec);
-      const opaqueDash = input.source === "trusted-api" && input.codec !== "mp4" && input.codec !== "flv" && parseMediaUrl(input.urls[0] ?? "")?.kind === "unknown";
+      const mpd = playerVideo && admitted[0]?.rawIndex === 0 && admitted[0].url === routes[0]?.url && routes[0]?.selectable && Number.isSafeInteger(input.height) && input.height > 0 && ["avc", "av1", "hevc"].includes(input.codec);
+      const opaqueDash = trusted && input.codec !== "mp4" && input.codec !== "flv" && parseMediaUrl(input.urls[0] ?? "")?.kind === "unknown";
       this.#groups.set(
         rep,
         Object.freeze({
@@ -3199,27 +3193,19 @@
     candidates(representation, unlockedHosts) {
       const group = this.#groups.get(representation);
       if (!group) return { native: Object.freeze([]), root: null };
-      const invalid = this.#invalid.get(representation) ?? /* @__PURE__ */ new Set();
-      const native = group.routes.filter(
-        (route) => route.selectable && !invalid.has(route.host) && (route.activelyExplorable || unlockedHosts.has(route.host))
-      ).map(
-        (route) => Object.freeze({
-          type: "native-signed",
-          host: route.host,
-          kind: group.identity.kind,
-          route: group.identity,
-          handle: route.handle,
-          activelyExplorable: route.activelyExplorable
-        })
-      );
-      const first = group.routes.find((route) => route.selectable && !invalid.has(route.host));
-      const root = first ? Object.freeze({
-        type: "root-original",
-        host: first.host,
-        kind: group.identity.kind,
-        route: group.identity,
-        handle: first.handle
-      }) : null;
+      const invalid = this.#invalid.get(representation);
+      const native = [];
+      let root = null;
+      const route = group.identity;
+      const kind = route.kind;
+      for (const { selectable, host, handle, activelyExplorable } of group.routes) {
+        if (!selectable || invalid?.has(host)) continue;
+        root ??= Object.freeze({ type: "root-original", host, kind, route, handle });
+        if (activelyExplorable || unlockedHosts?.has(host))
+          native.push(
+            Object.freeze({ type: "native-signed", host, kind, route, handle, activelyExplorable })
+          );
+      }
       return { native: Object.freeze(native), root };
     }
     identity(representation) {
@@ -4339,16 +4325,23 @@
     const ranked = [...rows].sort(
       (a, b) => capacityPriority(a) - capacityPriority(b) || (b.safeThroughputMbps ?? -1) - (a.safeThroughputMbps ?? -1) || a.candidateOrder - b.candidateOrder
     );
-    const exploration = ranked.some(adequateCapacity) ? [...ranked].filter((row) => !recentCapacity(row)).sort((a, b) => {
+    let exploration = null;
+    if (ranked.some(adequateCapacity)) {
       const priority = /* @__PURE__ */ __name((row) => row.revalidationRequired ? 0 : row.capacityConfidence === "missing" ? 1 : 2, "priority");
-      return priority(a) - priority(b) || a.candidateOrder - b.candidateOrder;
-    })[0] ?? null : null;
+      for (const row of ranked) {
+        if (recentCapacity(row)) continue;
+        if (!exploration || (priority(row) - priority(exploration) || row.candidateOrder - exploration.candidateOrder) < 0)
+          exploration = row;
+      }
+    }
     return { ranked, exploration };
   }
   __name(startupCapacityPool, "startupCapacityPool");
   function startupSelection(ranked, exploration) {
-    const selected = exploration ? [...ranked.filter((row) => row !== exploration).slice(0, 2), exploration] : ranked.slice(0, 3);
-    return ranked.filter((row) => selected.includes(row));
+    if (!exploration) return ranked.slice(0, 3);
+    const index = ranked.indexOf(exploration);
+    if (index < 0) return ranked.slice(0, 2);
+    return index < 3 ? ranked.slice(0, 3) : [ranked[0], ranked[1], exploration];
   }
   __name(startupSelection, "startupSelection");
 
@@ -4371,10 +4364,7 @@
       const original = add(parsed.host, "root-original", parsed.url.href, true);
       if (original) yield original;
       if (originalOnly) return;
-      const native = policy.vault.candidates(
-        context.representation,
-        policy.unlockedNative(context.representation)
-      ).native;
+      const native = policy.nativeCandidates(context.representation);
       for (const route of native) {
         const exact = policy.vault.resolve(route.handle, context);
         if (exact && route.host !== parsed.host) {
@@ -4461,7 +4451,7 @@
     if (candidate.type === "catalog-generated")
       return !context || !policy.incompatible(policy.vault.rootUrl(context.representation) ?? "", decision.host);
     if (!context) return false;
-    return policy.vault.candidates(context.representation, policy.unlockedNative(context.representation)).native.some((route) => route.handle === candidate.handle && route.host === decision.host);
+    return policy.nativeCandidates(context.representation).some((route) => route.handle === candidate.handle && route.host === decision.host);
   }
   __name(canUseDecision, "canUseDecision");
 
@@ -4621,6 +4611,17 @@
     });
   }
   __name(transportSnapshot, "transportSnapshot");
+  function timeoutDisposition(observation, sequence, terminalTick) {
+    const video = observation.kind === "video";
+    if (observation.timingBasis === "xhr-terminal" && (video && !observation.nativeXhrTimeout || sequence === void 0 || terminalTick === null))
+      return "ignore";
+    return observation.nativeXhrTimeout === true && observation.status === 0 && video ? "pending" : "ordinary";
+  }
+  __name(timeoutDisposition, "timeoutDisposition");
+  function deliverySequence(observation, sequence) {
+    return observation.status >= 200 && observation.status < 300 && sequence !== void 0 && observation.responseUrlMatchesRequest !== false && observation.speedEligible !== false && observation.bytes > 0 && observation.elapsedMs > 0 ? sequence : void 0;
+  }
+  __name(deliverySequence, "deliverySequence");
   function circuitCreditEligible(observation, sample) {
     return observation.circuitVerified !== false && sample.bytes !== void 0 && sample.bytes >= MIN_THROUGHPUT_BYTES && sample.elapsedMs !== void 0 && Number.isFinite(sample.throughputMbps) && (sample.throughputMbps ?? 0) > 0;
   }
@@ -4707,6 +4708,8 @@
   __name(classifyTransportResult, "classifyTransportResult");
 
   // src-v2/application/routing/route-coordinator.ts
+  var CHALLENGE_COOLDOWN_MS = 6 * 60 * 6e4;
+  var EMPTY_RANKING = Object.freeze([]);
   var RouteCoordinator = class {
     constructor(clock, session, settings, restrictions, evidence, vault, ids) {
       this.clock = clock;
@@ -5183,15 +5186,7 @@
         host: pending.host,
         kind: "video"
       };
-      const decision = this.#retryPermits.applied(pending)?.decision ?? {
-        action: "rewrite",
-        id: this.#nextId(),
-        reason: "early-retry",
-        routeType: "catalog-generated",
-        host: pending.host,
-        candidate,
-        ranking: Object.freeze([])
-      };
+      const decision = this.#retryPermits.applied(pending)?.decision ?? this.#rewrite("early-retry", candidate);
       const output = this.#materialize(url, decision, matched.context);
       if (!output) return null;
       this.#remember(decision.id);
@@ -5304,34 +5299,19 @@
     #inspectOriginal(url, parsed) {
       const match = this.vault.match(url);
       const context = match.context;
-      if (!parsed && this.isCatalogOnly() && this.isBilibiliMedia(url)) {
-        return {
-          decision: this.#block("catalog-only-non-get", null),
-          url: null,
-          context,
-          streamKey: null,
-          sourceHost: null
-        };
-      }
-      if (!parsed)
-        return {
-          decision: this.#pass("invalid-url", null, "video"),
-          url,
-          context: null,
-          streamKey: null,
-          sourceHost: null
-        };
       if (this.isCatalogOnly() && this.isBilibiliMedia(url)) {
+        const host = parsed?.host ?? null;
         return {
-          decision: this.#block("catalog-only-non-get", parsed.host),
+          decision: this.#block("catalog-only-non-get", host),
           url: null,
           context,
-          streamKey: mediaIdentity(url),
-          sourceHost: parsed.host
+          streamKey: parsed ? mediaIdentity(url) : null,
+          sourceHost: host
         };
       }
+      if (!parsed) return this.#invalidRequest(url);
       const restriction = this.#hardRestriction(parsed.host, context?.kind ?? null);
-      const decision = restriction ? this.#block(restriction, parsed.host) : this.#pass("non-get-original", parsed.host, context?.kind ?? "video");
+      const decision = restriction ? this.#block(restriction, parsed.host) : this.#pass("non-get-original", parsed.host);
       return {
         decision,
         url: restriction ? null : url,
@@ -5431,7 +5411,7 @@
         source,
         catalogCursor
       });
-      return { context, originalHost: parsedSource.host, sources };
+      return { context, sources };
     }
     hasStartupCandidate(url) {
       return this.#startupSources(url, 0)?.sources?.next().done === false;
@@ -5439,9 +5419,9 @@
     #startupPool(url, catalogCursor = 0) {
       const input = this.#startupSources(url, catalogCursor);
       if (!input) return null;
-      const { context, originalHost, sources } = input;
+      const { context, sources } = input;
       const demand = this.#demandFor(context.representation, context.kind);
-      if (!sources) return { candidates: [], demand, originalHost, deferredToVideo: true };
+      if (!sources) return { candidates: [], demand, deferredToVideo: true };
       const candidates = [...sources];
       const now = this.clock.now();
       const ranked = candidates.map((candidate, index) => {
@@ -5458,8 +5438,7 @@
       return {
         candidates: pool.ranked.map((row) => row.candidate),
         exploration: pool.exploration?.candidate ?? null,
-        demand,
-        originalHost
+        demand
       };
     }
     /** Read-only preview: selecting a result never commits a sample or route. */
@@ -5526,10 +5505,7 @@
       if (!source) return null;
       let decision;
       if (selected.original) {
-        const candidates = this.vault.candidates(
-          context.representation,
-          this.#unlockedNative.get(context.representation) ?? /* @__PURE__ */ new Set()
-        );
+        const candidates = this.#candidatesFor(context.representation);
         const candidate = [candidates.root, ...candidates.native].find(
           (route) => route?.handle && route.host === selected.host && this.vault.resolve(route.handle, context) === selected.url
         );
@@ -5541,7 +5517,7 @@
           reason,
           routeType: "root-original",
           host: selected.host,
-          ranking: []
+          ranking: EMPTY_RANKING
         };
       } else if (selected.type === "catalog-generated") {
         const catalogIndex = TRUSTED_CATALOG.indexOf(
@@ -5554,41 +5530,18 @@
           host: selected.host,
           kind: context.kind
         };
-        decision = {
-          action: "rewrite",
-          id: this.#nextId(),
-          reason,
-          routeType: "catalog-generated",
-          host: selected.host,
-          candidate,
-          ranking: []
-        };
+        decision = this.#rewrite(reason, candidate);
       } else {
-        const native = this.vault.candidates(
-          context.representation,
-          this.#unlockedNative.get(context.representation) ?? /* @__PURE__ */ new Set()
-        ).native.find(
-          (candidate) => candidate.host === selected.host && this.vault.resolve(candidate.handle, context) === selected.url
-        );
+        const native = this.#findExactNative(context, selected.host, selected.url);
         if (!native) return null;
-        decision = {
-          action: "rewrite",
-          id: this.#nextId(),
-          reason,
-          routeType: "native-signed",
-          host: selected.host,
-          candidate: native,
-          ranking: []
-        };
+        decision = this.#rewrite(reason, native);
       }
       this.#savePlan(context.representation, decision);
-      this.session.noteDecision(decision.id);
-      this.#remember(decision.id);
-      this.#emit({ type: "route-planned", at: this.clock.now(), decision });
-      return decision;
+      return this.#recordPlan(decision);
     }
     async recordStartupSuccess(candidate, bytes, elapsedMs, ttfbMs, workCurrent = () => true, measurement) {
-      if (bytes < 64 * 1024 || elapsedMs <= 0 || measurement?.speedEligible === false) return;
+      if (bytes < MIN_THROUGHPUT_BYTES || elapsedMs <= 0 || measurement?.speedEligible === false)
+        return;
       if (this.isCatalogOnly() && candidate.type !== "catalog-generated") return;
       const context = candidate.context;
       const valid = /* @__PURE__ */ __name(() => this.#measurementCurrent(
@@ -5628,7 +5581,7 @@
     }
     plan(representation, demand, boundary, failedHost = null, requestBytes = null, timingBasis2) {
       const context = this.vault.identity(representation);
-      if (!context) return this.#pass("missing-representation", null, demand.kind);
+      if (!context) return this.#pass("missing-representation", null);
       const preview = boundary === "output-preview";
       const previous = preview ? this.#planIdentities.get(representation) === context ? this.#plans.get(representation) : void 0 : this.#currentPlan(representation);
       const decision = this.#choose(
@@ -5638,9 +5591,7 @@
         failedHost,
         void 0,
         previous,
-        requestBytes,
-        timingBasis2,
-        { preview }
+        { requestBytes, timingBasis: timingBasis2, preview }
       );
       if (!preview) this.#savePlan(representation, decision);
       return decision;
@@ -5705,57 +5656,28 @@
           decision: { ...original.decision, reason: "startup-exhausted-site-owned" }
         } : original;
       }
-      if (!parsed && this.isCatalogOnly() && (trustedPlayurl || this.isBilibiliMedia(url))) {
-        return {
-          decision: this.#block("catalog-unreplaceable", null),
-          url: null,
-          context: null,
-          streamKey: null,
-          sourceHost: null
-        };
-      }
       if (!parsed)
-        return {
-          decision: this.#pass("invalid-url", null, kindHint ?? "video"),
+        return this.#invalidRequest(
           url,
-          context: null,
-          streamKey: null,
-          sourceHost: null
-        };
-      let eligible = {};
+          this.isCatalogOnly() && (trustedPlayurl || this.isBilibiliMedia(url))
+        );
+      const hints = { requestBytes, timingBasis: timingBasis2 };
       if (mediaRange && mediaRange.length === requestBytes && (timingBasis2 === "xhr-terminal" || timingBasis2 === "fetch-consumer") && Number.isSafeInteger(requestBytes) && requestBytes > 0 && Number.isSafeInteger(mediaRange.start) && Number.isSafeInteger(mediaRange.end) && mediaRange.start >= 0 && mediaRange.end - mediaRange.start + 1 === requestBytes) {
-        if (this.#isTrustedMediaResource(parsed, startupContext)) eligible = { mediaRange };
+        if (this.#isTrustedMediaResource(parsed, startupContext)) hints.mediaRange = mediaRange;
         else if (startupContext?.kind === "video" && parsed.kind === "normal" && parsed.replaceable && !this.settings.get().disabled && !this.session.get().disabled && this.vault.mpdEntry(startupContext, parsed.url.href)) {
           const mpdRevision = this.vault.mpdRevision(startupContext);
-          if (mpdRevision) eligible = { mpdRevision };
+          if (mpdRevision) hints.mpdRevision = mpdRevision;
         }
       }
       if (this.isCatalogOnly() && (trustedPlayurl || this.isBilibiliMedia(url))) {
-        return this.#applyCatalogOnly(
-          url,
-          parsed,
-          kindHint,
-          demand,
-          requestBytes,
-          timingBasis2,
-          eligible
-        );
+        return this.#applyCatalogOnly(url, parsed, kindHint, demand, hints);
       }
       const streamKey = mediaIdentity(url);
       const source = classifyRequestSource({ kind: parsed.kind });
       if (source.type === "opaque") return this.#applyOpaque(url, parsed, kindHint, streamKey);
       if (source.type === "unreplaceable")
         return this.#applyUnreplaceable(url, parsed, kindHint, streamKey, source.reason);
-      return this.#applyNormal(
-        url,
-        parsed,
-        kindHint,
-        streamKey,
-        demand,
-        requestBytes,
-        timingBasis2,
-        eligible
-      );
+      return this.#applyNormal(url, parsed, kindHint, streamKey, demand, hints);
     }
     #isTrustedMediaResource(parsed, context) {
       if (!context || parsed.kind !== "normal" || this.settings.get().disabled || this.session.get().disabled || this.vault.source(context.representation) !== "trusted-api" || !this.vault.isCurrentIdentity(context))
@@ -5767,11 +5689,7 @@
     #applyOpaque(url, parsed, kindHint, streamKey) {
       const match = this.vault.match(url), context = match.source === "exact" ? match.context : null;
       const restriction = this.#hardRestriction(parsed.host, context?.kind ?? kindHint);
-      const decision = restriction ? this.#block(restriction, parsed.host) : this.#pass(
-        "opaque-media-observation-only",
-        parsed.host,
-        context?.kind ?? kindHint ?? "video"
-      );
+      const decision = restriction ? this.#block(restriction, parsed.host) : this.#pass("opaque-media-observation-only", parsed.host);
       const outputRole = context ? this.vault.outputRole(context.representation, url) : null;
       return appliedRoute(
         decision,
@@ -5794,19 +5712,20 @@
       }
       return eligible && this.#isTrustedMediaResource(target, result.context) ? { ...result, mediaRangeEligible: true } : result;
     }
+    #invalidRequest(url, blocked = false) {
+      return {
+        decision: blocked ? this.#block("catalog-unreplaceable", null) : this.#pass("invalid-url", null),
+        url: blocked ? null : url,
+        context: null,
+        streamKey: null,
+        sourceHost: null
+      };
+    }
     #applyUnreplaceable(url, parsed, kindHint, streamKey, reason) {
       const restriction = this.#hardRestriction(parsed.host, kindHint);
-      if (restriction)
-        return {
-          decision: this.#block(restriction, parsed.host),
-          url: null,
-          context: null,
-          streamKey,
-          sourceHost: parsed.host
-        };
       return {
-        decision: this.#pass(reason, parsed.host, kindHint ?? "video"),
-        url,
+        decision: restriction ? this.#block(restriction, parsed.host) : this.#pass(reason, parsed.host),
+        url: restriction ? null : url,
         context: null,
         streamKey,
         sourceHost: parsed.host
@@ -5815,69 +5734,48 @@
     #reuseObservedAffinity(context, outputRole) {
       return context?.kind === "video" && !this.#requestedRepresentations.has(context.representation) && !!this.session.get().affinity && outputRole?.role !== "backup" && !this.settings.get().fixedHost;
     }
-    #applyNormal(url, parsed, kindHint, streamKey, demand, requestBytes = null, timingBasis2, ranges = {}) {
+    #candidatesFor(rep) {
+      return this.vault.candidates(rep, this.#unlockedNative.get(rep));
+    }
+    #findExactNative(context, host, url) {
+      return this.#candidatesFor(context.representation).native.find(
+        (candidate) => candidate.host === host && this.vault.resolve(candidate.handle, context) === url
+      );
+    }
+    #requestPlan(context, streamKey) {
+      if (context) return this.#currentPlan(context.representation);
+      return streamKey ? this.#streamPlans.get(streamKey) : null;
+    }
+    #applyNormal(url, parsed, kindHint, streamKey, demand, hints) {
       const match = this.vault.match(url);
       const context = match.status === "matched" ? match.context : null;
       const kind = context?.kind ?? kindHint ?? null;
       if (streamKey && this.#hostLocked(streamKey))
-        return this.#applyHostLocked(url, parsed, context, streamKey, kind, ranges);
+        return this.#applyHostLocked(url, parsed, context, streamKey, kind, hints);
       const playbackDemand = demand ?? this.#demandFor(context?.representation ?? null, kind ?? "video");
-      let decision = context ? this.#currentPlan(context.representation) : streamKey ? this.#streamPlans.get(streamKey) : null;
+      let decision = this.#requestPlan(context, streamKey);
       const outputRole = context ? this.vault.outputRole(context.representation, url) : null;
       if (this.#reuseObservedAffinity(context, outputRole)) {
         decision = this.#choose(context, playbackDemand, "representation", null);
       }
       if (context && outputRole?.role === "backup" && (!decision || outputRole.decisionId === decision.id) && decision?.host !== parsed.host && !this.settings.get().fixedHost && !this.#hardRestriction(parsed.host, kind)) {
-        const catalogIndex = TRUSTED_CATALOG.indexOf(parsed.host);
-        const native = this.vault.candidates(
-          context.representation,
-          this.#unlockedNative.get(context.representation) ?? /* @__PURE__ */ new Set()
-        ).native.find(
-          (candidate2) => candidate2.host === parsed.host && this.vault.resolve(candidate2.handle, context) === parsed.url.href
-        );
-        const candidate = catalogIndex >= 0 ? {
-          type: "catalog-generated",
-          host: parsed.host,
-          kind: context.kind
-        } : native;
-        if (candidate) {
-          decision = this.#planPlayerFallback(candidate);
-        }
+        const candidate = isCatalogHost(parsed.host) ? { type: "catalog-generated", host: parsed.host, kind: context.kind } : this.#findExactNative(context, parsed.host, parsed.url.href);
+        if (candidate) decision = this.#planPlayerFallback(candidate);
       }
       if (context && decision && decision.action !== "block" && this.#decisionAllowed(decision, context, kind)) {
-        decision = this.#choose(
-          context,
-          playbackDemand,
-          "request",
-          null,
-          url,
-          decision,
-          requestBytes,
-          timingBasis2,
-          ranges
-        );
+        decision = this.#choose(context, playbackDemand, "request", null, url, decision, hints);
       }
       if (!decision || decision.action === "block" || !this.#decisionAllowed(decision, context, kind)) {
         if (context)
-          decision = this.#choose(
-            context,
-            playbackDemand,
-            "request",
-            null,
-            url,
-            void 0,
-            requestBytes,
-            timingBasis2,
-            ranges
-          );
+          decision = this.#choose(context, playbackDemand, "request", null, url, void 0, hints);
         else if (!this.settings.get().fixedHost && !this.#hardRestriction(parsed.host, kind)) {
-          decision = this.#pass("unattributed-original-no-preflight", parsed.host, kind ?? "video");
+          decision = this.#pass("unattributed-original-no-preflight", parsed.host);
         } else decision = this.#catalogOnly(playbackDemand, parsed.host, kind);
       }
       let applied = this.#materialize(url, decision, context);
       if (decision.action === "rewrite" && decision.candidate.type === "catalog-generated" && applied === null) {
         const restriction = this.#hardRestriction(parsed.host, kind);
-        decision = restriction ? this.#block(restriction, parsed.host) : this.#pass("catalog-host-not-replaceable", parsed.host, kind ?? "video");
+        decision = restriction ? this.#block(restriction, parsed.host) : this.#pass("catalog-host-not-replaceable", parsed.host);
         applied = restriction ? null : url;
       }
       const finalHost = applied === url ? parsed.host : applied ? parseMediaUrl(applied)?.host : null;
@@ -5898,7 +5796,7 @@
         match,
         outputRole
       );
-      return this.#mediaRangeResult(result, !!ranges.mediaRange, ranges.mpdRevision);
+      return this.#mediaRangeResult(result, !!hints.mediaRange, hints.mpdRevision);
     }
     #lockedCurrent(request) {
       const { representation, lockedEntry, targetHost, kind } = request;
@@ -5926,7 +5824,7 @@
         ) : current;
         const primary = entry?.role === "primary" && plan?.action === "pass" && plan.target.type === "selected-original" && plan.target.candidate.handle === entry.handle && plan.host === parsed.host && this.#decisionAllowed(plan, context, kind);
         if (entry && (primary || entry.role === "backup" && parsed.host !== originalHost)) {
-          const decision2 = primary ? plan : this.#pass("locked-backup", parsed.host, context.kind);
+          const decision2 = primary ? plan : this.#pass("locked-backup", parsed.host);
           this.#remember(decision2.id);
           return this.#mediaRangeResult(
             {
@@ -5944,11 +5842,11 @@
           );
         }
       }
-      const decision = hard ? this.#block(hard, originalHost) : this.#pass("host-locked", originalHost, kind ?? "video");
+      const decision = hard ? this.#block(hard, originalHost) : this.#pass("host-locked", originalHost);
       this.#remember(decision.id);
       return { decision, url: hard ? null : original, context, streamKey, sourceHost: originalHost };
     }
-    #applyCatalogOnly(url, parsed, kindHint, demand, requestBytes = null, timingBasis2, ranges = {}) {
+    #applyCatalogOnly(url, parsed, kindHint, demand, hints) {
       const match = this.vault.match(url), context = match.status === "matched" ? match.context : null;
       const root = context ? this.#catalogSource(context, url) : null;
       const sourceHost = parseMediaUrl(root ?? url)?.host ?? parsed.host;
@@ -5975,7 +5873,7 @@
       }
       const kind = context?.kind ?? kindHint;
       const playbackDemand = demand ?? this.#demandFor(context?.representation ?? null, kind ?? "video");
-      let decision = context ? this.#currentPlan(context.representation) : streamKey ? this.#streamPlans.get(streamKey) : null;
+      let decision = this.#requestPlan(context, streamKey);
       if (this.#reuseObservedAffinity(context, outputRole)) {
         decision = this.#choose(context, playbackDemand, "representation", null, url);
       }
@@ -5995,23 +5893,11 @@
           "request",
           null,
           url,
-          decision,
-          requestBytes,
-          timingBasis2,
-          ranges
+          decision ?? void 0,
+          hints
         );
       if (!allowed(decision)) {
-        decision = context ? this.#choose(
-          context,
-          playbackDemand,
-          "request",
-          null,
-          url,
-          void 0,
-          requestBytes,
-          timingBasis2,
-          ranges
-        ) : this.#catalogOnly(playbackDemand, parsed.host, kind, url);
+        decision = context ? this.#choose(context, playbackDemand, "request", null, url, void 0, hints) : this.#catalogOnly(playbackDemand, parsed.host, kind, url);
       }
       if (!decision || decision.action !== "rewrite" || !allowed(decision)) {
         if (context) this.#checkIsolation(context);
@@ -6024,7 +5910,7 @@
       this.#saveAppliedPlan(decision, context, streamKey);
       if (context) this.vault.registerAlias(context.representation, target);
       const result = appliedRoute(decision, target, context, streamKey, sourceHost, match, outputRole);
-      return this.#mediaRangeResult(result, !!ranges.mediaRange, ranges.mpdRevision);
+      return this.#mediaRangeResult(result, !!hints.mediaRange, hints.mpdRevision);
     }
     previewCatalogOutput(urls, kind) {
       const fixed = this.settings.get().fixedHost;
@@ -6047,8 +5933,7 @@
     }
     opaqueOutput(representation, original, originals, source) {
       const context = this.vault.identity(representation);
-      if (!context) return { primary: "", backups: [] };
-      if (this.isCatalogOnly()) return { primary: "", backups: [] };
+      if (!context || this.isCatalogOnly()) return { primary: "", backups: [] };
       const { primary, backups } = opaquePlayerOutput(
         this.#policyReader(),
         representation,
@@ -6059,8 +5944,7 @@
         const host = parseMediaUrl(primary).host;
         const decision = this.#pass(
           primary === original ? "opaque-original" : "opaque-original-backup",
-          host,
-          context.kind
+          host
         );
         this.#remember(decision.id);
         this.#emit({ type: "route-planned", at: this.clock.now(), decision });
@@ -6073,31 +5957,14 @@
       if (!context) return { primary: "", backups: [] };
       const policy = this.#policyReader();
       const allowed = /* @__PURE__ */ __name((url) => outputAllowed(policy, representation, context, url), "allowed");
-      if (this.isCatalogOnly()) {
-        const sourceUrl = this.#catalogSource(context, original);
-        const output2 = catalogPlayerOutput(
-          sourceUrl,
-          decision,
-          allowed,
-          (url, host) => this.#incompatible(url, host)
-        );
-        if (!output2 || !sourceUrl) return { primary: "", backups: [] };
-        const { primary: primary2, backups: backups2 } = output2;
-        this.vault.registerAlias(representation, primary2);
-        for (const backup of backups2) this.vault.registerAlias(representation, backup);
-        if (recordOutput)
-          this.vault.registerOutput(
-            representation,
-            sourceUrl,
-            primary2,
-            backups2,
-            decision.id,
-            source,
-            true
-          );
-        return { primary: primary2, backups: Object.freeze(backups2) };
-      }
-      const output = normalPlayerOutput(
+      const catalogOnly = this.isCatalogOnly();
+      const sourceUrl = catalogOnly ? this.#catalogSource(context, original) : original;
+      const output = catalogOnly ? catalogPlayerOutput(
+        sourceUrl,
+        decision,
+        allowed,
+        (url, host) => this.#incompatible(url, host)
+      ) : normalPlayerOutput(
         representation,
         original,
         decision,
@@ -6106,12 +5973,21 @@
         allowed,
         () => this.#materialize(original, decision, context)
       );
-      if (!output) return { primary: "", backups: [] };
+      if (!output || sourceUrl === null) return { primary: "", backups: [] };
       const { primary, backups } = output;
       this.vault.registerAlias(representation, primary);
       for (const url of backups) this.vault.registerAlias(representation, url);
       if (recordOutput)
-        this.vault.registerOutput(representation, original, primary, backups, decision.id, source);
+        this.vault.registerOutput(
+          representation,
+          sourceUrl,
+          primary,
+          backups,
+          decision.id,
+          source,
+          catalogOnly
+        );
+      if (catalogOnly) return { primary, backups: Object.freeze(backups) };
       return this.isBilibiliMedia(primary) ? { primary, backups: backups.filter((url) => this.isBilibiliMedia(url)) } : { primary: "", backups: [] };
     }
     proposeChallenge(representation, preferNative, excludedHosts = /* @__PURE__ */ new Set(), catalogCursor = 0, priority) {
@@ -6121,7 +5997,9 @@
       const rootKey = root ? mediaIdentity(root) : null;
       if (!context || !root || this.session.get().disabled || this.settings.get().disabled || this.settings.get().fixedHost || this.#hostLocked(rootKey))
         return null;
-      const native = this.isCatalogOnly() || priority?.allowNative === false ? [] : this.vault.candidates(representation, this.#unlockedNative.get(representation) ?? /* @__PURE__ */ new Set()).native.filter((candidate) => candidate.activelyExplorable);
+      const native = this.isCatalogOnly() || priority?.allowNative === false ? [] : this.#candidatesFor(representation).native.filter(
+        (candidate) => candidate.activelyExplorable
+      );
       const candidates = challengerCandidates(context.kind, native, preferNative, catalogCursor);
       const now = this.clock.now(), currentHost = this.session.get().affinity?.host;
       const avoided = this.#mediaRanges[context.kind].avoided(context, this.#circuitTick());
@@ -6142,9 +6020,10 @@
       }) : null;
       const selected = prioritized ?? legal.find((candidate) => {
         const attemptKey = `${context.representation}:${candidate.host}`;
-        if (now - (this.#challengeAttempts.get(attemptKey) ?? 0) < 6 * 60 * 6e4) return false;
+        if (now - (this.#challengeAttempts.get(attemptKey) ?? 0) < CHALLENGE_COOLDOWN_MS)
+          return false;
         const evidence = this.evidence.get(candidate.host, candidate.kind);
-        return !evidence || !evidence.updatedAt || now - evidence.updatedAt >= 6 * 60 * 60 * 1e3;
+        return !evidence || !evidence.updatedAt || now - evidence.updatedAt >= CHALLENGE_COOLDOWN_MS;
       });
       if (!selected) return null;
       if (!prioritized && context.kind === "video") {
@@ -6175,10 +6054,7 @@
       const { context, candidate } = proposal, state = this.session.get(), settings = this.settings.get(), root = this.isCatalogOnly() ? this.#catalogSource(context) : this.vault.rootUrl(context.representation);
       if (state.disabled || settings.disabled || settings.fixedHost || context.generation !== state.generation || context.epoch !== state.epoch || !this.vault.isCurrentIdentity(context) || proof.revision !== this.#policyRevision || !root || root !== proof.root || mediaIdentity(root) !== proposal.streamKey || this.#hostLocked(proposal.streamKey) || candidate.kind !== context.kind || candidate.host === state.affinity?.host || this.#mediaRanges[context.kind].avoided(context, this.#circuitTick())?.has(candidate.host) || this.#hardRestriction(candidate.host, candidate.kind) || this.vault.isInvalid(context.representation, candidate.host))
         return false;
-      const legal = candidate.type === "catalog-generated" ? !this.#incompatible(root, candidate.host) && replaceUrlHost(root, candidate.host) === proposal.url && parseMediaUrl(proposal.url)?.kind === "normal" : proof.allowNative && !this.isCatalogOnly() && this.vault.candidates(
-        context.representation,
-        this.#unlockedNative.get(context.representation) ?? /* @__PURE__ */ new Set()
-      ).native.some(
+      const legal = candidate.type === "catalog-generated" ? !this.#incompatible(root, candidate.host) && replaceUrlHost(root, candidate.host) === proposal.url && parseMediaUrl(proposal.url)?.kind === "normal" : proof.allowNative && !this.isCatalogOnly() && this.#candidatesFor(context.representation).native.some(
         (route) => route.handle === candidate.handle && route.host === candidate.host && route.activelyExplorable
       ) && this.vault.resolve(candidate.handle, context) === proposal.url;
       const priorityCurrent = this.#challengePriorityCurrent(proposal);
@@ -6198,20 +6074,12 @@
         if (!priorityClaimed || !this.#challengePriorityCurrent(proposal)) return null;
       } else {
         const row = this.evidence.get(candidate.host, candidate.kind);
-        if (now - (this.#challengeAttempts.get(`${context.representation}:${candidate.host}`) ?? 0) < 6 * 60 * 6e4 || row?.updatedAt && now - row.updatedAt < 6 * 60 * 6e4)
+        if (now - (this.#challengeAttempts.get(`${context.representation}:${candidate.host}`) ?? 0) < CHALLENGE_COOLDOWN_MS || row?.updatedAt && now - row.updatedAt < CHALLENGE_COOLDOWN_MS)
           return null;
       }
       if (!this.#challengeCurrent(proposal, proof)) return null;
       this.#challengeProposals.delete(proposal);
-      const decision = {
-        action: "rewrite",
-        id: this.#nextId(),
-        reason: "safe-challenger",
-        routeType: candidate.type,
-        host: candidate.host,
-        candidate,
-        ranking: Object.freeze([])
-      };
+      const decision = this.#rewrite("safe-challenger", candidate);
       const attemptKey = `${context.representation}:${candidate.host}`;
       this.#challengeAttempts.set(attemptKey, now);
       this.#remember(decision.id);
@@ -6255,7 +6123,7 @@
           at: this.clock.now(),
           source: "challenge",
           outcome,
-          throughputMbps: measurement?.speedEligible !== false && bytes >= 64 * 1024 && elapsedMs > 0 ? bytes * 8 / elapsedMs / 1e3 : null,
+          throughputMbps: measurement?.speedEligible !== false && bytes >= MIN_THROUGHPUT_BYTES && elapsedMs > 0 ? bytes * 8 / elapsedMs / 1e3 : null,
           ttfbMs,
           failureKind,
           ...sampleTiming(bytes, elapsedMs, ttfbMs) ?? {}
@@ -6266,7 +6134,7 @@
       if (saved.status === "unconfirmed") throw saved.error ?? Error("Evidence write unconfirmed");
       if (saved.status !== "committed" || !this.#sameNetwork(applied)) return false;
       const started = measurement?.startedTick;
-      if (context.kind === "video" && started != null && measurement?.timingBasis === "probe-reader" && measurement.speedEligible === true && bytes >= 64 * 1024 && Number.isSafeInteger(bytes) && elapsedMs > 0 && Number.isFinite(elapsedMs)) {
+      if (context.kind === "video" && started != null && measurement?.timingBasis === "probe-reader" && measurement.speedEligible === true && bytes >= MIN_THROUGHPUT_BYTES && Number.isSafeInteger(bytes) && elapsedMs > 0 && Number.isFinite(elapsedMs)) {
         const now = this.#circuitTick();
         if (now !== null && this.#acceptedVideo?.representation === context.representation && this.#acceptedVideo.authorityRevision === context.authorityRevision && !this.networkProtected("video") && valid())
           this.#slow.revalidate(applied.decision.host, started, now);
@@ -6353,7 +6221,7 @@
           }
         })
       ];
-      const native = this.vault.candidates(rep, policy.unlockedNative(rep)).native;
+      const native = this.#candidatesFor(rep).native;
       const permitted = pool.filter((c) => directProbeUrl(c.url, c.host)).filter(
         (c) => c.type !== "native-signed" || native.some(
           (n) => n.activelyExplorable && n.host === c.host && this.vault.resolve(n.handle, context) === c.url
@@ -6367,8 +6235,6 @@
         "request",
         null,
         source,
-        void 0,
-        null,
         void 0,
         { preview: true }
       );
@@ -6514,8 +6380,7 @@
           this.#latest.set(key, transportSnapshot(observation));
         }
         const result = classifyTransportResult(observation);
-        if (result.type === "ignore") return;
-        if (result.type === "request-rejected") return;
+        if (result.type === "ignore" || result.type === "request-rejected") return;
         const trial = seek?.trial;
         if (trial && (!trial.accepted || !trial.request || !seekTrialMatches(trial.request, observation) || result.type === "success" && !seekTrialDelivered(trial.request, observation)))
           return;
@@ -6538,27 +6403,23 @@
         const pending = connection.waiting(kind, terminalTick);
         if (result.type === "success" && expired()) return;
         if (result.type === "failure") {
-          if (networkFailure(sample.failureKind) && (!direct || expired() || sample.failureKind === "timeout" && observation.timingBasis === "xhr-terminal" && (kind === "video" && !observation.nativeXhrTimeout || sequence === void 0 || terminalTick === null)))
-            return;
-          if (observation.nativeXhrTimeout === true && observation.status === 0 && result.kind === "video" && result.sample.failureKind === "timeout" && result.host === observation.targetHost && terminalTick !== null && canReport())
-            this.#notePendingXhrTimeout(observation, receipt, result.host, terminalTick);
-          releaseFailure = this.#circuits.failure(result.host, result.kind);
-          if (networkFailure(sample.failureKind)) {
+          const network = networkFailure(sample.failureKind);
+          if (network && (!direct || expired())) return;
+          if (sample.failureKind === "timeout") {
+            const disposition = timeoutDisposition(observation, sequence, terminalTick);
+            if (disposition === "ignore") return;
+            if (disposition === "pending" && terminalTick !== null && canReport())
+              this.#notePendingXhrTimeout(observation, receipt, host, terminalTick);
+          }
+          releaseFailure = this.#circuits.failure(host, kind);
+          if (network) {
             if (!context || !canReport()) return;
             if (this.networkProtected(kind)) return;
             if (pending && pending.host === host) return;
             const demand = this.#demandFor(context.representation, kind);
-            if (!connection.online || this.settings.get().fixedHost || pending || this.#choose(
-              context,
-              demand,
-              "verified-failure",
-              host,
-              void 0,
-              void 0,
-              null,
-              void 0,
-              { preview: true }
-            ).action === "block") {
+            if (!connection.online || this.settings.get().fixedHost || pending || this.#choose(context, demand, "verified-failure", host, void 0, void 0, {
+              preview: true
+            }).action === "block") {
               if (controlsCurrent()) this.#protect(context);
               return;
             }
@@ -6587,24 +6448,24 @@
           }
           if (pending?.host === host) connection.discard(pending);
         }
-        const delivered = result.type === "success" && direct && observation.status >= 200 && observation.status < 300 && sequence !== void 0 && observation.responseUrlMatchesRequest !== false && observation.speedEligible !== false && observation.bytes > 0 && observation.elapsedMs > 0;
-        const qualifies = delivered && circuitCreditEligible(observation, sample);
+        const delivered = result.type === "success" && direct ? deliverySequence(observation, sequence) : void 0;
+        const qualifies = delivered !== void 0 && circuitCreditEligible(observation, sample);
         const outage = connection.current(kind);
         if (outage && result.type === "success" && (sequence === void 0 || sequence <= outage.through))
           return;
-        if (delivered && pending && host === pending.host && sequence > pending.through)
+        if (delivered !== void 0 && pending && host === pending.host && delivered > pending.through)
           connection.discard(pending);
         const deliveredTrial = seek && qualifies && sample.ttfbMs !== null && trialCurrent() ? seek : null;
         if (mpdTrial && !deliveredTrial) return;
         const saved = await this.evidence.commit(
-          result.host,
-          result.kind,
-          result.sample,
+          host,
+          kind,
+          sample,
           receipt,
           () => valid() && catalogObserved() && (!mpdTrial || !!seek && !!trial?.request && this.#trialCurrent(seek, trial.request, true)) && (result.type === "failure" || !expired() && (!outage || connection.current(kind) === outage && controlsCurrent()))
         );
         confirmed = saved.status === "committed";
-        this.#circuits.persisted(result.host, result.kind, confirmed);
+        this.#circuits.persisted(host, kind, confirmed);
         if (saved.status === "unconfirmed") throw saved.error ?? Error("Evidence write unconfirmed");
         if (deliveredTrial && confirmed && valid() && !expired() && !outage && catalogObserved() && (!mpdTrial || this.#capacityEvidence(host, kind)?.samples.some(
           (entry) => entry.requestId === sample.requestId && entry.at === sample.at && entry.source === "transport" && entry.outcome === "success"
@@ -6615,14 +6476,14 @@
             this.#confirmObservedTransport(observation, representation);
           return;
         }
-        if (delivered && context && controlsCurrent() && !expired()) {
-          if (outage && connection.current(kind) === outage && sequence > outage.through && confirmed) {
+        if (delivered !== void 0 && context && controlsCurrent() && !expired()) {
+          if (outage && connection.current(kind) === outage && delivered > outage.through && confirmed) {
             connection.restore(context, this.#ownership.dispatchSequence);
           }
           if (qualifies && confirmed && !this.networkProtected(kind)) {
             connection.capacityConfirmed(kind);
             if (!outage) this.#recordSlowTransfer(observation, sample, terminalTick);
-            if (pending && pending.host !== host && sequence > pending.through && connection.waiting(kind, this.#circuitTick()) === pending) {
+            if (pending && pending.host !== host && delivered > pending.through && connection.waiting(kind, this.#circuitTick()) === pending) {
               const committed = await this.evidence.commit(
                 pending.host,
                 kind,
@@ -6636,18 +6497,18 @@
             }
           }
         }
-        if (result.type === "success" && confirmed && !outage && !this.networkProtected(kind) && circuitCreditEligible(observation, result.sample))
+        if (result.type === "success" && confirmed && !outage && !this.networkProtected(kind) && circuitCreditEligible(observation, sample))
           credit = {
-            host: result.host,
-            kind: result.kind,
+            host,
+            kind,
             valid: /* @__PURE__ */ __name(() => controlsCurrent() && catalogObserved(), "valid")
           };
-        if (result.type === "success" && result.kind === "video" && observation.representation && controlsCurrent()) {
+        if (result.type === "success" && kind === "video" && observation.representation && controlsCurrent()) {
           const identity = this.vault.identity(observation.representation);
           if (identity)
             this.#lastVideoEvidence = {
-              host: result.host,
-              requestId: result.sample.requestId,
+              host,
+              requestId: sample.requestId,
               identity,
               source: "current-transport"
             };
@@ -6991,8 +6852,7 @@
     #selectionPool(context, overrides, sourceUrl) {
       const { disabledCatalogHosts, defaultUnavailableHosts } = catalogRestrictions(overrides);
       const restriction = this.restrictions.snapshot(context.kind);
-      const unlocked = this.#unlockedNative.get(context.representation) ?? /* @__PURE__ */ new Set();
-      const routes = this.vault.candidates(context.representation, unlocked);
+      const routes = this.#candidatesFor(context.representation);
       const root = this.isCatalogOnly() ? this.#catalogSource(context, sourceUrl) ?? "" : sourceUrl ?? this.vault.rootUrl(context.representation) ?? "";
       if (this.isCatalogOnly() && !root) return null;
       const candidates = selectionCandidates(context, root, routes, this.#policyReader());
@@ -7008,7 +6868,13 @@
         }
       };
     }
-    #choose(context, demand, boundary, failedHost, sourceUrl, reuse, requestBytes = null, timingBasis2, { preview = false, mediaRange = null, mpdRevision } = {}) {
+    #choose(context, demand, boundary, failedHost, sourceUrl, reuse, {
+      requestBytes = null,
+      timingBasis: timingBasis2,
+      preview = false,
+      mediaRange = null,
+      mpdRevision
+    } = {}) {
       const settings = this.settings.get();
       const pool = this.#selectionPool(context, settings.catalogOverrides, sourceUrl);
       if (!pool) return this.#block("catalog-unreplaceable", null);
@@ -7137,6 +7003,9 @@
         }
       }
       if (preview || decision === reuse) return decision;
+      return this.#recordPlan(decision);
+    }
+    #recordPlan(decision) {
       this.session.noteDecision(decision.id);
       this.#remember(decision.id);
       this.#emit({ type: "route-planned", at: this.clock.now(), decision });
@@ -7419,7 +7288,7 @@
       if (decision.action === "block") {
         if (this.isCatalogOnly()) return this.#block("catalog-unavailable", originalHost);
         const forbidden = this.#hardRestriction(originalHost, knownKind);
-        return forbidden ? this.#block(forbidden, originalHost) : this.#pass("catalog-unavailable", originalHost, demand.kind);
+        return forbidden ? this.#block(forbidden, originalHost) : this.#pass("catalog-unavailable", originalHost);
       }
       return decision;
     }
@@ -7432,7 +7301,18 @@
         (choice, identity, kind) => this.#decisionAllowed(choice, identity, kind)
       );
     }
-    #pass(reason, host, _kind) {
+    #rewrite(reason, candidate) {
+      return {
+        action: "rewrite",
+        id: this.#nextId(),
+        reason,
+        routeType: candidate.type,
+        host: candidate.host,
+        candidate,
+        ranking: EMPTY_RANKING
+      };
+    }
+    #pass(reason, host) {
       return {
         action: "pass",
         target: { type: "request" },
@@ -7440,7 +7320,7 @@
         reason: reason.slice(0, 64),
         routeType: "root-original",
         host,
-        ranking: Object.freeze([])
+        ranking: EMPTY_RANKING
       };
     }
     #block(reason, host) {
@@ -7450,7 +7330,7 @@
         reason,
         routeType: "root-original",
         host,
-        ranking: Object.freeze([])
+        ranking: EMPTY_RANKING
       };
     }
     #restrictionSnapshot(kind) {
@@ -7482,7 +7362,7 @@
         hardRestriction: /* @__PURE__ */ __name((host, kind) => this.#hardRestriction(host, kind), "hardRestriction"),
         catalogSource: /* @__PURE__ */ __name((context, requested) => this.#catalogSource(context, requested), "catalogSource"),
         incompatible: /* @__PURE__ */ __name((url, host) => this.#incompatible(url, host), "incompatible"),
-        unlockedNative: /* @__PURE__ */ __name((representation) => this.#unlockedNative.get(representation) ?? /* @__PURE__ */ new Set(), "unlockedNative")
+        nativeCandidates: /* @__PURE__ */ __name((rep) => this.#candidatesFor(rep).native, "nativeCandidates")
       };
     }
     #currentPlan(representation) {
@@ -7505,15 +7385,7 @@
       return this.#plans.get(representation);
     }
     #planPlayerFallback(candidate) {
-      const decision = {
-        action: "rewrite",
-        id: this.#nextId(),
-        reason: "player-fallback",
-        routeType: candidate.type,
-        host: candidate.host,
-        candidate,
-        ranking: []
-      };
+      const decision = this.#rewrite("player-fallback", candidate);
       this.session.noteDecision(decision.id);
       this.#emit({ type: "route-planned", at: this.clock.now(), decision });
       return decision;
@@ -7582,7 +7454,7 @@
   // src-v2/application/measurement/startup-evaluation.ts
   var STARTUP_CACHED_REACHABILITY_BYTES = 16 * 1024;
   function probeResultUsable(candidate, result) {
-    return result.directRange && Number.isSafeInteger(result.bytes) && Number.isFinite(result.elapsedMs) && (candidate.cachedSafeMbps !== null || result.elapsedMs > 0 && result.speedEligible !== false) && result.payloadValid !== false && (candidate.cachedSafeMbps !== null ? result.bytes >= STARTUP_CACHED_REACHABILITY_BYTES : result.bytes >= 64 * 1024);
+    return result.directRange && Number.isSafeInteger(result.bytes) && Number.isFinite(result.elapsedMs) && (candidate.cachedSafeMbps !== null || result.elapsedMs > 0 && result.speedEligible !== false) && result.payloadValid !== false && (candidate.cachedSafeMbps !== null ? result.bytes >= STARTUP_CACHED_REACHABILITY_BYTES : result.bytes >= MIN_THROUGHPUT_BYTES);
   }
   __name(probeResultUsable, "probeResultUsable");
   function evaluatedProbeResult(candidate, result, rangeValid, metrics) {
@@ -7601,14 +7473,14 @@
   __name(evaluatedProbeResult, "evaluatedProbeResult");
   function rankStartupResults(rows, qualified, budget, now) {
     const ordered = orderCapacityRows(rows, budget, now).map((row) => row.result);
-    const compare = /* @__PURE__ */ __name((a, b) => ordered.indexOf(a) - ordered.indexOf(b), "compare");
-    const ranked = [...qualified].sort(compare);
-    const fastestValid = rows.map((row) => row.result).sort(compare)[0]?.candidate ?? null;
-    return { ranked, fastestValid, compare };
+    const adequate = ordered.find((result) => qualified.includes(result));
+    const winner = (adequate ?? ordered[0])?.candidate ?? null;
+    const grade = adequate ? "adequate" : winner ? "insufficient" : null;
+    return { ordered, winner, grade };
   }
   __name(rankStartupResults, "rankStartupResults");
   function classifyProbeOutcome(applied, result) {
-    const ok = result.directRange && result.payloadValid !== false && result.bytes >= 64 * 1024;
+    const ok = result.directRange && result.payloadValid !== false && result.bytes >= MIN_THROUGHPUT_BYTES;
     const failure = applied.decision.routeType === "native-signed" && [403, 451, 959].includes(result.status ?? 0) ? "native-invalid" : result.reason === "timeout" ? "timeout" : result.reason === "network" ? "network" : null;
     return { ok, failure };
   }
@@ -7971,7 +7843,11 @@
         options.requestBytes ?? null,
         "probe-reader"
       ) : null;
-      const { ranked, fastestValid, compare } = rankStartupResults(
+      const {
+        ordered,
+        winner: measured,
+        grade
+      } = rankStartupResults(
         valid.map((result2) => ({
           result: result2,
           candidateOrder: options.candidates.indexOf(result2.candidate),
@@ -7985,25 +7861,23 @@
         budget,
         this.now()
       );
-      const winner = ranked[0]?.candidate ?? fastestValid ?? this.routes.startupFallback(
+      const winner = measured ?? this.routes.startupFallback(
         url,
         new Set(options.candidates.map((candidate) => candidate.host))
       );
-      const result = ranked.length ? "adequate" : valid.length ? "insufficient" : winner ? "unverified" : "none";
+      const result = grade ?? (winner ? "unverified" : "none");
       if (!current()) return;
-      const decision = winner ? this.routes.commitStartupChoice(
+      const decision = this.routes.commitStartupChoice(
         url,
         winner,
-        valid.length ? "startup-preflight" : "startup-inconclusive"
-      ) : this.routes.commitStartupChoice(url, null, "startup-exhausted");
+        !winner ? "startup-exhausted" : valid.length ? "startup-preflight" : "startup-inconclusive"
+      );
       if (!current()) return;
       if (result === "none" && options.candidates[0] && (releaseReason === "deadline" || results.some((r) => r.reason === "network" || r.reason === "timeout"))) {
         this.routes.startupDisconnected?.(options.candidates[0].context);
         if (this.#startupLease !== lease || marker !== this.#marker || this.#disposed) return;
       }
-      this.#startupQualifiedHosts = Object.freeze(
-        [...valid].sort(compare).map((result2) => result2.candidate.host)
-      );
+      this.#startupQualifiedHosts = Object.freeze(ordered.map((row) => row.candidate.host));
       this.#startupState = Object.freeze({
         state: decision ? "complete" : "skipped",
         result,
@@ -8493,6 +8367,10 @@
     return video.readyState === 0 && video.width === 0 && video.height === 0 && video.coreInitialized === false && video.manifestHasVideo;
   }
   __name(isDeadVideoCore, "isDeadVideoCore");
+  function stallFallbackDelay(longSeek) {
+    return longSeek === false ? 6e3 : 15e3;
+  }
+  __name(stallFallbackDelay, "stallFallbackDelay");
   function stallReloadDelay(longSeek) {
     return longSeek ? 3e4 : 12e3;
   }
@@ -8511,6 +8389,17 @@
     return restorePositionMatches(reading, anchor, now);
   }
   __name(positionMatches, "positionMatches");
+  function recordPositionBaseline(step, reading, now) {
+    if (reading.positionSec === null || reading.rate === null || reading.paused === null) return false;
+    step.positionBaseline = {
+      positionSec: reading.positionSec,
+      at: now(),
+      rate: reading.rate,
+      paused: reading.paused
+    };
+    return true;
+  }
+  __name(recordPositionBaseline, "recordPositionBaseline");
   function advanceRestoreCommands(plan, player, {
     ready,
     restorePosition,
@@ -8527,14 +8416,8 @@
       if (!plan.step.attempt) {
         if (plan.step.phase === "rate" && plan.step.positionAttempt) {
           const beforeRate = player.readRestore(plan.step.positionAttempt);
-          if (!beforeRate.owned || !positionMatches(beforeRate, now, plan) || !ready() || beforeRate.positionSec === null || beforeRate.rate === null || beforeRate.paused === null)
+          if (!beforeRate.owned || !positionMatches(beforeRate, now, plan) || !ready() || !recordPositionBaseline(plan.step, beforeRate, now))
             return;
-          plan.step.positionBaseline = {
-            positionSec: beforeRate.positionSec,
-            at: now(),
-            rate: beforeRate.rate,
-            paused: beforeRate.paused
-          };
         }
         plan.step.issuedAt = now();
         plan.step.attempt = player.performRestore(
@@ -8573,25 +8456,13 @@
       }
       plan.result = "verified";
       if (plan.step.phase === "position") {
-        if (reading.positionSec === null || reading.rate === null || reading.paused === null) return;
-        plan.step.positionBaseline = {
-          positionSec: reading.positionSec,
-          at: now(),
-          rate: reading.rate,
-          paused: reading.paused
-        };
+        if (!recordPositionBaseline(plan.step, reading, now)) return;
         if (!advanceRestore(plan, { ...plan.step, phase: "rate", attempt: null })) return;
         continue;
       }
       if (plan.step.positionAttempt && !positionMatches(player.readRestore(plan.step.positionAttempt), now, plan))
         return;
-      if (reading.positionSec === null || reading.rate === null || reading.paused === null) return;
-      plan.step.positionBaseline = {
-        positionSec: reading.positionSec,
-        at: now(),
-        rate: reading.rate,
-        paused: reading.paused
-      };
+      if (!recordPositionBaseline(plan.step, reading, now)) return;
       return plan.step.attempt;
     }
   }
@@ -8626,8 +8497,8 @@
     static {
       __name(this, "RecoveryController");
     }
-    #kick = null;
-    #routeRevision = 0;
+    #wake = null;
+    #offerRevision = 0;
     #seekRoute = null;
     #pauseAt = 0;
     #hadHealthy = false;
@@ -8650,21 +8521,15 @@
       source: null,
       reloadCount: 0
     });
-    cancelSeekWake() {
-      const pending = this.#kick;
-      this.#kick = null;
-      pending?.cancel?.();
-    }
+    // A reset, connection change or recovery invalidates both independent operations.
     cancelSeekKick() {
       this.cancelSeekWake();
-      this.#cancelRoute();
+      this.#cancelSeekRoute();
     }
-    #cancelRoute() {
-      this.#routeRevision++;
-      if (this.#seekRoute) {
-        this.#seekRoute = null;
-        this.seek?.onSeekRoute?.(null);
-      }
+    cancelSeekWake() {
+      const pending = this.#wake;
+      this.#wake = null;
+      pending?.cancel?.();
     }
     // SeekKick (v1.5.1) starts on native seeking, independently of a drag or route offer.
     onSeeking(wake) {
@@ -8672,23 +8537,31 @@
       const seek = this.seek;
       if (!seek) return;
       const owner = {};
-      this.#kick = owner;
+      this.#wake = owner;
       try {
         const noSegment = seek.captureSegmentWindow();
-        if (!noSegment || this.#kick !== owner) return;
-        const permit = /* @__PURE__ */ __name(() => this.#kick === owner && noSegment() && this.#kick === owner, "permit");
+        if (!noSegment || this.#wake !== owner) return;
+        const permit = /* @__PURE__ */ __name(() => this.#wake === owner && noSegment() && this.#wake === owner, "permit");
         owner.cancel = seek.scheduler.timeout(() => {
           try {
             if (permit()) wake(permit);
           } catch {
           } finally {
-            if (this.#kick === owner) this.#kick = null;
+            if (this.#wake === owner) this.#wake = null;
           }
         }, 100);
-        if (this.#kick !== owner) owner.cancel();
+        if (this.#wake !== owner) owner.cancel();
       } catch {
       } finally {
-        if (this.#kick === owner && !owner.cancel) this.#kick = null;
+        if (this.#wake === owner && !owner.cancel) this.#wake = null;
+      }
+    }
+    // A drag may qualify before the wake or outlive it. No timer owns the offer.
+    #cancelSeekRoute() {
+      this.#offerRevision++;
+      if (this.#seekRoute) {
+        this.#seekRoute = null;
+        this.seek?.onSeekRoute?.(null);
       }
     }
     captureSeekStart() {
@@ -8705,17 +8578,17 @@
       }
     }
     offerSeekRoute(intent) {
-      this.#cancelRoute();
+      this.#cancelSeekRoute();
       const seek = this.seek;
       if (!intent || !seek?.onSeekRoute || this.#token) return;
-      const revision2 = this.#routeRevision;
+      const revision2 = this.#offerRevision;
       try {
         const { at, route } = intent.window;
         const eligible = this.captureEligibility();
         const allowed = /* @__PURE__ */ __name(() => !this.#token && this.isActive() && !this.networkProtected() && eligible() && !this.#token, "allowed");
         if (!allowed() || !route() || !intent.current() || !allowed() || !route()) return;
         const now = seek.monotonicNow();
-        if (now === null || !Number.isFinite(now) || now < at || now - at >= 100 || this.#routeRevision !== revision2)
+        if (now === null || !Number.isFinite(now) || now < at || now - at >= 100 || this.#offerRevision !== revision2)
           return;
         const valid = /* @__PURE__ */ __name(() => this.#seekRoute === offer && allowed() && route() && this.#seekRoute === offer, "valid");
         const check = /* @__PURE__ */ __name((read) => () => {
@@ -9406,10 +9279,41 @@
       return () => this.#listeners.delete(listener);
     }
     tick() {
-      const playbackOwner = this.session.get(), playbackRequest = this.routes.latestRequested("video");
-      const sampledTick = readMonotonic(this.monotonicNow), playbackRevision = this.player.playbackRevision?.() ?? 0;
-      const video = this.player.snapshot(), controls = this.player.controls(), now = this.now(), disabled = this.settings.get().disabled;
-      const visible = this.isVisible();
+      const reading = {
+        session: this.session.get(),
+        request: this.routes.latestRequested("video"),
+        sampledTick: readMonotonic(this.monotonicNow),
+        playbackRevision: this.player.playbackRevision?.() ?? 0,
+        video: this.player.snapshot(),
+        controls: this.player.controls(),
+        now: this.now(),
+        disabled: this.settings.get().disabled,
+        visible: this.isVisible()
+      };
+      const observation = this.#sampleProgress(reading);
+      const { active, ownedReload } = this.#advanceStall(reading, observation);
+      const firstMediaAt = this.routes.firstMediaAt("video");
+      const watchdog = this.#observeWatchdog(reading, observation, ownedReload);
+      const { video, controls, now, disabled, visible } = reading;
+      if (!this.#stall && !observation.waitForNetwork && !this.routes.networkRestored?.("video") && !this.#failedStall && !this.recovery.isRecovering() && !controls.dragging && !disabled && visible && watchdog === "recovering" && this.#observation === "stalled" && (this.#startupObservedProgress || !firstMediaAt) && now - this.#lastRecoveryAt >= 3e4) {
+        const state = this.session.get(), rep = state.representation;
+        if (rep) {
+          this.routes.recover(
+            rep,
+            this.#demand(video),
+            "watchdog",
+            state.affinity?.host ?? null,
+            this.routes.latestRequested("video")?.expectedBytes ?? null
+          );
+          this.#lastRecoveryAt = now;
+        }
+      }
+      const startupAge = this.#observeStartup(reading, firstMediaAt, observation.waitForNetwork);
+      this.#notifyPlayback(reading, observation.sampleActive);
+      this.#publishSnapshot(reading, active, watchdog, startupAge);
+    }
+    #sampleProgress(reading) {
+      const { video, controls, disabled, visible, session, request, sampledTick } = reading;
       this.routes.observePlaybackRate(video.available ? video.playbackRate : 0);
       if (!this.#manifestReady || this.#manifestTick++ % 5 === 0)
         this.#manifestReady = this.player.syncManifest();
@@ -9421,9 +9325,9 @@
         seeking: video.seeking,
         active: !disabled && visible && video.available && !video.paused && !video.ended && !video.mediaError && !controls.dragging,
         playbackRevision: this.player.playbackRevision?.() ?? 0,
-        generation: playbackOwner.generation,
-        epoch: playbackOwner.epoch,
-        representation: playbackRequest?.representation ?? playbackOwner.representation
+        generation: session.generation,
+        epoch: session.epoch,
+        representation: request?.representation ?? session.representation
       };
       const previouslyStalled = this.#observation === "stalled";
       const sampled = samplePlaybackProgress(this.#progress, sample);
@@ -9442,39 +9346,10 @@
       const protectedVideo = this.routes.networkProtected?.("video") === true;
       const waitForNetwork = protectedVideo || this.#awaitingConnection && !progress;
       this.#awaitingConnection = protectedVideo;
-      const { active, ownedReload } = this.#advanceStall(
-        video,
-        controls,
-        now,
-        disabled,
-        visible,
-        progress,
-        waitForNetwork
-      );
-      const firstMediaAt = this.routes.firstMediaAt("video");
-      const watchdog = this.#observeWatchdog(video, controls, now, progress, advanced, ownedReload);
-      if (!this.#stall && !waitForNetwork && !this.routes.networkRestored?.("video") && !this.#failedStall && !this.recovery.isRecovering() && !controls.dragging && !disabled && visible && watchdog === "recovering" && this.#observation === "stalled" && (this.#startupObservedProgress || !firstMediaAt) && now - this.#lastRecoveryAt >= 3e4) {
-        const state = this.session.get(), rep = state.representation;
-        if (rep) {
-          this.routes.recover(
-            rep,
-            this.#demand(video),
-            "watchdog",
-            state.affinity?.host ?? null,
-            this.routes.latestRequested("video")?.expectedBytes ?? null
-          );
-          this.#lastRecoveryAt = now;
-        }
-      }
-      const startupAge = this.#observeStartup(
-        video,
-        controls,
-        now,
-        disabled,
-        visible,
-        firstMediaAt,
-        waitForNetwork
-      );
+      return { sampleActive: sample.active, progress, advanced, waitForNetwork };
+    }
+    #notifyPlayback(reading, sampleActive) {
+      const { video, controls, disabled, visible, playbackRevision, sampledTick } = reading;
       const demand = this.#demand(video);
       this.measurement.tick({
         generationActive: true,
@@ -9489,9 +9364,9 @@
         recovering: this.recovery.isRecovering(),
         disabled,
         playbackCurrent: /* @__PURE__ */ __name((minimumBufferSec) => {
-          if (!sample.active) return false;
+          if (!sampleActive) return false;
           const current = this.player.snapshot(), owner = this.player.controls(), session = this.session.get();
-          return current.available && !current.paused && !current.ended && !current.mediaError && (minimumBufferSec === void 0 || !current.seeking && current.playableBufferSec >= minimumBufferSec && current.playbackRate === video.playbackRate) && !owner.dragging && owner.mediaId === controls.mediaId && owner.userRevision === controls.userRevision && owner.seekRevision === controls.seekRevision && owner.coreId === controls.coreId && session.epoch === playbackOwner.epoch && session.generation === playbackOwner.generation && session.representation === playbackOwner.representation && (this.player.playbackRevision?.() ?? 0) === playbackRevision;
+          return current.available && !current.paused && !current.ended && !current.mediaError && (minimumBufferSec === void 0 || !current.seeking && current.playableBufferSec >= minimumBufferSec && current.playbackRate === video.playbackRate) && !owner.dragging && owner.mediaId === controls.mediaId && owner.userRevision === controls.userRevision && owner.seekRevision === controls.seekRevision && owner.coreId === controls.coreId && session.epoch === reading.session.epoch && session.generation === reading.session.generation && session.representation === reading.session.representation && (this.player.playbackRevision?.() ?? 0) === playbackRevision;
         }, "playbackCurrent")
       });
       const retrySettings = this.settings.get();
@@ -9513,24 +9388,8 @@
           controls,
           demand
         });
-      const routingPlayback = sampledTick !== null && playbackRevision === (this.player.playbackRevision?.() ?? 0) && Number.isFinite(video.playbackRate) && video.playbackRate > 0 && !disabled && visible && video.available && !video.paused && !video.seeking && !video.ended && !video.mediaError && !controls.dragging && playbackRequest && playbackOwner === this.session.get() && playbackOwner.representation === playbackRequest.representation ? {
-        generation: playbackRequest.generation,
-        epoch: playbackRequest.epoch,
-        representation: playbackRequest.representation,
-        routePolicyRevision: playbackRequest.routePolicyRevision,
-        ...playbackRequest.authorityRevision !== void 0 ? { authorityRevision: playbackRequest.authorityRevision } : {},
-        ...playbackRequest.selectionRevision !== void 0 ? { selectionRevision: playbackRequest.selectionRevision } : {},
-        sampledAt: now,
-        sampledTick,
-        playbackRate: video.playbackRate,
-        bufferAheadSec: video.bufferAheadSec,
-        stablePlayback: active && watchdog === "healthy" && !this.recovery.isRecovering() && stableProgress(this.#progress.ticks, this.#progress.elapsedMs, 10),
-        playbackRevision,
-        playableBufferSec: video.playableBufferSec
-      } : null;
-      this.#publishSnapshot(video, controls, active, watchdog, startupAge, routingPlayback);
     }
-    #advanceStall(video, controls, now, disabled, visible, progress, waitForNetwork) {
+    #advanceStall({ video, controls, now, disabled, visible }, { progress, waitForNetwork }) {
       if (this.#stall?.action === "armed" && (waitForNetwork || this.#observation === "stalled" && this.#stall.progress.phase !== "stalled") && this.#stall.reloadCount === this.recovery.snapshot().reloadCount) {
         this.recovery.cancelStall(this.#stall.id);
         this.#stall.action = "waiting";
@@ -9572,45 +9431,30 @@
       }
       return { active, ownedReload };
     }
-    #observeWatchdog(video, controls, now, progress, advanced, ownedReload) {
-      const fallbackAfter = this.#stall?.longSeek === false ? 6e3 : 15e3;
-      let watchdog = "healthy";
-      if (!video.available) {
-        watchdog = "no-video";
-        this.#stallTicks = 0;
-      } else if (controls.dragging) {
+    #observeWatchdog({ video, controls, now }, { progress, advanced }, ownedReload) {
+      const fallbackAfter = stallFallbackDelay(this.#stall?.longSeek);
+      let watchdog;
+      if (!video.available) watchdog = "no-video";
+      else if (controls.dragging) watchdog = "seek-grace";
+      else if (progress) watchdog = "healthy";
+      else if (ownedReload) watchdog = "recovering";
+      else if (video.paused || video.ended) watchdog = "paused";
+      else if (this.#observation !== "stalled") return "observing";
+      else if (video.seeking && (!this.#stall || now - this.#stall.startedAt < fallbackAfter))
         watchdog = "seek-grace";
-        this.#stallTicks = 0;
-      } else if (progress) {
-        watchdog = "healthy";
-        this.#stallTicks = 0;
-      } else if (ownedReload) {
-        watchdog = "recovering";
-        this.#stallTicks = 0;
-      } else if (video.paused || video.ended) {
-        watchdog = "paused";
-        this.#stallTicks = 0;
-      } else if (this.#observation !== "stalled") {
-        watchdog = "observing";
-      } else if (video.seeking && (!this.#stall || now - this.#stall.startedAt < fallbackAfter)) {
-        watchdog = "seek-grace";
-        this.#stallTicks = 0;
-      } else if (this.#stall && now - this.#stall.startedAt >= fallbackAfter) {
-        watchdog = "recovering";
+      else if (this.#stall && now - this.#stall.startedAt >= fallbackAfter) {
         this.#stallTicks = Math.floor((now - this.#stall.startedAt) / 1e3);
-      } else if (video.bufferedToEnd) {
-        watchdog = "buffered-to-end";
-        this.#stallTicks = 0;
-      } else if (advanced || video.playableBufferSec >= 2 || video.readyState >= 3) {
-        watchdog = "healthy";
-        this.#stallTicks = 0;
-      } else {
+        return "recovering";
+      } else if (video.bufferedToEnd) watchdog = "buffered-to-end";
+      else if (advanced || video.playableBufferSec >= 2 || video.readyState >= 3) watchdog = "healthy";
+      else {
         this.#stallTicks++;
-        watchdog = this.#stallTicks >= 6 ? "recovering" : "low-buffer";
+        return this.#stallTicks >= 6 ? "recovering" : "low-buffer";
       }
+      this.#stallTicks = 0;
       return watchdog;
     }
-    #observeStartup(video, controls, now, disabled, visible, firstMediaAt, waitForNetwork) {
+    #observeStartup({ video, controls, now, disabled, visible }, firstMediaAt, waitForNetwork) {
       const startupAge = firstMediaAt ? Math.max(0, now - firstMediaAt) : 0;
       if (!waitForNetwork && !controls.dragging && !disabled && visible && firstMediaAt && startupAge >= 15e3 && this.#observation === "stalled" && this.#startupRescue.phase !== "committed" && !this.#startupObservedProgress && video.available && !video.paused && !video.seeking && !video.ended && !video.mediaError && video.playableBufferSec < 1 && !this.recovery.isRecovering()) {
         const requested = this.routes.latestRequested("video");
@@ -9650,7 +9494,23 @@
       }
       return startupAge;
     }
-    #publishSnapshot(video, controls, active, watchdog, startupAge, routingPlayback) {
+    #publishSnapshot(reading, active, watchdog, startupAge) {
+      const { video, controls, session, request, sampledTick, playbackRevision } = reading;
+      const routingPlayback = sampledTick !== null && playbackRevision === (this.player.playbackRevision?.() ?? 0) && Number.isFinite(video.playbackRate) && video.playbackRate > 0 && !reading.disabled && reading.visible && video.available && !video.paused && !video.seeking && !video.ended && !video.mediaError && !controls.dragging && request && session === this.session.get() && session.representation === request.representation ? {
+        generation: request.generation,
+        epoch: request.epoch,
+        representation: request.representation,
+        routePolicyRevision: request.routePolicyRevision,
+        ...request.authorityRevision !== void 0 ? { authorityRevision: request.authorityRevision } : {},
+        ...request.selectionRevision !== void 0 ? { selectionRevision: request.selectionRevision } : {},
+        sampledAt: reading.now,
+        sampledTick,
+        playbackRate: video.playbackRate,
+        bufferAheadSec: video.bufferAheadSec,
+        stablePlayback: active && watchdog === "healthy" && !this.recovery.isRecovering() && stableProgress(this.#progress.ticks, this.#progress.elapsedMs, 10),
+        playbackRevision,
+        playableBufferSec: video.playableBufferSec
+      } : null;
       this.#controls = controls;
       if (!active) {
         this.#progress = { ...this.#progress, ticks: 0, elapsedMs: 0 };
@@ -9669,7 +9529,6 @@
           phase: this.#stall.progress.phase,
           action: this.#stall.action,
           startedAt: this.#stall.startedAt,
-          fallbackAt: this.#stall.startedAt + (this.#stall.longSeek ? 15e3 : 6e3),
           reloadAt: this.#stall.startedAt + stallReloadDelay(this.#stall.longSeek),
           fallbackAvailable: this.#stall.fallback === "available"
         }) : null,
@@ -9731,7 +9590,7 @@
         stall.targetSec = video.currentTime;
       }
       if (video.seeking) stall.targetSec = video.currentTime;
-      const fallbackAfter = stall.longSeek ? 15e3 : 6e3;
+      const fallbackAfter = stallFallbackDelay(stall.longSeek);
       if (!canConfirm || this.routes.networkProtected?.("video") || now - stall.startedAt < fallbackAfter && !joinRouteIntent || stall.action === "spent" || stall.action === "armed")
         return;
       if (!requested?.representation || requested.generation !== state.generation || requested.epoch !== state.epoch || !this.routes.recoveryEligible(requested)) {
@@ -9828,7 +9687,7 @@
         throw error;
       }
     }
-    acceptPageAssignment(payload, _serial) {
+    acceptPageAssignment(payload) {
       if (!this.#active) return false;
       this.#pending = {
         payload,
@@ -9919,6 +9778,35 @@
     if ("backupUrl" in item) item.backupUrl = [...backups];
     if ("backup_url" in item || !("backupUrl" in item)) item.backup_url = [...backups];
   }, "rewriteItem");
+  function normalizeItem(item, index, branch, sourceLimit, segment) {
+    const primary = segment ? segment.primary : baseUrl(item);
+    const frameRate = declaredFrameRate(item.frame_rate ?? item.frameRate);
+    const id2 = segment ? finite(item.quality) : String(item.id ?? index);
+    const codec = segment ? segment.format : codecName(item);
+    const height = finite(item.height);
+    return {
+      token: item,
+      key: segment ? `${branch}:${codec}:${id2}:${index}` : `${branch ? branch + ":" : ""}${id2}:${codec}:${height}`,
+      height,
+      codec,
+      bandwidth: finite(item.bandwidth),
+      ...frameRate !== void 0 ? { frameRate } : {},
+      primary,
+      urls: [
+        primary,
+        ...backupUrls(segment ? segment.backups : item.backupUrl || item.backup_url, sourceLimit)
+      ],
+      ...segment ? { progressive: true } : {}
+    };
+  }
+  __name(normalizeItem, "normalizeItem");
+  function segmentFormat(primary, declared) {
+    const extension = parseMediaUrl(primary)?.url.pathname.match(/\.(mp4|flv)$/i)?.[1]?.toLowerCase();
+    const fallback = declared.startsWith("mp4") ? "mp4" : declared.startsWith("flv") ? "flv" : null;
+    if (declared && !fallback) return null;
+    return extension === "mp4" || extension === "flv" ? extension : fallback;
+  }
+  __name(segmentFormat, "segmentFormat");
   var PlayurlAdapter = class {
     constructor(controller) {
       this.controller = controller;
@@ -9965,30 +9853,7 @@
       const addFormat = /* @__PURE__ */ __name((format) => {
         if (!formats.includes(format)) formats.push(format);
       }, "addFormat");
-      const normalize = /* @__PURE__ */ __name((item, index, branch, segment) => {
-        const primary = segment ? segment.primary : baseUrl(item);
-        const frameRate = declaredFrameRate(item.frame_rate ?? item.frameRate);
-        const id2 = segment ? finite(item.quality) : String(item.id ?? index);
-        const codec = segment ? segment.format : codecName(item);
-        const height = finite(item.height);
-        return {
-          token: item,
-          key: segment ? `${branch}:${codec}:${id2}:${index}` : `${branch ? branch + ":" : ""}${id2}:${codec}:${height}`,
-          height,
-          codec,
-          bandwidth: finite(item.bandwidth),
-          ...frameRate !== void 0 ? { frameRate } : {},
-          primary,
-          urls: [
-            primary,
-            ...backupUrls(
-              segment ? segment.backups : item.backupUrl || item.backup_url,
-              source === "trusted-api" ? TRUSTED_SOURCE_SCAN : PROVISIONAL_SOURCE_SCAN
-            )
-          ],
-          ...segment ? { progressive: true } : {}
-        };
-      }, "normalize");
+      const sourceLimit = source === "trusted-api" ? TRUSTED_SOURCE_SCAN : PROVISIONAL_SOURCE_SCAN;
       const inventory = [];
       let videoLength = 0, audioLength = 0;
       const queue = /* @__PURE__ */ __name((value, kind, branch, container, progressive = false) => {
@@ -10063,7 +9928,7 @@
               continue;
             }
             if (!group.progressive) {
-              output.push(normalize(item, index, group.branch));
+              output.push(normalizeItem(item, index, group.branch, sourceLimit));
               continue;
             }
             const primary = text(item.url);
@@ -10073,16 +9938,19 @@
               continue;
             }
             declared ??= text(group.container.format).toLowerCase();
-            const extension = parseMediaUrl(primary)?.url.pathname.match(/\.(mp4|flv)$/i)?.[1]?.toLowerCase();
-            const format = extension === "mp4" || extension === "flv" ? extension : declared.startsWith("mp4") ? "mp4" : declared.startsWith("flv") ? "flv" : null;
-            if (!format || declared && !declared.startsWith("mp4") && !declared.startsWith("flv")) {
+            const format = segmentFormat(primary, declared);
+            if (!format) {
               failure = "unsupported-format";
               continue;
             }
             addFormat(format);
             segmentCount++;
             quality ??= finite(group.container.quality);
-            entry = normalize(item, index, `${group.branch}:${quality}`, { primary, format, backups });
+            entry = normalizeItem(item, index, `${group.branch}:${quality}`, sourceLimit, {
+              primary,
+              format,
+              backups
+            });
           } catch {
             return result("malformed-payload");
           }
@@ -10101,19 +9969,14 @@
         context
       );
       if (!outputs) return result(this.controller.active() ? "no-legal-route" : "inactive");
-      if (this.controller.catalogOnly() && outputs.some((output) => !output.primary)) {
-        if (!segmentCount) {
-          for (const output of outputs)
-            if (isRecord(output.token)) rewriteItem(output.token, output.primary, output.backups);
-        }
-        return result("no-legal-route");
-      }
-      if (segmentCount && outputs.some(
+      const blocked = this.controller.catalogOnly() && outputs.some((output) => !output.primary);
+      if (segmentCount && (blocked || outputs.some(
         (output) => !output.primary && video.some((item) => item.progressive && item.token === output.token)
-      ))
+      )))
         return result("no-legal-route");
       for (const output of outputs)
         if (isRecord(output.token)) rewriteItem(output.token, output.primary, output.backups);
+      if (blocked) return result("no-legal-route");
       if (source === "trusted-api") this.controller.acceptResponse(context);
       return result(null);
     }
@@ -10152,6 +10015,18 @@
       for (const stop of this.#stops.splice(0).reverse()) stop();
     }
   };
+  function bindKeyboardDispatch(event, environment, seekType, handle) {
+    const finish = /* @__PURE__ */ __name((observed) => {
+      if (observed === event) handle("bubble");
+    }, "finish");
+    window.addEventListener(seekType ?? event.type, finish);
+    const cancel = environment.scheduler.timeout(() => handle("expired"), 0);
+    return () => {
+      cancel();
+      window.removeEventListener(seekType ?? event.type, finish);
+    };
+  }
+  __name(bindKeyboardDispatch, "bindKeyboardDispatch");
   function isControlKeyboard(event) {
     return event instanceof KeyboardEvent && event.isTrusted && !event.isComposing && event.keyCode !== 229 && !event.ctrlKey && !event.metaKey && !event.altKey;
   }
@@ -10198,6 +10073,24 @@
       }
     };
   }, "observeMethod");
+  function observeSdkPlay(target, stopped, listener) {
+    const original = target?.play;
+    if (!target || typeof original !== "function") return;
+    const wrapped = /* @__PURE__ */ __name(function(...args) {
+      let active = false;
+      try {
+        active = unsafeWindow.navigator.userActivation?.isActive === true;
+      } catch {
+      }
+      if (!stopped() && active) listener();
+      return Reflect.apply(original, this, args);
+    }, "wrapped");
+    try {
+      return observeMethod(target, "play", original, wrapped);
+    } catch {
+    }
+  }
+  __name(observeSdkPlay, "observeSdkPlay");
 
   // src-v2/adapters/player/player-reload.ts
   var PlayerReloadOwnership = class {
@@ -10670,11 +10563,14 @@
       const goal = this.#seek.goal;
       return !!goal && goal.proof === capture.proof && goal.position === capture.positionSec && this.#goalCurrent(goal) && (initializationRevision === void 0 || goal.initialization?.revision === initializationRevision);
     }
+    #samePlayer(video, player, lifecycle) {
+      return video === this.sources.video() && player === this.sources.player() && lifecycle === this.sources.lifecycleKey();
+    }
     #goalCurrent(goal) {
       const video = this.sources.video(), player = this.sources.player(), lifecycle = this.sources.lifecycleKey(), core = safeCall(player, "__core");
       const reload = this.#reload.owner();
       if (reload) this.#reload.validate(video, player, core, reload);
-      return this.#seek.goal === goal && goal.video === video && goal.player === player && goal.lifecycle === lifecycle && goal.userRevision === this.#userRevision && this.environment.isActuallyVisible() && (core === goal.core || !!reload && this.#reload.owner() === reload && (core === null || core === void 0 || core === reload.replacement)) && video === this.sources.video() && player === this.sources.player() && lifecycle === this.sources.lifecycleKey() && this.#seek.goal === goal && goal.userRevision === this.#userRevision;
+      return this.#seek.goal === goal && goal.video === video && goal.player === player && goal.lifecycle === lifecycle && goal.userRevision === this.#userRevision && this.environment.isActuallyVisible() && (core === goal.core || !!reload && this.#reload.owner() === reload && (core === null || core === void 0 || core === reload.replacement)) && this.#samePlayer(video, player, lifecycle) && this.#seek.goal === goal && goal.userRevision === this.#userRevision;
     }
     #setGoal(video, position) {
       if (!Number.isFinite(position)) return;
@@ -10683,7 +10579,7 @@
       if (old && old.position === position && old.video === video && old.userRevision === this.#userRevision && this.#goalCurrent(old))
         return;
       const player = this.sources.player(), lifecycle = this.sources.lifecycleKey(), core = safeCall(player, "__core");
-      if (video !== this.sources.video() || player !== this.sources.player() || lifecycle !== this.sources.lifecycleKey() || revision2 !== this.#userRevision || controlRevision !== this.#controlRevision)
+      if (!this.#samePlayer(video, player, lifecycle) || revision2 !== this.#userRevision || controlRevision !== this.#controlRevision)
         return;
       this.#seek.goal = {
         proof: Object.freeze({}),
@@ -10803,7 +10699,7 @@
         if (pointerId === null) return;
         const routeCore = this.environment.captureSeekStart && progressPointerId(event, region, true) === pointerId ? safeCall(player, "__core") : null;
         const position = video.currentTime;
-        const current = video === this.sources.video() && player === this.sources.player() && lifecycle === this.sources.lifecycleKey() && this.environment.isActuallyVisible();
+        const current = this.#samePlayer(video, player, lifecycle) && this.environment.isActuallyVisible();
         if (!current || video !== this.#controlVideo || player !== this.#seekOwner || revision2 !== this.#seek.pointerRevision)
           return;
         this.#seek.drag = {
@@ -11029,24 +10925,18 @@
       };
       if (lifecycle !== candidate.lifecycle || revision2 !== this.#keyboardRevision) return;
       this.#seek.keyboard = candidate;
-      const type = event.type;
-      const finish = /* @__PURE__ */ __name((observed) => {
-        if (observed === event && this.#seek.keyboard === candidate) this.#confirmKeyboardSeek();
-      }, "finish");
-      window.addEventListener(type, finish);
-      const cancel = this.environment.scheduler.timeout(() => {
-        if (this.#seek.keyboard === candidate) this.#clearKeyboardSeek();
-      }, 0);
-      candidate.stop = () => {
-        cancel();
-        window.removeEventListener(type, finish);
-      };
+      candidate.stop = bindKeyboardDispatch(event, this.environment, event.type, (phase) => {
+        if (this.#seek.keyboard !== candidate) return;
+        if (phase === "bubble") this.#confirmKeyboardSeek();
+        else this.#clearKeyboardSeek();
+      });
     }
     #confirmKeyboardSeek() {
       const candidate = this.#seek.keyboard;
       if (!candidate) return;
+      const currentPlayer = /* @__PURE__ */ __name(() => candidate.video === this.#controlVideo && candidate.player === this.#seekOwner && this.#samePlayer(candidate.video, candidate.player, candidate.lifecycle) && this.environment.isActuallyVisible(), "currentPlayer");
       try {
-        if (candidate.event.eventPhase === Event.NONE || candidate.revision !== this.#keyboardRevision || candidate.video !== this.#controlVideo || candidate.player !== this.#seekOwner || candidate.video !== this.sources.video() || candidate.player !== this.sources.player() || candidate.lifecycle !== this.sources.lifecycleKey() || !this.environment.isActuallyVisible()) {
+        if (candidate.event.eventPhase === Event.NONE || candidate.revision !== this.#keyboardRevision || !currentPlayer()) {
           if (this.#seek.keyboard === candidate) this.#clearKeyboardSeek();
           return;
         }
@@ -11054,7 +10944,7 @@
         const core = safeCall(candidate.player, "__core");
         const actualSeek = seeking || readyState === 0 && core === candidate.core && !this.#reload.inCall;
         if (this.#seek.keyboard !== candidate || candidate.revision !== this.#keyboardRevision) return;
-        if (candidate.event.eventPhase === Event.NONE || candidate.video !== this.#controlVideo || candidate.player !== this.#seekOwner || candidate.video !== this.sources.video() || candidate.player !== this.sources.player() || candidate.lifecycle !== this.sources.lifecycleKey() || !this.environment.isActuallyVisible()) {
+        if (candidate.event.eventPhase === Event.NONE || !currentPlayer()) {
           if (this.#seek.keyboard === candidate) this.#clearKeyboardSeek();
           return;
         }
@@ -11090,18 +10980,11 @@
       if (revision2 !== this.#keyboardRevision || video !== this.#controlVideo || player !== this.#seekOwner)
         return;
       this.#keyboardPlayback = candidate;
-      const finish = /* @__PURE__ */ __name((observed) => {
-        if (observed === event && this.#keyboardPlayback === candidate)
-          this.#confirmKeyboardPlayback();
-      }, "finish");
-      window.addEventListener(event.type, finish);
-      const cancel = this.environment.scheduler.timeout(() => {
-        if (this.#keyboardPlayback === candidate) this.#clearKeyboardPlayback();
-      }, 0);
-      candidate.stop = () => {
-        cancel();
-        window.removeEventListener(event.type, finish);
-      };
+      candidate.stop = bindKeyboardDispatch(event, this.environment, void 0, (phase) => {
+        if (this.#keyboardPlayback !== candidate) return;
+        if (phase === "bubble") this.#confirmKeyboardPlayback();
+        else this.#clearKeyboardPlayback();
+      });
     }
     #confirmKeyboardPlayback() {
       const candidate = this.#keyboardPlayback;
@@ -11146,7 +11029,7 @@
     #validateDrag() {
       const drag = this.#seek.drag;
       if (!drag) return;
-      if (drag.video !== this.#controlVideo || drag.player !== this.#seekOwner || !this.environment.isActuallyVisible() || drag.video.isConnected === false || drag.video !== this.sources.video() || drag.player !== this.sources.player() || drag.lifecycle !== this.sources.lifecycleKey()) {
+      if (drag.video !== this.#controlVideo || drag.player !== this.#seekOwner || !this.environment.isActuallyVisible() || drag.video.isConnected === false || !this.#samePlayer(drag.video, drag.player, drag.lifecycle)) {
         if (this.#seek.drag === drag) {
           this.#seek.drag = null;
           this.#seek.pointerRevision++;
@@ -11170,51 +11053,40 @@
       this.#seek.pending = null;
     }
     observePlayIntent(listener) {
-      const target = this.sources.player(), original = target?.play;
+      const target = this.sources.player();
       let stopped = false;
-      const stops = [];
-      if (target && typeof original === "function") {
-        const wrapped = /* @__PURE__ */ __name(function(...args) {
-          let active = false;
-          try {
-            active = unsafeWindow.navigator.userActivation?.isActive === true;
-          } catch {
-          }
-          if (!stopped && active) listener();
-          return Reflect.apply(original, this, args);
-        }, "wrapped");
-        try {
-          stops.push(observeMethod(target, "play", original, wrapped));
-        } catch {
-        }
-      }
+      const isStopped = /* @__PURE__ */ __name(() => stopped, "isStopped");
+      const stopSdk = observeSdkPlay(target, isStopped, listener);
+      const stopButton = this.#observePlayButton(target, isStopped, listener);
+      return () => {
+        if (stopped) return;
+        stopped = true;
+        stopButton?.();
+        stopSdk?.();
+      };
+    }
+    #observePlayButton(target, stopped, listener) {
       try {
         const video = this.sources.video(), lifecycle = this.sources.lifecycleKey();
         const region = video?.closest(".bpx-player-container, .bilibili-player") ?? video?.parentElement;
         const controlRevision = this.#controlRevision;
-        if (video && target && region) {
-          const ownerDocument = document;
-          const click = /* @__PURE__ */ __name((event) => {
-            if (stopped || !event.isTrusted || !(event.target instanceof Element)) return;
-            const userRevision = this.#userRevision;
-            const button = event.target.closest(".bpx-player-ctrl-play");
-            if (!button || !region.contains(button) || !this.environment.isActuallyVisible() || video !== this.sources.video() || target !== this.sources.player() || lifecycle !== this.sources.lifecycleKey() || !video.paused || video.ended || video.error)
-              return;
-            if (stopped || controlRevision !== this.#controlRevision || userRevision !== this.#userRevision || video !== this.sources.video() || target !== this.sources.player() || lifecycle !== this.sources.lifecycleKey() || !this.environment.isActuallyVisible() || lifecycle !== this.sources.lifecycleKey() || stopped || controlRevision !== this.#controlRevision || userRevision !== this.#userRevision)
-              return;
-            listener();
-          }, "click");
-          ownerDocument.addEventListener("click", click, { capture: true });
-          stops.push(() => ownerDocument.removeEventListener("click", click, { capture: true }));
-        }
+        if (!video || !target || !region) return;
+        const ownerDocument = document;
+        const click = /* @__PURE__ */ __name((event) => {
+          if (stopped() || !event.isTrusted || !(event.target instanceof Element)) return;
+          const userRevision = this.#userRevision;
+          const current = /* @__PURE__ */ __name(() => !stopped() && controlRevision === this.#controlRevision && userRevision === this.#userRevision, "current");
+          const button = event.target.closest(".bpx-player-ctrl-play");
+          if (!button || !region.contains(button) || !this.environment.isActuallyVisible() || !this.#samePlayer(video, target, lifecycle) || !video.paused || video.ended || video.error)
+            return;
+          if (!current() || !this.#samePlayer(video, target, lifecycle) || !this.environment.isActuallyVisible() || lifecycle !== this.sources.lifecycleKey() || !current())
+            return;
+          listener();
+        }, "click");
+        ownerDocument.addEventListener("click", click, { capture: true });
+        return () => ownerDocument.removeEventListener("click", click, { capture: true });
       } catch {
       }
-      return () => {
-        if (!stopped) {
-          stopped = true;
-          for (const stop of stops.reverse()) stop();
-        }
-      };
     }
     reload() {
       const prepared = this.prepareReload();
@@ -11230,7 +11102,7 @@
       return () => {
         try {
           if (!canCommit() || !revisionsMatch()) return false;
-          const same = video === this.sources.video() && player === this.sources.player() && lifecycle === this.sources.lifecycleKey() && core === safeCall(player, "__core") && this.environment.isActuallyVisible();
+          const same = this.#samePlayer(video, player, lifecycle) && core === safeCall(player, "__core") && this.environment.isActuallyVisible();
           return same && canCommit() && revisionsMatch();
         } catch {
           return false;
@@ -11765,7 +11637,6 @@
       __name(this, "PagePlayinfoAdapter");
     }
     #restore = null;
-    #serial = 0;
     #current = void 0;
     install() {
       if (this.#restore) return;
@@ -11881,7 +11752,7 @@
     }
     #adopt(payload) {
       this.#current = payload;
-      return this.onAssignment(payload, ++this.#serial) !== false;
+      return this.onAssignment(payload) !== false;
     }
   };
 
@@ -12275,6 +12146,89 @@
     return rebuildResponse(response, text3);
   }
   __name(rewritePlayurlBody, "rewritePlayurlBody");
+  function observeMediaResponse(self, response, sourceRequest, originalUrl, request, applied, mediaRange, startedTick) {
+    const responseAt = self.now();
+    const responseTick = self.tick();
+    const segment = mediaRangeResponse(self.routes, request, mediaRange);
+    const checkRange = /* @__PURE__ */ __name((delivered = 0) => {
+      if (!segment || segment.reported) return;
+      try {
+        const status = response.status;
+        if (status !== 200 && status !== 206) return;
+        if (response.redirected || !applied.url || !sameUrl(response.url, applied.url)) return;
+        const length = response.headers.get("Content-Length");
+        const interval = status === 206 ? response.headers.get("Content-Range") : null;
+        segment.read(status, length, interval, delivered);
+      } catch {
+      }
+    }, "checkRange");
+    const nativeBody = response.body;
+    checkRange();
+    const bodylessTarget = nativeBody ? null : applied.url;
+    let bytes = 0, settled = false;
+    const settle = /* @__PURE__ */ __name((outcome, failure) => {
+      if (settled) return;
+      const measurement = self.freezeMeasurement(startedTick, responseTick, "fetch-consumer");
+      settled = true;
+      if (nativeBody && outcome === "success") checkRange(bytes);
+      self.observeInBackground(
+        self.observeFetch(
+          request,
+          applied,
+          bodylessTarget ?? applied.url ?? originalUrl,
+          response,
+          request.startedAt,
+          responseAt,
+          bytes,
+          outcome,
+          failure,
+          measurement,
+          segment?.issue(response.status)
+        )
+      );
+    }, "settle");
+    const complete = /* @__PURE__ */ __name(() => settle(
+      response.ok ? "success" : "failure",
+      responseFailure(applied.decision.routeType, response.status)
+    ), "complete");
+    if (!nativeBody) {
+      complete();
+      return response;
+    }
+    const reader = nativeBody.getReader();
+    const failBody = /* @__PURE__ */ __name((controller, error) => {
+      if (settled) return;
+      if (sourceRequest.signal.aborted) settle("abort");
+      else settle("failure", "body");
+      controller.error(error);
+    }, "failBody");
+    const body = new ReadableStream({
+      start(controller) {
+        self.observeInBackground(reader.closed.catch((error) => failBody(controller, error)));
+      },
+      async pull(controller) {
+        try {
+          const result = await reader.read();
+          if (settled) return;
+          if (result.done) {
+            complete();
+            controller.close();
+            return;
+          }
+          bytes += result.value.byteLength;
+          controller.enqueue(result.value);
+        } catch (error) {
+          failBody(controller, error);
+        }
+      },
+      async cancel(reason) {
+        settle("abort");
+        await reader.cancel(reason);
+      }
+    });
+    return rebuildResponse(response, body);
+  }
+  __name(observeMediaResponse, "observeMediaResponse");
   var FetchHookAdapter = class {
     constructor(context) {
       this.context = context;
@@ -12446,98 +12400,16 @@
           );
           throw error;
         }
-        const responseAt = self.now();
-        const responseTick = self.tick();
-        const segment = mediaRangeResponse(self.routes, request, mediaRange);
-        const checkRange = /* @__PURE__ */ __name((delivered = 0) => {
-          if (!segment || segment.reported) return;
-          try {
-            const status = response.status;
-            if (status !== 200 && status !== 206) return;
-            if (response.redirected || !applied.url || !sameUrl(response.url, applied.url)) return;
-            const length = response.headers.get("Content-Length");
-            const interval = status === 206 ? response.headers.get("Content-Range") : null;
-            segment.read(status, length, interval, delivered);
-          } catch {
-          }
-        }, "checkRange");
-        const nativeBody = response.body;
-        checkRange();
-        if (!nativeBody) {
-          self.observeInBackground(
-            self.observeFetch(
-              request,
-              applied,
-              applied.url,
-              response,
-              startedAt,
-              responseAt,
-              0,
-              response.ok ? "success" : "failure",
-              responseFailure(applied.decision.routeType, response.status),
-              self.freezeMeasurement(startedTick, responseTick, "fetch-consumer"),
-              segment?.issue(response.status)
-            )
-          );
-          return response;
-        }
-        const reader = nativeBody.getReader();
-        let bytes = 0, settled = false;
-        const settle = /* @__PURE__ */ __name((outcome, failure) => {
-          if (settled) return;
-          const measurement = self.freezeMeasurement(startedTick, responseTick, "fetch-consumer");
-          settled = true;
-          if (outcome === "success") checkRange(bytes);
-          self.observeInBackground(
-            self.observeFetch(
-              request,
-              applied,
-              applied.url ?? originalUrl,
-              response,
-              startedAt,
-              responseAt,
-              bytes,
-              outcome,
-              failure,
-              measurement,
-              segment?.issue(response.status)
-            )
-          );
-        }, "settle");
-        const failBody = /* @__PURE__ */ __name((controller, error) => {
-          if (settled) return;
-          if (sourceRequest.signal.aborted) settle("abort");
-          else settle("failure", "body");
-          controller.error(error);
-        }, "failBody");
-        const body = new ReadableStream({
-          start(controller) {
-            self.observeInBackground(reader.closed.catch((error) => failBody(controller, error)));
-          },
-          async pull(controller) {
-            try {
-              const result = await reader.read();
-              if (settled) return;
-              if (result.done) {
-                settle(
-                  response.ok ? "success" : "failure",
-                  responseFailure(applied.decision.routeType, response.status)
-                );
-                controller.close();
-                return;
-              }
-              bytes += result.value.byteLength;
-              controller.enqueue(result.value);
-            } catch (error) {
-              failBody(controller, error);
-            }
-          },
-          async cancel(reason2) {
-            settle("abort");
-            await reader.cancel(reason2);
-          }
-        });
-        return rebuildResponse(response, body);
+        return observeMediaResponse(
+          self,
+          response,
+          sourceRequest,
+          originalUrl,
+          request,
+          applied,
+          mediaRange,
+          startedTick
+        );
       }, "wrapped");
       try {
         unsafeWindow.fetch = wrapped;
@@ -12701,8 +12573,9 @@
     }
   }
   __name(resetXhrTransform, "resetXhrTransform");
-  function createXhrCompletion(xhr, meta, self, retry, current, accepted, responseUrlGetter, mediaRange, readers) {
+  function observeXhrCompletion(xhr, meta, self, retry, current, accepted, mediaRange, events) {
     let nativeBytes = 0;
+    const readers = events.range;
     const segment = mediaRangeResponse(self.routes, meta.request, mediaRange);
     const native = segment ? readers : null;
     const readStatus = /* @__PURE__ */ __name(() => native ? native.status.call(xhr) : xhr.status, "readStatus");
@@ -12710,9 +12583,9 @@
       if (!segment || segment.reported || !readers || !event.isTrusted || event.target !== xhr || meta.phase !== "sent" || meta.settled || !current() || !accepted())
         return;
       try {
-        const terminal = event.type === "load";
+        const terminal2 = event.type === "load";
         const state = readers.readyState.call(xhr);
-        if (terminal ? state !== 4 : state !== 2 && state !== 3) return;
+        if (terminal2 ? state !== 4 : state !== 2 && state !== 3) return;
         const status = readers.status.call(xhr);
         if (status !== 200 && status !== 206) return;
         const url = readers.responseUrl.call(xhr);
@@ -12720,7 +12593,7 @@
         const length = readers.responseHeader.call(xhr, "Content-Length");
         const interval = status === 206 ? readers.responseHeader.call(xhr, "Content-Range") : null;
         if (!current() || meta.settled) return;
-        const delivered = terminal && nativeBytes === meta.bytes ? nativeBytes : 0;
+        const delivered = terminal2 && nativeBytes === meta.bytes ? nativeBytes : 0;
         segment.read(status, length, interval, delivered);
         if (segment.reported && segment.issue(status)) meta.rangeInvalid = true;
       } catch {
@@ -12730,7 +12603,7 @@
     let timeoutHeadersMatch;
     const timeoutSourceMatches = /* @__PURE__ */ __name(() => {
       try {
-        const url = responseUrlGetter?.call(xhr);
+        const url = events.responseUrl?.call(xhr);
         return url === "" || typeof url === "string" && new URL(url).hostname === timeoutTarget;
       } catch {
         return false;
@@ -12843,62 +12716,76 @@
         })
       );
     }, "settle");
-    return { noteHeaders, noteRangeHeaders, progress, settle, readStatus };
+    const load = /* @__PURE__ */ __name((event) => {
+      const status = readStatus();
+      settle(
+        status >= 200 && status < 400 ? "success" : "failure",
+        responseFailure(meta.applied?.decision.routeType, status),
+        false,
+        event
+      );
+    }, "load");
+    const terminal = /* @__PURE__ */ __name((failure) => (event) => {
+      if (!event.isTrusted || events.readyState.call(xhr) === 4)
+        settle(failure ? "failure" : "abort", failure, failure === "timeout", event);
+    }, "terminal");
+    const error = terminal("network"), timeout = terminal("timeout"), abort = terminal();
+    const listeners = /* @__PURE__ */ __name((register) => {
+      const change = register ? events.add : events.remove;
+      change.call(xhr, "readystatechange", noteHeaders);
+      if (meta.request) change.call(xhr, "progress", progress);
+      change.call(xhr, "load", load);
+      change.call(xhr, "error", error);
+      if (register) {
+        meta.onTimeout = timeout;
+        if (mediaRange && (meta.request?.mediaRangeEligible || meta.request?.mpdRange?.temporary))
+          meta.onRangeHeaders = noteRangeHeaders;
+      }
+      change.call(xhr, "timeout", timeout, true);
+      change.call(xhr, "abort", abort);
+    }, "listeners");
+    listeners(true);
+    meta.cleanup = () => {
+      delete meta.onTimeout;
+      delete meta.onRangeHeaders;
+      retry.cleanup(xhr, meta);
+      listeners(false);
+    };
+    return settle;
   }
-  __name(createXhrCompletion, "createXhrCompletion");
+  __name(observeXhrCompletion, "observeXhrCompletion");
 
   // src-v2/adapters/transport/xhr-response.ts
-  function transformXhrText(context, state, raw, strict, status) {
+  function transformXhrResponse(context, state, xhr, strict, raw, format) {
     if (state.requestContext.auxiliary && !strict) return raw;
-    if (state.transformedText === null) {
+    const text3 = format !== "json" && typeof raw === "string";
+    if (text3 ? state.transformedText === null : state.transformedJson === void 0) {
       try {
-        const payload = JSON.parse(raw), result = context.playurl.transform(
-          payload,
-          "trusted-api",
-          state.responseKey,
-          state.requestContext
-        );
-        context.notePlayurl("xhr", status(), result, state.apiEndpoint ?? "playurl");
-        state.transformedText = strict && !result.accepted ? blockedPlayurlText() : JSON.stringify(payload);
-      } catch {
-        context.notePlayurl(
-          "xhr",
-          status(),
-          rejectedPlayurl("malformed-payload"),
-          state.apiEndpoint ?? "playurl"
-        );
-        state.transformedText = strict ? blockedPlayurlText() : raw;
-      }
-    }
-    return state.transformedText;
-  }
-  __name(transformXhrText, "transformXhrText");
-  function transformXhrJson(context, state, raw, strict, status) {
-    if (state.requestContext.auxiliary && !strict) return raw;
-    if (state.transformedJson === void 0) {
-      try {
-        const payload = state.requestContext.auxiliary ? structuredClone(raw) : raw;
+        const payload = text3 ? JSON.parse(raw) : state.requestContext.auxiliary ? structuredClone(raw) : raw;
         const result = context.playurl.transform(
           payload,
           "trusted-api",
           state.responseKey,
           state.requestContext
         );
-        context.notePlayurl("xhr", status(), result, state.apiEndpoint ?? "playurl");
-        state.transformedJson = strict && !result.accepted ? blockedPlayurl() : payload;
+        context.notePlayurl("xhr", xhr.status, result, state.apiEndpoint ?? "playurl");
+        const blocked = strict && !result.accepted;
+        if (text3) state.transformedText = blocked ? blockedPlayurlText() : JSON.stringify(payload);
+        else state.transformedJson = blocked ? blockedPlayurl() : payload;
       } catch {
         context.notePlayurl(
           "xhr",
-          status(),
+          xhr.status,
           rejectedPlayurl("malformed-payload"),
           state.apiEndpoint ?? "playurl"
         );
-        state.transformedJson = strict ? blockedPlayurl() : raw;
+        if (text3) state.transformedText = strict ? blockedPlayurlText() : raw;
+        else state.transformedJson = strict ? blockedPlayurl() : raw;
       }
     }
-    return state.transformedJson;
+    return text3 ? state.transformedText : state.transformedJson;
   }
-  __name(transformXhrJson, "transformXhrJson");
+  __name(transformXhrResponse, "transformXhrResponse");
 
   // src-v2/adapters/transport/xhr-early-retry.ts
   var XhrEarlyRetry = class {
@@ -13298,6 +13185,13 @@
         responseHeader: nativeHeader,
         loaded: typeof ProgressEvent === "function" ? Object.getOwnPropertyDescriptor(ProgressEvent.prototype, "loaded")?.get : void 0
       } : null;
+      const events = {
+        add: originalAdd,
+        remove: originalRemove,
+        readyState: nativeReadyState,
+        responseUrl: responseUrlGetter,
+        range: rangeReaders
+      };
       const withRelay = /* @__PURE__ */ new WeakSet();
       const relayLifetime = new AbortController();
       const bodyValue = createXhrBodyConverter();
@@ -13515,54 +13409,16 @@
             );
             self.routes.requestStarted(meta.request);
           }
-          const { noteHeaders, noteRangeHeaders, progress, settle, readStatus } = createXhrCompletion(
+          const settle = observeXhrCompletion(
             this,
             meta,
             self,
             retry,
             () => xhrMeta.get(this) === meta,
             () => nativeAccepted,
-            responseUrlGetter,
             mediaRange,
-            rangeReaders
+            events
           );
-          const load = /* @__PURE__ */ __name((event) => {
-            const status = readStatus();
-            settle(
-              status >= 200 && status < 400 ? "success" : "failure",
-              responseFailure(meta.applied?.decision.routeType, status),
-              false,
-              event
-            );
-          }, "load");
-          const terminalCurrent = /* @__PURE__ */ __name((event) => !event.isTrusted || nativeReadyState.call(this) === 4, "terminalCurrent");
-          const error = /* @__PURE__ */ __name((event) => {
-            if (terminalCurrent(event)) settle("failure", "network", false, event);
-          }, "error"), timeout = /* @__PURE__ */ __name((event) => {
-            if (terminalCurrent(event)) settle("failure", "timeout", true, event);
-          }, "timeout"), abort2 = /* @__PURE__ */ __name((event) => {
-            if (terminalCurrent(event)) settle("abort", void 0, false, event);
-          }, "abort");
-          originalAdd.call(this, "readystatechange", noteHeaders);
-          if (meta.request) originalAdd.call(this, "progress", progress);
-          originalAdd.call(this, "load", load);
-          originalAdd.call(this, "error", error);
-          meta.onTimeout = timeout;
-          if (mediaRange && (meta.request?.mediaRangeEligible || meta.request?.mpdRange?.temporary))
-            meta.onRangeHeaders = noteRangeHeaders;
-          originalAdd.call(this, "timeout", timeout, true);
-          originalAdd.call(this, "abort", abort2);
-          meta.cleanup = () => {
-            delete meta.onTimeout;
-            delete meta.onRangeHeaders;
-            retry.cleanup(this, meta);
-            originalRemove.call(this, "readystatechange", noteHeaders);
-            if (meta.request) originalRemove.call(this, "progress", progress);
-            originalRemove.call(this, "load", load);
-            originalRemove.call(this, "error", error);
-            originalRemove.call(this, "timeout", timeout, true);
-            originalRemove.call(this, "abort", abort2);
-          };
           if (meta.request) meta.startedTick = self.tick();
           const currentTarget = !meta.request || !meta.applied || self.fixedDispatchCurrent(meta.request, meta.applied);
           if (!waiting(this, meta)) {
@@ -13583,7 +13439,7 @@
             meta.requestContext = self.apiDispatch(meta.originalUrl, meta.requestContext);
           try {
             Reflect.apply(originalSend, this, [body ?? null]);
-          } catch (error2) {
+          } catch (error) {
             if (!meta.settled && xhrMeta.get(this) === meta) {
               meta.cleanup();
               if (meta.applied && meta.request)
@@ -13604,7 +13460,7 @@
                   )
                 );
             }
-            throw error2;
+            throw error;
           }
           nativeAccepted = true;
           if (meta.request) self.noteDispatch(meta.request, true);
@@ -13748,10 +13604,10 @@
           const strict = self.routes.isCatalogOnly();
           resetXhrTransform(meta, self, strict);
           if (this.responseType === "json") {
-            return transformXhrJson(self, meta, raw, strict, () => this.status);
+            return transformXhrResponse(self, meta, this, strict, raw, "json");
           }
           if ((this.responseType === "" || this.responseType === "text") && typeof raw === "string") {
-            return transformXhrText(self, meta, raw, strict, () => this.status);
+            return transformXhrResponse(self, meta, this, strict, raw);
           }
           self.notePlayurl(
             "xhr",
@@ -13778,7 +13634,7 @@
           }
           const strict = self.routes.isCatalogOnly();
           resetXhrTransform(meta, self, strict);
-          return transformXhrText(self, meta, raw, strict, () => this.status);
+          return transformXhrResponse(self, meta, this, strict, raw);
         }, "responseTextGetter");
         Object.defineProperty(proto, "responseText", {
           ...responseTextDescriptor,
@@ -14110,7 +13966,6 @@ h2,h3,p{margin:0}h2{font-size:21px;font-weight:600}h3{font-size:15px;font-weight
 .tab{font:inherit;color:var(--muted);background:transparent;border:0;border-bottom:3px solid transparent;padding:13px 0;cursor:pointer}
 .tab[aria-current=page]{color:var(--blue);border-bottom-color:var(--blue)}
 .body{overflow:auto;padding:24px 28px;display:grid;gap:20px}
-.foot{display:flex;gap:9px;flex-wrap:wrap;padding:16px 28px;border-top:1px solid var(--line)}.foot:empty{display:none}
 .notice:empty{display:none}.notice{padding:10px 28px;color:light-dark(#b14242,#f59b9b)}
 .btn,select{font:inherit;color:var(--ink);background:var(--surface);border:1px solid var(--line);border-radius:8px;padding:9px 13px;cursor:pointer}
 .btn:disabled,.btn[aria-disabled=true]{opacity:.55;cursor:wait}.btn.danger{color:light-dark(#b14242,#f59b9b)}.power[aria-pressed=true]{color:var(--green)}
@@ -14129,7 +13984,7 @@ h2,h3,p{margin:0}h2{font-size:21px;font-weight:600}h3{font-size:15px;font-weight
 .confirmation:empty,.tool-status:empty{display:none}.confirmation{padding:16px;display:flex;gap:10px;flex-wrap:wrap;justify-content:flex-end;border:1px solid var(--line);border-radius:10px}
 .confirmation p{flex-basis:100%}.tool-status{font-size:13px}
 .summary{font-size:12px;white-space:pre-wrap;overflow-wrap:anywhere;color:var(--muted)}.status-details:empty{display:none}
-@media(max-width:560px){.backdrop{padding:8px}.head{padding:18px}.tabs{padding:0 18px;gap:8px}.body{padding:20px 18px}.metrics,.routes{grid-template-columns:1fr}.metric{display:grid;grid-template-columns:1fr 1fr;gap:6px;align-items:center}.metric .detail:last-child{grid-column:1/-1}.number{margin:0}.route+.route{border-left:0;border-top:1px solid var(--line)}.foot{padding:14px 18px}h2{font-size:19px}.brand{min-width:170px}.row select{width:100%}}
+@media(max-width:560px){.backdrop{padding:8px}.head{padding:18px}.tabs{padding:0 18px;gap:8px}.body{padding:20px 18px}.metrics,.routes{grid-template-columns:1fr}.metric{display:grid;grid-template-columns:1fr 1fr;gap:6px;align-items:center}.metric .detail:last-child{grid-column:1/-1}.number{margin:0}.route+.route{border-left:0;border-top:1px solid var(--line)}h2{font-size:19px}.brand{min-width:170px}.row select{width:100%}}
 `;
   function createControlCenterStyle() {
     const style = document.createElement("style");
@@ -14471,7 +14326,7 @@ h2,h3,p{margin:0}h2{font-size:21px;font-weight:600}h3{font-size:15px;font-weight
   }
   __name(routePresentation, "routePresentation");
   function overviewPresentation(model, now) {
-    const video = model.monitor.video, routes = model.routes;
+    const video = model.monitor.video, routes = model.routes, elapsedMs = model.measurement.startup?.elapsedMs, range = model.measurement.range;
     const dimensions = video.available && Number.isInteger(video.width) && video.width > 0 && Number.isInteger(video.height) && video.height > 0;
     const rep = routes.representation;
     const format = rep && positive3(rep.height) && (!dimensions || rep.height === video.height) ? rep.height + "p / " + rep.codec : dimensions ? video.width + "×" + video.height + "（播放器，編碼未確認）" : attributionLabel(routes.attribution);
@@ -14490,7 +14345,9 @@ h2,h3,p{margin:0}h2{font-size:21px;font-weight:600}h3{font-size:15px;font-weight
     return {
       ...routePresentation(model),
       format,
-      transfers
+      transfers,
+      startupMs: elapsedMs != null && Number.isFinite(elapsedMs) ? Math.round(elapsedMs) : null,
+      probeRange: range ? [range.mode === "middle" ? "中段" : "首段", range.sizeKnown ? "大小已驗證" : "大小未知"] : null
     };
   }
   __name(overviewPresentation, "overviewPresentation");
@@ -14554,14 +14411,12 @@ h2,h3,p{margin:0}h2{font-size:21px;font-weight:600}h3{font-size:15px;font-weight
       const startup = measurement.startup;
       summary += `
 起播前測試：${startup.state === "complete" && startup.reason === "qualified-early" ? "已測試並選好起播路線" : startupLabel(startup.state, startup.reason, startup.result)}`;
-      if (startup.elapsedMs != null && Number.isFinite(startup.elapsedMs))
-        summary += `｜等待 ${Math.max(0, Math.round(startup.elapsedMs))} ms`;
+      if (display.startupMs !== null) summary += `｜等待 ${Math.max(0, display.startupMs)} ms`;
       if (startup.state === "complete")
         summary += `｜結束：${plain(startup.reason, { measured: "已取得有效量測", "qualified-early": "已找到足夠快的候選，提早放行", inconclusive: "證據不足" })}`;
     }
-    if (measurement.range)
-      summary += `
-健康探測：${measurement.range.mode === "middle" ? "中段" : "首段"}｜${measurement.range.sizeKnown ? "大小已驗證" : "大小未知"}（不代表未快取）`;
+    if (display.probeRange) summary += `
+健康探測：${display.probeRange.join("｜")}（不代表未快取）`;
     if (monitor.stall)
       summary += `
 停滯段：${monitor.stall.id}｜${plain(monitor.stall.phase, { stalled: "等待進度", confirming: "確認短暫前進", settling: "等待穩定", "stable-retained": "播放穩定，保留本段額度" })}｜備援${monitor.stall.fallbackAvailable ? "尚可提交" : "已提交"}｜原段重載期限剩餘 ${Math.max(0, Math.ceil((monitor.stall.reloadAt - now) / 1e3))} 秒`;
@@ -14704,7 +14559,7 @@ ${label}備用路線：${row.plannedHost}｜${stage}` + (row.responseHost ? `｜
     return { node, value, hint };
   }
   __name(metric, "metric");
-  function renderOverview(frame, actions, now, initialModel) {
+  function renderOverview(body, actions, now, initialModel) {
     const status = text2("h3", "playback"), format = text2("span", "badge");
     const hero = text2("div", "hero");
     hero.append(status, format);
@@ -14731,8 +14586,8 @@ ${label}備用路線：${row.plannedHost}｜${stage}` + (row.responseHost ? `｜
       details.replaceChildren(...expanded ? [summary] : []);
       if (expanded) summary.textContent = describeStatus(currentModel, now());
     });
-    frame.body.append(hero, supply, metrics, routes, selected, activity, expand, details);
-    const refresh = /* @__PURE__ */ __name((model) => {
+    body.append(hero, supply, metrics, routes, selected, activity, expand, details);
+    return (model) => {
       currentModel = model;
       const video = model.monitor.video;
       const display = overviewPresentation(model, now());
@@ -14752,21 +14607,19 @@ ${label}備用路線：${row.plannedHost}｜${stage}` + (row.responseHost ? `｜
       selected.textContent = "選定路線 · " + display.route;
       supply.textContent = display.supply;
       const start2 = model.measurement.startup;
-      startup.textContent = "起播：" + (start2 ? startupLabel(start2.state, start2.reason, start2.result) + (start2.elapsedMs != null && Number.isFinite(start2.elapsedMs) ? " · " + Math.round(start2.elapsedMs) + " ms" : "") : "尚無起播量測");
-      const range = model.measurement.range;
-      measurement.textContent = display.measurement + (range ? " · " + (range.mode === "middle" ? "中段" : "首段") + " · " + (range.sizeKnown ? "大小已驗證" : "大小未知") : "");
+      startup.textContent = "起播：" + (start2 ? startupLabel(start2.state, start2.reason, start2.result) : "尚無起播量測") + (display.startupMs === null ? "" : " · " + display.startupMs + " ms");
+      measurement.textContent = display.measurement + (display.probeRange ? " · " + display.probeRange.join(" · ") : "");
       retry.textContent = "提前重試：" + (model.earlyRetry ? plain(model.earlyRetry.state, {
         ...earlyRetryLabels,
         idle: "等待資格",
         suspended: "本分頁已停止"
       }) + " · " + model.earlyRetry.attempts + " 次" : "尚未取得狀態");
-    }, "refresh");
-    return { refresh };
+    };
   }
   __name(renderOverview, "renderOverview");
 
   // src-v2/ui/maintenance-view.ts
-  function renderMaintenance(commands, frame, actions) {
+  function renderMaintenance(commands, body, actions) {
     const confirmation = document.createElement("div");
     confirmation.className = "confirmation";
     const status = document.createElement("p");
@@ -14846,9 +14699,9 @@ ${label}備用路線：${row.plannedHost}｜${stage}` + (row.responseHost ? `｜
       });
       buttons.push(button);
       card.append(heading, description, button);
-      frame.body.append(card);
+      body.append(card);
     }
-    frame.body.append(confirmation, status);
+    body.append(confirmation, status);
     return null;
   }
   __name(renderMaintenance, "renderMaintenance");
@@ -14886,7 +14739,7 @@ ${label}備用路線：${row.plannedHost}｜${stage}` + (row.responseHost ? `｜
   __name(settingToggle, "settingToggle");
 
   // src-v2/ui/cdn-view.ts
-  function renderCdn(commands, frame, actions, initialModel) {
+  function renderCdn(commands, body, actions, initialModel) {
     const mode = document.createElement("select");
     mode.setAttribute("aria-label", "CDN 選擇方式");
     mode.append(
@@ -14937,13 +14790,13 @@ ${label}備用路線：${row.plannedHost}｜${stage}` + (row.responseHost ? `｜
     supply.className = "supply";
     measurement.className = "detail";
     status.append(route, supply, capacity, measurement);
-    frame.body.append(
+    body.append(
       status,
       createRow("CDN 選擇方式", mode, "嚴格固定時，節點過慢或斷線也不換站。指定節點受限時會等待。"),
       native.row,
       list
     );
-    const refresh = /* @__PURE__ */ __name((model) => {
+    return (model) => {
       currentModel = model;
       const display = routePresentation(model);
       route.textContent = display.route;
@@ -14963,8 +14816,7 @@ ${label}備用路線：${row.plannedHost}｜${stage}` + (row.responseHost ? `｜
           ...model.routes.circuits.filter((row) => row.host === node.host).map(circuitPresentation)
         ].filter(Boolean).join("；");
       }
-    }, "refresh");
-    return { refresh };
+    };
   }
   __name(renderCdn, "renderCdn");
 
@@ -14984,9 +14836,9 @@ ${label}備用路線：${row.plannedHost}｜${stage}` + (row.responseHost ? `｜
     #queuedRefresh = null;
     #open = false;
     #releaseKeyboard = null;
-    #binding = null;
+    #refreshView = null;
     #subscriptions = [];
-    #frame = null;
+    #body = null;
     #tabs = {};
     #power = null;
     #notice = null;
@@ -15001,7 +14853,7 @@ ${label}備用路線：${row.plannedHost}｜${stage}` + (row.responseHost ? `｜
       this.#subscriptions.push(
         this.deps.model.subscribe((source) => {
           if (source === "settings") this.#refresh();
-          else if (this.#binding) this.#queueRefresh();
+          else if (this.#refreshView) this.#queueRefresh();
         })
       );
     }
@@ -15010,7 +14862,7 @@ ${label}備用路線：${row.plannedHost}｜${stage}` + (row.responseHost ? `｜
       this.#viewVersion++;
       this.#clearKeyboard();
       this.#releaseView();
-      this.#frame = null;
+      this.#body = null;
       this.#tabs = {};
       this.#power = null;
       this.#notice = null;
@@ -15057,8 +14909,7 @@ ${label}備用路線：${row.plannedHost}｜${stage}` + (row.responseHost ? `｜
     #releaseView() {
       this.#queuedRefresh = null;
       for (const release of this.#subscriptions.splice(0)) release();
-      this.#binding?.dispose?.();
-      this.#binding = null;
+      this.#refreshView = null;
     }
     #shell() {
       const backdrop = document.createElement("div");
@@ -15111,28 +14962,24 @@ ${label}備用路線：${row.plannedHost}｜${stage}` + (row.responseHost ? `｜
       }
       const body = document.createElement("div");
       body.className = "body";
-      const foot = document.createElement("footer");
-      foot.className = "foot";
       const notice = document.createElement("p");
       notice.className = "notice";
       notice.setAttribute("aria-live", "polite");
       this.#notice = notice;
-      dialog.append(head, nav, body, foot, notice);
+      dialog.append(head, nav, body, notice);
       backdrop.append(dialog);
-      this.#frame = { body, foot };
+      this.#body = body;
       this.#shadow?.replaceChildren(createControlCenterStyle(), backdrop);
       queueMicrotask(() => {
         if (this.#open && this.#power === power && close.isConnected) close.focus();
       });
     }
     #navigate(page) {
-      if (!this.#frame) return;
+      if (!this.#body) return;
       this.#queuedRefresh = null;
       const version = ++this.#viewVersion;
-      this.#binding?.dispose?.();
-      this.#binding = null;
-      this.#frame.body.replaceChildren();
-      this.#frame.foot.replaceChildren();
+      this.#refreshView = null;
+      this.#body.replaceChildren();
       for (const [name, tab] of Object.entries(this.#tabs))
         tab.setAttribute("aria-current", name === page ? "page" : "false");
       if (this.#notice) this.#notice.textContent = "";
@@ -15145,7 +14992,7 @@ ${label}備用路線：${row.plannedHost}｜${stage}` + (row.responseHost ? `｜
       };
       const model = this.deps.model.snapshot();
       if (!this.#ownsView(version)) return;
-      this.#binding = page === "overview" ? renderOverview(this.#frame, actions, this.deps.now, model) : page === "cdn" ? renderCdn(this.deps.commands, this.#frame, actions, model) : renderMaintenance(this.deps.commands, this.#frame, actions);
+      this.#refreshView = page === "overview" ? renderOverview(this.#body, actions, this.deps.now, model) : page === "cdn" ? renderCdn(this.deps.commands, this.#body, actions, model) : renderMaintenance(this.deps.commands, this.#body, actions);
       this.#refresh(model);
     }
     #refresh(model) {
@@ -15161,7 +15008,7 @@ ${label}備用路線：${row.plannedHost}｜${stage}` + (row.responseHost ? `｜
         this.#power.textContent = enabled ? "停用腳本" : "啟用腳本";
         this.#power.setAttribute("aria-pressed", String(enabled));
       }
-      this.#binding?.refresh(model);
+      this.#refreshView?.(model);
     }
     #queueRefresh() {
       if (!this.#open || this.#queuedRefresh) return;
@@ -15483,7 +15330,7 @@ ${label}備用路線：${row.plannedHost}｜${stage}` + (row.responseHost ? `｜
     );
     let lifecycle = null;
     const pagePlayinfo = new PagePlayinfoAdapter(
-      (payload, serial) => lifecycle?.acceptPageAssignment(payload, serial),
+      (payload) => lifecycle?.acceptPageAssignment(payload),
       () => !settings.get().disabled && routes.isCatalogOnly()
     );
     lifecycle = new LifecycleController(

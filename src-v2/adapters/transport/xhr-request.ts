@@ -1,5 +1,4 @@
-import type { TransportContext } from './transport-context.ts'
-import { sameUrl } from './transport-context.ts'
+import { responseFailure, sameUrl, type TransportContext } from './transport-context.ts'
 import { measuredPayload } from '../../domain/measurement-time.ts'
 import { mediaRangeResponse } from './media-range-response.ts'
 import { type ClosedByteRange } from '../../domain/route-completion.ts'
@@ -85,6 +84,7 @@ export function resetXhrTransform(meta: XhrMeta, self: TransportContext, strict:
 }
 
 interface XhrCompletionRetry {
+  cleanup(xhr: XMLHttpRequest, meta: XhrMeta): void
   progress(xhr: XMLHttpRequest, meta: XhrMeta, loaded: number): void
   tracks(meta: XhrMeta): boolean
   verifiedBytes(xhr: XMLHttpRequest, meta: XhrMeta): number | null
@@ -101,19 +101,26 @@ export interface NativeRangeReaders {
   readonly responseHeader: XMLHttpRequest['getResponseHeader']
   readonly loaded: PropertyDescriptor['get']
 }
+interface XhrEvents {
+  readonly add: XMLHttpRequest['addEventListener']
+  readonly remove: XMLHttpRequest['removeEventListener']
+  readonly readyState: NonNullable<PropertyDescriptor['get']>
+  readonly responseUrl: PropertyDescriptor['get']
+  readonly range: NativeRangeReaders | null
+}
 /** Completion state for one accepted owner; no metadata index or independent authorization. */
-export function createXhrCompletion(
+export function observeXhrCompletion(
   xhr: XMLHttpRequest,
   meta: XhrMeta,
   self: TransportContext,
   retry: XhrCompletionRetry,
   current: () => boolean,
   accepted: () => boolean,
-  responseUrlGetter: PropertyDescriptor['get'],
   mediaRange: ClosedByteRange | null,
-  readers: NativeRangeReaders | null,
+  events: XhrEvents,
 ) {
   let nativeBytes = 0
+  const readers = events.range
   const segment = mediaRangeResponse(self.routes, meta.request, mediaRange)
   // Use the same browser facts for classification, speed and health attribution.
   const native = segment ? readers : null
@@ -157,7 +164,7 @@ export function createXhrCompletion(
   let timeoutHeadersMatch: boolean | undefined
   const timeoutSourceMatches = (): boolean => {
     try {
-      const url: unknown = responseUrlGetter?.call(xhr)
+      const url: unknown = events.responseUrl?.call(xhr)
       return url === '' || (typeof url === 'string' && new URL(url).hostname === timeoutTarget)
     } catch {
       return false
@@ -296,5 +303,43 @@ export function createXhrCompletion(
     )
   }
 
-  return { noteHeaders, noteRangeHeaders, progress, settle, readStatus }
+  const load = (event: Event): void => {
+    const status = readStatus()
+    settle(
+      status >= 200 && status < 400 ? 'success' : 'failure',
+      responseFailure(meta.applied?.decision.routeType, status),
+      false,
+      event,
+    )
+  }
+  const terminal = (failure?: 'network' | 'timeout') => (event: Event) => {
+    // A DONE handler may already have sent a replacement on this object.
+    if (!event.isTrusted || events.readyState.call(xhr) === 4)
+      settle(failure ? 'failure' : 'abort', failure, failure === 'timeout', event)
+  }
+  const error = terminal('network'),
+    timeout = terminal('timeout'),
+    abort = terminal()
+  const listeners = (register: boolean): void => {
+    const change = register ? events.add : events.remove
+    change.call(xhr, 'readystatechange', noteHeaders)
+    if (meta.request) change.call(xhr, 'progress', progress as EventListener)
+    change.call(xhr, 'load', load)
+    change.call(xhr, 'error', error)
+    if (register) {
+      meta.onTimeout = timeout
+      if (mediaRange && (meta.request?.mediaRangeEligible || meta.request?.mpdRange?.temporary))
+        meta.onRangeHeaders = noteRangeHeaders
+    }
+    change.call(xhr, 'timeout', timeout, true)
+    change.call(xhr, 'abort', abort)
+  }
+  listeners(true)
+  meta.cleanup = () => {
+    delete meta.onTimeout
+    delete meta.onRangeHeaders
+    retry.cleanup(xhr, meta)
+    listeners(false)
+  }
+  return settle
 }

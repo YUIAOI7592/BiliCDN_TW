@@ -228,23 +228,8 @@ export class PlayurlController implements PlayurlControllerPort {
         context,
       )
       this.#contentIdentity = next.identity
-      if (next.changed) {
-        changedContent = true
-        this.session.beginEpoch()
-        const state = this.session.get()
-        if (this.#ingestion !== owner || state.disabled || state.generation !== owner.generation)
-          return null
-        owner.epoch = state.epoch
-        this.vault.reset(state.generation, state.epoch)
-        this.routes.resetEpoch()
-        if (!valid()) return null
-        this.#trustedItems = new WeakMap()
-        const identity = Object.freeze({ generation: state.generation, epoch: state.epoch })
-        for (const listener of this.#epochListeners) {
-          listener(identity)
-          if (!valid()) return null
-        }
-      }
+      changedContent = next.changed
+      if (changedContent && !this.#beginContent(owner, valid)) return null
     }
     if (!valid()) return null
     if (responseKey) {
@@ -293,83 +278,59 @@ export class PlayurlController implements PlayurlControllerPort {
             return
           }
         }
-        if (!item.progressive && parseMediaUrl(primary)?.kind === 'unknown') {
-          const rep = this.#registerItem(item, kind, state, urls, source, () => item.bandwidth)
-          if (rep && kind === 'video') manifest?.add(rep)
-          if (rep && source !== 'trusted-api' && this.vault.source(rep) === 'trusted-api') {
-            if (source === 'page-hint' && catalogOnly)
-              this.#sanitizeKnownItem(item, rep, kind, 'page-hint', false, rewriteItem, valid)
-            return
-          }
-          if (rep && source === 'trusted-api' && catalogOnly) {
-            this.#sanitizeKnownItem(item, rep, kind, source, true, rewriteItem, valid)
-            return
-          }
-          if (source !== 'player-mpd') {
-            const output = rep
-              ? this.routes.opaqueOutput(rep, primary, this.vault.sourceURLs(rep), source)
-              : { primary: '', backups: [] }
-            rewriteItem(item, output.primary, output.backups)
-          }
-          return
-        }
-        const bandwidth = item.bandwidth
-        const rep = this.#registerItem(item, kind, state, urls, source, () => bandwidth)
+        const opaque = !item.progressive && parseMediaUrl(primary)?.kind === 'unknown'
+        // A normal item supplies demand up front. Opaque input is read in registration order.
+        const bandwidth = opaque ? null : item.bandwidth
+        const rep = this.#registerItem(item, kind, state, urls, source, bandwidth)
         if (rep && kind === 'video') manifest?.add(rep)
         if (rep && source !== 'trusted-api' && this.vault.source(rep) === 'trusted-api') {
           if (source === 'page-hint' && catalogOnly)
             this.#sanitizeKnownItem(item, rep, kind, 'page-hint', false, rewriteItem, valid)
           return
         }
-        if (!rep) {
-          if (source !== 'player-mpd') {
-            if (item.progressive) {
-              rewriteItem(item, '', [])
-              return
-            }
-            const primaryOutput = this.routes.apply(primary, kind, undefined, true)
-            const admitted = admitSources(urls, source === 'trusted-api').map((route) => route.url)
-            const backups = this.routes.isCatalogOnly()
-              ? []
-              : primaryOutput.url
-                ? [
-                    ...new Set(
-                      admitted
-                        .map((url) => this.routes.apply(url).url)
-                        .filter((url): url is string => !!url && url !== primaryOutput.url),
-                    ),
-                  ].slice(0, 5)
-                : []
-            const safePrimary =
-              primaryOutput.url && (catalogOnly || this.routes.isBilibiliMedia(primaryOutput.url))
-                ? primaryOutput.url
-                : ''
-            rewriteItem(
-              item,
-              safePrimary,
-              safePrimary
-                ? backups.filter((url) => catalogOnly || this.routes.isBilibiliMedia(url))
-                : [],
+        if (source === 'player-mpd') return
+        if (bandwidth === null) {
+          if (rep && source === 'trusted-api' && catalogOnly)
+            this.#sanitizeKnownItem(item, rep, kind, source, true, rewriteItem, valid)
+          else if (rep) {
+            const output = this.routes.opaqueOutput(
+              rep,
+              primary,
+              this.vault.sourceURLs(rep),
+              source,
             )
-          }
+            rewriteItem(item, output.primary, output.backups)
+          } else rewriteItem(item, '', [])
           return
         }
-        if (source === 'player-mpd') return
-        const demand = controlPlaybackDemand(kind, bandwidth, this.routes.playbackRate())
-        const decision = this.routes.plan(
-          rep,
-          demand,
-          this.session.get().affinity ? 'representation' : 'startup',
-        )
-        if (!valid()) return
-        const output = this.routes.playerOutput(
-          rep,
-          primary,
-          decision,
-          this.vault.sourceURLs(rep),
-          source,
-        )
-        rewriteItem(item, output.primary, output.backups)
+        if (!rep) {
+          if (item.progressive) {
+            rewriteItem(item, '', [])
+            return
+          }
+          const primaryOutput = this.routes.apply(primary, kind, undefined, true)
+          const admitted = admitSources(urls, source === 'trusted-api')
+          const backups = new Set<string>()
+          if (!this.routes.isCatalogOnly() && primaryOutput.url)
+            for (const route of admitted) {
+              const url = this.routes.apply(route.url).url
+              if (url && url !== primaryOutput.url && backups.size < 5) backups.add(url)
+            }
+          const safePrimary =
+            primaryOutput.url && (catalogOnly || this.routes.isBilibiliMedia(primaryOutput.url))
+              ? primaryOutput.url
+              : ''
+          rewriteItem(
+            item,
+            safePrimary,
+            safePrimary
+              ? [...backups].filter((url) => catalogOnly || this.routes.isBilibiliMedia(url))
+              : [],
+          )
+          return
+        }
+        const output = this.#planOutput(rep, primary, kind, bandwidth, source, valid)
+        if (output) rewriteItem(item, output.primary, output.backups)
       })
     }
     if (!valid()) return null
@@ -384,15 +345,31 @@ export class PlayurlController implements PlayurlControllerPort {
     return outputs
   }
 
-  // Called at each original branch boundary. Normal input already captured its
-  // demand bandwidth; opaque input reads it in the registration field order.
+  #beginContent(owner: IngestionOwner, valid: () => boolean): boolean {
+    this.session.beginEpoch()
+    const state = this.session.get()
+    if (this.#ingestion !== owner || state.disabled || state.generation !== owner.generation)
+      return false
+    owner.epoch = state.epoch
+    this.vault.reset(state.generation, state.epoch)
+    this.routes.resetEpoch()
+    if (!valid()) return false
+    this.#trustedItems = new WeakMap()
+    const identity = Object.freeze({ generation: state.generation, epoch: state.epoch })
+    for (const listener of this.#epochListeners) {
+      listener(identity)
+      if (!valid()) return false
+    }
+    return true
+  }
+
   #registerItem(
     item: PlayurlItem,
     kind: MediaKind,
     state: { readonly generation: GenerationId; readonly epoch: EpochId },
     urls: readonly string[],
     source: 'trusted-api' | 'player-mpd' | 'page-hint',
-    readBandwidth: () => number,
+    bandwidth: number | null,
   ): RepresentationId | null {
     const rep = this.vault.register({
       generation: state.generation,
@@ -401,7 +378,7 @@ export class PlayurlController implements PlayurlControllerPort {
       key: item.key,
       height: item.height,
       codec: item.codec,
-      bandwidth: readBandwidth(),
+      bandwidth: bandwidth ?? item.bandwidth,
       ...(item.frameRate !== undefined ? { frameRate: item.frameRate } : {}),
       urls,
       source,
@@ -491,6 +468,27 @@ export class PlayurlController implements PlayurlControllerPort {
       return
     }
     const bandwidth = this.vault.groupSummary(representation)?.bandwidth ?? 0
+    const output = this.#planOutput(
+      representation,
+      original,
+      kind,
+      bandwidth,
+      source,
+      valid,
+      recordOutput,
+    )
+    if (output) rewriteItem(item, output.primary, output.backups)
+  }
+
+  #planOutput(
+    representation: RepresentationId,
+    original: string,
+    kind: MediaKind,
+    bandwidth: number,
+    source: 'trusted-api' | 'page-hint',
+    valid: () => boolean,
+    recordOutput = true,
+  ) {
     const demand = controlPlaybackDemand(kind, bandwidth, this.routes.playbackRate())
     const decision = this.routes.plan(
       representation,
@@ -501,8 +499,8 @@ export class PlayurlController implements PlayurlControllerPort {
           : 'startup'
         : 'output-preview',
     )
-    if (!valid()) return
-    const output = this.routes.playerOutput(
+    if (!valid()) return null
+    return this.routes.playerOutput(
       representation,
       original,
       decision,
@@ -510,6 +508,5 @@ export class PlayurlController implements PlayurlControllerPort {
       source,
       recordOutput,
     )
-    rewriteItem(item, output.primary, output.backups)
   }
 }

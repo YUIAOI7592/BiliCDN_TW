@@ -479,7 +479,11 @@ export class MeasurementController implements MeasurementPort {
           'probe-reader',
         )
       : null
-    const { ranked, fastestValid, compare } = rankStartupResults(
+    const {
+      ordered,
+      winner: measured,
+      grade,
+    } = rankStartupResults(
       valid.map((result) => ({
         result,
         candidateOrder: options.candidates.indexOf(result.candidate),
@@ -497,27 +501,18 @@ export class MeasurementController implements MeasurementPort {
       this.now(),
     )
     const winner =
-      ranked[0]?.candidate ??
-      fastestValid ??
+      measured ??
       this.routes.startupFallback(
         url,
         new Set(options.candidates.map((candidate) => candidate.host)),
       )
-    const result = ranked.length
-      ? ('adequate' as const)
-      : valid.length
-        ? ('insufficient' as const)
-        : winner
-          ? ('unverified' as const)
-          : ('none' as const)
+    const result = grade ?? (winner ? 'unverified' : 'none')
     if (!current()) return
-    const decision = winner
-      ? this.routes.commitStartupChoice(
-          url,
-          winner,
-          valid.length ? 'startup-preflight' : 'startup-inconclusive',
-        )
-      : this.routes.commitStartupChoice(url, null, 'startup-exhausted')
+    const decision = this.routes.commitStartupChoice(
+      url,
+      winner,
+      !winner ? 'startup-exhausted' : valid.length ? 'startup-preflight' : 'startup-inconclusive',
+    )
     if (!current()) return
     if (
       result === 'none' &&
@@ -528,9 +523,7 @@ export class MeasurementController implements MeasurementPort {
       this.routes.startupDisconnected?.(options.candidates[0].context)
       if (this.#startupLease !== lease || marker !== this.#marker || this.#disposed) return
     }
-    this.#startupQualifiedHosts = Object.freeze(
-      [...valid].sort(compare).map((result) => result.candidate.host),
-    )
+    this.#startupQualifiedHosts = Object.freeze(ordered.map((row) => row.candidate.host))
     this.#startupState = Object.freeze({
       state: decision ? 'complete' : 'skipped',
       result,

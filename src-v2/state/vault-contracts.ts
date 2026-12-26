@@ -92,7 +92,7 @@ export interface SignedRouteVaultPort {
   ): void
   outputRole(rep: RepresentationId, url: string): Omit<OutputRole, 'representation'> | null
   wasPlayerOutput(url: string): boolean
-  candidates(representation: RepresentationId, unlockedHosts: ReadonlySet<string>): VaultCandidates
+  candidates(representation: RepresentationId, unlockedHosts?: ReadonlySet<string>): VaultCandidates
   identity(representation: RepresentationId): RouteIdentity | null
   hosts(representation: RepresentationId): readonly string[]
   invalidate(representation: RepresentationId, host: string): void

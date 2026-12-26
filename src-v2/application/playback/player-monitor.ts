@@ -7,7 +7,7 @@ import {
   type ProgressObservation,
 } from '../../domain/playback-progress.ts'
 import { type VideoSnapshot, type PlayerControlSnapshot } from './player-contracts.ts'
-import { isDeadVideoCore, stallReloadDelay } from './recovery-timing.ts'
+import { isDeadVideoCore, stallFallbackDelay, stallReloadDelay } from './recovery-timing.ts'
 import { type SchedulerPort } from '../scheduler-contracts.ts'
 import { type EarlyRetryPort } from '../routing/early-retry-contracts.ts'
 import { controlPlaybackDemand, type PlaybackDemand } from '../../domain/playback-demand.ts'
@@ -22,6 +22,23 @@ import {
   type MonitorRecoveryPort,
   type MonitorSnapshot,
 } from './monitor-contracts.ts'
+interface PlaybackReading {
+  readonly session: ReturnType<MonitorSessionPort['get']>
+  readonly request: ReturnType<MonitorRoutes['latestRequested']>
+  readonly sampledTick: number | null
+  readonly playbackRevision: number
+  readonly video: VideoSnapshot
+  readonly controls: PlayerControlSnapshot
+  readonly now: number
+  readonly disabled: boolean
+  readonly visible: boolean
+}
+interface PlaybackObservation {
+  readonly sampleActive: boolean
+  readonly progress: boolean
+  readonly advanced: boolean
+  readonly waitForNetwork: boolean
+}
 interface StallEpisode {
   readonly id: number
   readonly startedAt: number
@@ -132,74 +149,25 @@ export class PlayerMonitor implements MonitorPort {
   }
 
   tick(): void {
-    const playbackOwner = this.session.get(),
-      playbackRequest = this.routes.latestRequested('video')
-    const sampledTick = readMonotonic(this.monotonicNow),
-      playbackRevision = this.player.playbackRevision?.() ?? 0
-    const video = this.player.snapshot(),
-      controls = this.player.controls(),
-      now = this.now(),
-      disabled = this.settings.get().disabled
-    const visible = this.isVisible()
-    this.routes.observePlaybackRate(video.available ? video.playbackRate : 0)
-    if (!this.#manifestReady || this.#manifestTick++ % 5 === 0)
-      this.#manifestReady = this.player.syncManifest()
-    const sample = {
-      ...controls,
-      at: sampledTick,
-      position: video.currentTime,
-      frames: video.frames,
-      seeking: video.seeking,
-      active:
-        !disabled &&
-        visible &&
-        video.available &&
-        !video.paused &&
-        !video.ended &&
-        !video.mediaError &&
-        !controls.dragging,
+    const reading: PlaybackReading = {
+      session: this.session.get(),
+      request: this.routes.latestRequested('video'),
+      sampledTick: readMonotonic(this.monotonicNow),
       playbackRevision: this.player.playbackRevision?.() ?? 0,
-      generation: playbackOwner.generation,
-      epoch: playbackOwner.epoch,
-      representation: playbackRequest?.representation ?? playbackOwner.representation,
+      video: this.player.snapshot(),
+      controls: this.player.controls(),
+      now: this.now(),
+      disabled: this.settings.get().disabled,
+      visible: this.isVisible(),
     }
-    const previouslyStalled = this.#observation === 'stalled'
-    const sampled = samplePlaybackProgress(this.#progress, sample)
-    this.#progress = sampled.next
-    this.#observation = sampled.observation
-    const { advanced } = sampled
-    const progress = sampled.observation === 'progress' || sampled.observation === 'gap-progress'
-    if (progress) {
-      this.#startupObservedProgress = true
-      if (this.#startupRescue.phase !== 'committed') this.#startupRescueState = 'not-needed'
-    }
-    if (sample.active && previouslyStalled && this.#observation === 'stalled')
-      this.routes.networkStalled?.('video')
-    if (
-      sample.active &&
-      this.#controls &&
-      controls.userRevision !== this.#controls.userRevision &&
-      (this.#snapshot.video.paused || controls.seekRevision !== this.#controls.seekRevision)
-    )
-      this.routes.retryConnection?.()
-    // Allow the site one observation after reconnect to advance naturally.
-    const protectedVideo = this.routes.networkProtected?.('video') === true
-    const waitForNetwork = protectedVideo || (this.#awaitingConnection && !progress)
-    this.#awaitingConnection = protectedVideo
-    const { active, ownedReload } = this.#advanceStall(
-      video,
-      controls,
-      now,
-      disabled,
-      visible,
-      progress,
-      waitForNetwork,
-    )
+    const observation = this.#sampleProgress(reading)
+    const { active, ownedReload } = this.#advanceStall(reading, observation)
     const firstMediaAt = this.routes.firstMediaAt('video')
-    const watchdog = this.#observeWatchdog(video, controls, now, progress, advanced, ownedReload)
+    const watchdog = this.#observeWatchdog(reading, observation, ownedReload)
+    const { video, controls, now, disabled, visible } = reading
     if (
       !this.#stall &&
-      !waitForNetwork &&
+      !observation.waitForNetwork &&
       !this.routes.networkRestored?.('video') &&
       !this.#failedStall &&
       !this.recovery.isRecovering() &&
@@ -224,15 +192,63 @@ export class PlayerMonitor implements MonitorPort {
         this.#lastRecoveryAt = now
       }
     }
-    const startupAge = this.#observeStartup(
-      video,
-      controls,
-      now,
-      disabled,
-      visible,
-      firstMediaAt,
-      waitForNetwork,
+    const startupAge = this.#observeStartup(reading, firstMediaAt, observation.waitForNetwork)
+    this.#notifyPlayback(reading, observation.sampleActive)
+    this.#publishSnapshot(reading, active, watchdog, startupAge)
+  }
+
+  #sampleProgress(reading: PlaybackReading): PlaybackObservation {
+    const { video, controls, disabled, visible, session, request, sampledTick } = reading
+    this.routes.observePlaybackRate(video.available ? video.playbackRate : 0)
+    if (!this.#manifestReady || this.#manifestTick++ % 5 === 0)
+      this.#manifestReady = this.player.syncManifest()
+    const sample = {
+      ...controls,
+      at: sampledTick,
+      position: video.currentTime,
+      frames: video.frames,
+      seeking: video.seeking,
+      active:
+        !disabled &&
+        visible &&
+        video.available &&
+        !video.paused &&
+        !video.ended &&
+        !video.mediaError &&
+        !controls.dragging,
+      playbackRevision: this.player.playbackRevision?.() ?? 0,
+      generation: session.generation,
+      epoch: session.epoch,
+      representation: request?.representation ?? session.representation,
+    }
+    const previouslyStalled = this.#observation === 'stalled'
+    const sampled = samplePlaybackProgress(this.#progress, sample)
+    this.#progress = sampled.next
+    this.#observation = sampled.observation
+    const { advanced } = sampled
+    const progress = sampled.observation === 'progress' || sampled.observation === 'gap-progress'
+    if (progress) {
+      this.#startupObservedProgress = true
+      if (this.#startupRescue.phase !== 'committed') this.#startupRescueState = 'not-needed'
+    }
+    if (sample.active && previouslyStalled && this.#observation === 'stalled')
+      this.routes.networkStalled?.('video')
+    if (
+      sample.active &&
+      this.#controls &&
+      controls.userRevision !== this.#controls.userRevision &&
+      (this.#snapshot.video.paused || controls.seekRevision !== this.#controls.seekRevision)
     )
+      this.routes.retryConnection?.()
+    // Allow the site one observation after reconnect to advance naturally.
+    const protectedVideo = this.routes.networkProtected?.('video') === true
+    const waitForNetwork = protectedVideo || (this.#awaitingConnection && !progress)
+    this.#awaitingConnection = protectedVideo
+    return { sampleActive: sample.active, progress, advanced, waitForNetwork }
+  }
+
+  #notifyPlayback(reading: PlaybackReading, sampleActive: boolean): void {
+    const { video, controls, disabled, visible, playbackRevision, sampledTick } = reading
     const demand = this.#demand(video)
     this.measurement.tick({
       generationActive: true,
@@ -247,7 +263,7 @@ export class PlayerMonitor implements MonitorPort {
       recovering: this.recovery.isRecovering(),
       disabled,
       playbackCurrent: (minimumBufferSec) => {
-        if (!sample.active) return false
+        if (!sampleActive) return false
         const current = this.player.snapshot(),
           owner = this.player.controls(),
           session = this.session.get()
@@ -265,9 +281,9 @@ export class PlayerMonitor implements MonitorPort {
           owner.userRevision === controls.userRevision &&
           owner.seekRevision === controls.seekRevision &&
           owner.coreId === controls.coreId &&
-          session.epoch === playbackOwner.epoch &&
-          session.generation === playbackOwner.generation &&
-          session.representation === playbackOwner.representation &&
+          session.epoch === reading.session.epoch &&
+          session.generation === reading.session.generation &&
+          session.representation === reading.session.representation &&
           (this.player.playbackRevision?.() ?? 0) === playbackRevision
         )
       },
@@ -291,57 +307,11 @@ export class PlayerMonitor implements MonitorPort {
         controls,
         demand,
       })
-    const routingPlayback =
-      sampledTick !== null &&
-      playbackRevision === (this.player.playbackRevision?.() ?? 0) &&
-      Number.isFinite(video.playbackRate) &&
-      video.playbackRate > 0 &&
-      !disabled &&
-      visible &&
-      video.available &&
-      !video.paused &&
-      !video.seeking &&
-      !video.ended &&
-      !video.mediaError &&
-      !controls.dragging &&
-      playbackRequest &&
-      playbackOwner === this.session.get() &&
-      playbackOwner.representation === playbackRequest.representation
-        ? {
-            generation: playbackRequest.generation,
-            epoch: playbackRequest.epoch,
-            representation: playbackRequest.representation,
-            routePolicyRevision: playbackRequest.routePolicyRevision,
-            ...(playbackRequest.authorityRevision !== undefined
-              ? { authorityRevision: playbackRequest.authorityRevision }
-              : {}),
-            ...(playbackRequest.selectionRevision !== undefined
-              ? { selectionRevision: playbackRequest.selectionRevision }
-              : {}),
-            sampledAt: now,
-            sampledTick,
-            playbackRate: video.playbackRate,
-            bufferAheadSec: video.bufferAheadSec,
-            stablePlayback:
-              active &&
-              watchdog === 'healthy' &&
-              !this.recovery.isRecovering() &&
-              stableProgress(this.#progress.ticks, this.#progress.elapsedMs, 10),
-            playbackRevision,
-            playableBufferSec: video.playableBufferSec,
-          }
-        : null
-    this.#publishSnapshot(video, controls, active, watchdog, startupAge, routingPlayback)
   }
 
   #advanceStall(
-    video: VideoSnapshot,
-    controls: PlayerControlSnapshot,
-    now: number,
-    disabled: boolean,
-    visible: boolean,
-    progress: boolean,
-    waitForNetwork: boolean,
+    { video, controls, now, disabled, visible }: PlaybackReading,
+    { progress, waitForNetwork }: PlaybackObservation,
   ): { readonly active: boolean; readonly ownedReload: boolean } {
     // If playback relapses while confirming natural progress, prepare from the
     // new position. The episode keeps its original deadline and fallback quota.
@@ -428,57 +398,35 @@ export class PlayerMonitor implements MonitorPort {
   }
 
   #observeWatchdog(
-    video: VideoSnapshot,
-    controls: PlayerControlSnapshot,
-    now: number,
-    progress: boolean,
-    advanced: boolean,
+    { video, controls, now }: PlaybackReading,
+    { progress, advanced }: PlaybackObservation,
     ownedReload: boolean,
   ): MonitorSnapshot['watchdog'] {
-    const fallbackAfter = this.#stall?.longSeek === false ? 6000 : 15_000
-    let watchdog: MonitorSnapshot['watchdog'] = 'healthy'
-    if (!video.available) {
-      watchdog = 'no-video'
-      this.#stallTicks = 0
-    } else if (controls.dragging) {
+    const fallbackAfter = stallFallbackDelay(this.#stall?.longSeek)
+    let watchdog: MonitorSnapshot['watchdog']
+    if (!video.available) watchdog = 'no-video'
+    else if (controls.dragging) watchdog = 'seek-grace'
+    else if (progress) watchdog = 'healthy'
+    else if (ownedReload) watchdog = 'recovering'
+    else if (video.paused || video.ended) watchdog = 'paused'
+    else if (this.#observation !== 'stalled') return 'observing'
+    else if (video.seeking && (!this.#stall || now - this.#stall.startedAt < fallbackAfter))
       watchdog = 'seek-grace'
-      this.#stallTicks = 0
-    } else if (progress) {
-      watchdog = 'healthy'
-      this.#stallTicks = 0
-    } else if (ownedReload) {
-      watchdog = 'recovering'
-      this.#stallTicks = 0
-    } else if (video.paused || video.ended) {
-      watchdog = 'paused'
-      this.#stallTicks = 0
-    } else if (this.#observation !== 'stalled') {
-      watchdog = 'observing'
-    } else if (video.seeking && (!this.#stall || now - this.#stall.startedAt < fallbackAfter)) {
-      watchdog = 'seek-grace'
-      this.#stallTicks = 0
-    } else if (this.#stall && now - this.#stall.startedAt >= fallbackAfter) {
-      watchdog = 'recovering'
+    else if (this.#stall && now - this.#stall.startedAt >= fallbackAfter) {
       this.#stallTicks = Math.floor((now - this.#stall.startedAt) / 1000)
-    } else if (video.bufferedToEnd) {
-      watchdog = 'buffered-to-end'
-      this.#stallTicks = 0
-    } else if (advanced || video.playableBufferSec >= 2 || video.readyState >= 3) {
-      watchdog = 'healthy'
-      this.#stallTicks = 0
-    } else {
+      return 'recovering'
+    } else if (video.bufferedToEnd) watchdog = 'buffered-to-end'
+    else if (advanced || video.playableBufferSec >= 2 || video.readyState >= 3) watchdog = 'healthy'
+    else {
       this.#stallTicks++
-      watchdog = this.#stallTicks >= 6 ? 'recovering' : 'low-buffer'
+      return this.#stallTicks >= 6 ? 'recovering' : 'low-buffer'
     }
+    this.#stallTicks = 0
     return watchdog
   }
 
   #observeStartup(
-    video: VideoSnapshot,
-    controls: PlayerControlSnapshot,
-    now: number,
-    disabled: boolean,
-    visible: boolean,
+    { video, controls, now, disabled, visible }: PlaybackReading,
     firstMediaAt: number,
     waitForNetwork: boolean,
   ): number {
@@ -548,13 +496,52 @@ export class PlayerMonitor implements MonitorPort {
   }
 
   #publishSnapshot(
-    video: VideoSnapshot,
-    controls: PlayerControlSnapshot,
+    reading: PlaybackReading,
     active: boolean,
     watchdog: MonitorSnapshot['watchdog'],
     startupAge: number,
-    routingPlayback: import('../../domain/playback-demand.ts').RoutePlaybackFacts | null,
   ): void {
+    const { video, controls, session, request, sampledTick, playbackRevision } = reading
+    const routingPlayback =
+      sampledTick !== null &&
+      playbackRevision === (this.player.playbackRevision?.() ?? 0) &&
+      Number.isFinite(video.playbackRate) &&
+      video.playbackRate > 0 &&
+      !reading.disabled &&
+      reading.visible &&
+      video.available &&
+      !video.paused &&
+      !video.seeking &&
+      !video.ended &&
+      !video.mediaError &&
+      !controls.dragging &&
+      request &&
+      session === this.session.get() &&
+      session.representation === request.representation
+        ? {
+            generation: request.generation,
+            epoch: request.epoch,
+            representation: request.representation,
+            routePolicyRevision: request.routePolicyRevision,
+            ...(request.authorityRevision !== undefined
+              ? { authorityRevision: request.authorityRevision }
+              : {}),
+            ...(request.selectionRevision !== undefined
+              ? { selectionRevision: request.selectionRevision }
+              : {}),
+            sampledAt: reading.now,
+            sampledTick,
+            playbackRate: video.playbackRate,
+            bufferAheadSec: video.bufferAheadSec,
+            stablePlayback:
+              active &&
+              watchdog === 'healthy' &&
+              !this.recovery.isRecovering() &&
+              stableProgress(this.#progress.ticks, this.#progress.elapsedMs, 10),
+            playbackRevision,
+            playableBufferSec: video.playableBufferSec,
+          }
+        : null
     this.#controls = controls
     if (!active) {
       this.#progress = { ...this.#progress, ticks: 0, elapsedMs: 0 }
@@ -574,7 +561,6 @@ export class PlayerMonitor implements MonitorPort {
             phase: this.#stall.progress.phase,
             action: this.#stall.action,
             startedAt: this.#stall.startedAt,
-            fallbackAt: this.#stall.startedAt + (this.#stall.longSeek ? 15_000 : 6000),
             reloadAt: this.#stall.startedAt + stallReloadDelay(this.#stall.longSeek),
             fallbackAvailable: this.#stall.fallback === 'available',
           })
@@ -660,7 +646,7 @@ export class PlayerMonitor implements MonitorPort {
       stall.targetSec = video.currentTime
     }
     if (video.seeking) stall.targetSec = video.currentTime
-    const fallbackAfter = stall.longSeek ? 15_000 : 6000
+    const fallbackAfter = stallFallbackDelay(stall.longSeek)
     if (
       !canConfirm ||
       this.routes.networkProtected?.('video') ||

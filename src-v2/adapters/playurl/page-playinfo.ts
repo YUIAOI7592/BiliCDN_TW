@@ -1,8 +1,7 @@
-type PlayinfoAssignmentListener = (payload: unknown, serial: number) => boolean | void
+type PlayinfoAssignmentListener = (payload: unknown) => boolean | void
 
 export class PagePlayinfoAdapter {
   #restore: (() => void) | null = null
-  #serial = 0
   #current: unknown = undefined
 
   constructor(
@@ -133,6 +132,6 @@ export class PagePlayinfoAdapter {
 
   #adopt(payload: unknown): boolean {
     this.#current = payload
-    return this.onAssignment(payload, ++this.#serial) !== false
+    return this.onAssignment(payload) !== false
   }
 }

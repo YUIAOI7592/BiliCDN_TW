@@ -45,9 +45,6 @@ function store(raw: unknown, now = at) {
       value = next
       writes.push(next)
     },
-    delete: () => {
-      value = undefined
-    },
     listen: () => {
       throw Error('metadata must not subscribe')
     },
@@ -187,7 +184,6 @@ for (const failure of ['get', 'set', 'lock'] as const) {
         if (failure === 'set') throw expected
         values.push(value)
       },
-      delete: () => undefined,
       listen: () => () => undefined,
       withLock: async <T>(_name: string, task: () => T | Promise<T>) => {
         if (failure === 'lock') throw expected
@@ -357,7 +353,6 @@ function scenario(t: TestContext, initialCursor = 4) {
                 },
               ],
               demand: { kind: 'video', requiredMbps: 2, highDemand: false },
-              originalHost: host,
             }
           },
           commitStartupChoice: () => {

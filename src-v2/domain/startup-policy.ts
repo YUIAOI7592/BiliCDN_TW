@@ -14,23 +14,28 @@ export function startupCapacityPool<
       (b.safeThroughputMbps ?? -1) - (a.safeThroughputMbps ?? -1) ||
       a.candidateOrder - b.candidateOrder,
   )
-  const exploration = ranked.some(adequateCapacity)
-    ? ([...ranked]
-        .filter((row) => !recentCapacity(row))
-        .sort((a, b) => {
-          const priority = (row: T) =>
-            row.revalidationRequired ? 0 : row.capacityConfidence === 'missing' ? 1 : 2
-          return priority(a) - priority(b) || a.candidateOrder - b.candidateOrder
-        })[0] ?? null)
-    : null
+  let exploration: T | null = null
+  if (ranked.some(adequateCapacity)) {
+    const priority = (row: T) =>
+      row.revalidationRequired ? 0 : row.capacityConfidence === 'missing' ? 1 : 2
+    for (const row of ranked) {
+      if (recentCapacity(row)) continue
+      if (
+        !exploration ||
+        (priority(row) - priority(exploration) || row.candidateOrder - exploration.candidateOrder) <
+          0
+      )
+        exploration = row
+    }
+  }
   return { ranked, exploration }
 }
 export function startupSelection<T>(
   ranked: readonly T[],
   exploration: T | null | undefined,
 ): readonly T[] {
-  const selected = exploration
-    ? [...ranked.filter((row) => row !== exploration).slice(0, 2), exploration]
-    : ranked.slice(0, 3)
-  return ranked.filter((row) => selected.includes(row))
+  if (!exploration) return ranked.slice(0, 3)
+  const index = ranked.indexOf(exploration)
+  if (index < 0) return ranked.slice(0, 2)
+  return index < 3 ? ranked.slice(0, 3) : [ranked[0]!, ranked[1]!, exploration]
 }

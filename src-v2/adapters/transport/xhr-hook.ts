@@ -1,7 +1,6 @@
 import { createXhrPreparation } from './xhr-dispatch.ts'
 import { closedByteRange } from '../../domain/route-completion.ts'
 import {
-  responseFailure,
   type TransportContext,
   blockedPlayurl,
   blockedPlayurlText,
@@ -15,11 +14,11 @@ import { convertXhrOpen, convertXhrHeader, createXhrBodyConverter } from './xhr-
 import {
   createXhrRequestState,
   resetXhrTransform,
-  createXhrCompletion,
+  observeXhrCompletion,
   type NativeRangeReaders,
   type XhrMeta,
 } from './xhr-request.ts'
-import { transformXhrJson, transformXhrText } from './xhr-response.ts'
+import { transformXhrResponse } from './xhr-response.ts'
 import { XhrEarlyRetry } from './xhr-early-retry.ts'
 import {
   type EarlyRetryRoutingPort,
@@ -96,6 +95,13 @@ export class XhrHookAdapter {
                 : undefined,
           }
         : null
+    const events = {
+      add: originalAdd,
+      remove: originalRemove,
+      readyState: nativeReadyState,
+      responseUrl: responseUrlGetter,
+      range: rangeReaders,
+    }
     const withRelay = new WeakSet<XMLHttpRequest>()
     const relayLifetime = new AbortController()
     const bodyValue = createXhrBodyConverter()
@@ -388,58 +394,16 @@ export class XhrHookAdapter {
           )
           self.routes.requestStarted(meta.request)
         }
-        const { noteHeaders, noteRangeHeaders, progress, settle, readStatus } = createXhrCompletion(
+        const settle = observeXhrCompletion(
           this,
           meta,
           self,
           retry,
           () => xhrMeta.get(this) === meta,
           () => nativeAccepted,
-          responseUrlGetter,
           mediaRange,
-          rangeReaders,
+          events,
         )
-        const load = (event: Event): void => {
-          const status = readStatus()
-          settle(
-            status >= 200 && status < 400 ? 'success' : 'failure',
-            responseFailure(meta.applied?.decision.routeType, status),
-            false,
-            event,
-          )
-        }
-        // A DONE readystatechange handler may already have sent the replacement on this object.
-        const terminalCurrent = (event: Event): boolean =>
-          !event.isTrusted || nativeReadyState.call(this) === 4
-        const error = (event: Event): void => {
-            if (terminalCurrent(event)) settle('failure', 'network', false, event)
-          },
-          timeout = (event: Event): void => {
-            if (terminalCurrent(event)) settle('failure', 'timeout', true, event)
-          },
-          abort = (event: Event): void => {
-            if (terminalCurrent(event)) settle('abort', undefined, false, event)
-          }
-        originalAdd.call(this, 'readystatechange', noteHeaders)
-        if (meta.request) originalAdd.call(this, 'progress', progress as EventListener)
-        originalAdd.call(this, 'load', load)
-        originalAdd.call(this, 'error', error)
-        meta.onTimeout = timeout
-        if (mediaRange && (meta.request?.mediaRangeEligible || meta.request?.mpdRange?.temporary))
-          meta.onRangeHeaders = noteRangeHeaders
-        originalAdd.call(this, 'timeout', timeout, true)
-        originalAdd.call(this, 'abort', abort)
-        meta.cleanup = () => {
-          delete meta.onTimeout
-          delete meta.onRangeHeaders
-          retry.cleanup(this, meta)
-          originalRemove.call(this, 'readystatechange', noteHeaders)
-          if (meta.request) originalRemove.call(this, 'progress', progress as EventListener)
-          originalRemove.call(this, 'load', load)
-          originalRemove.call(this, 'error', error)
-          originalRemove.call(this, 'timeout', timeout, true)
-          originalRemove.call(this, 'abort', abort)
-        }
         if (meta.request) meta.startedTick = self.tick()
         const currentTarget =
           !meta.request || !meta.applied || self.fixedDispatchCurrent(meta.request, meta.applied)
@@ -682,10 +646,10 @@ export class XhrHookAdapter {
         const strict = self.routes.isCatalogOnly()
         resetXhrTransform(meta, self, strict)
         if (this.responseType === 'json') {
-          return transformXhrJson(self, meta, raw, strict, () => this.status)
+          return transformXhrResponse(self, meta, this, strict, raw, 'json')
         }
         if ((this.responseType === '' || this.responseType === 'text') && typeof raw === 'string') {
-          return transformXhrText(self, meta, raw, strict, () => this.status)
+          return transformXhrResponse(self, meta, this, strict, raw)
         }
         self.notePlayurl(
           'xhr',
@@ -713,7 +677,7 @@ export class XhrHookAdapter {
         }
         const strict = self.routes.isCatalogOnly()
         resetXhrTransform(meta, self, strict)
-        return transformXhrText(self, meta, raw, strict, () => this.status)
+        return transformXhrResponse(self, meta, this, strict, raw)
       }
       Object.defineProperty(proto, 'responseText', {
         ...responseTextDescriptor,

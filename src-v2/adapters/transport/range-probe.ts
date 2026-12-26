@@ -4,6 +4,7 @@ import {
   type RangeProbeResult,
 } from '../../application/measurement/measurement-contracts.ts'
 import { parseProbeRange, type ProbeRange } from '../../domain/probe-range.ts'
+import { MIN_THROUGHPUT_BYTES } from '../../domain/evidence.ts'
 import { directProbeUrl } from '../../domain/url-policy.ts'
 import { measuredTiming, readMonotonic } from '../../domain/measurement-time.ts'
 export class RangeProbeAdapter implements RangeProbePort {
@@ -44,7 +45,10 @@ export class RangeProbeAdapter implements RangeProbePort {
         elapsedMs: timing.elapsedMs,
         ttfbMs: timing.ttfbMs,
         speedEligible:
-          directRange && payloadValid && timing.speedEligible && receivedBytes >= 64 * 1024,
+          directRange &&
+          payloadValid &&
+          timing.speedEligible &&
+          receivedBytes >= MIN_THROUGHPUT_BYTES,
       }
     }
     try {

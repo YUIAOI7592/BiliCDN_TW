@@ -12,7 +12,7 @@ import {
   type DecisionId,
   type MediaKind,
 } from '../domain/model.ts'
-import { type RouteIdentity } from '../domain/route-model.ts'
+import { type NativeCandidate, type RouteIdentity } from '../domain/route-model.ts'
 import {
   type OutputRole,
   type RegisterRepresentationInput,
@@ -106,6 +106,29 @@ export class SignedRouteVault implements SignedRouteVaultPort {
     return this.#byKey.get(`${kind}:${key}:${codec}:${height}`) ?? null
   }
 
+  #groupFull(kind: MediaKind): boolean {
+    let remaining = kind === 'video' ? MAX_VIDEO_GROUPS : MAX_AUDIO_GROUPS
+    if (this.#groups.size < remaining) return false
+    for (const group of this.#groups.values())
+      if (group.identity.kind === kind && --remaining === 0) return true
+    return false
+  }
+
+  // Compare only exact URLs of the same media kind on opposite sides of the trust boundary.
+  #conflictingGroups(kind: MediaKind, trusted: boolean, sources: ReturnType<typeof admitSources>) {
+    const conflicts = new Set<RepresentationId>()
+    for (const { url } of sources) {
+      const owners = this.#byUrl.get(url)
+      if (!owners) continue
+      for (const rep of owners) {
+        const group = this.#groups.get(rep)
+        if (group?.identity.kind === kind && (group.source === 'trusted-api') !== trusted)
+          conflicts.add(rep)
+      }
+    }
+    return conflicts
+  }
+
   register(input: RegisterRepresentationInput): RepresentationId | null {
     if (input.generation !== this.#generation || input.epoch !== this.#epoch) return null
     const key = `${input.kind}:${input.key}:${input.codec}:${input.height}`
@@ -114,58 +137,37 @@ export class SignedRouteVault implements SignedRouteVaultPort {
     if (prior?.source === 'trusted-api' && input.source !== 'trusted-api') return priorId ?? null
     if (prior?.mpdRevision && (input.source === 'page-hint' || input.source === 'transport'))
       return priorId ?? null
-    const admittedSources = admitSources(input.urls, input.source === 'trusted-api')
-    const sharedExact = new Set<RepresentationId>()
-    for (const route of admittedSources) {
-      for (const rep of this.#byUrl.get(route.url) ?? []) {
-        if (this.#groups.get(rep)?.identity.kind === input.kind) sharedExact.add(rep)
-      }
+    const trusted = input.source === 'trusted-api'
+    const admitted = admitSources(input.urls, trusted)
+    const conflicts = this.#conflictingGroups(input.kind, trusted, admitted)
+    if (trusted) {
+      // A trusted API URL supersedes provisional groups even with a different key.
+      for (const rep of conflicts) if (rep !== priorId) this.#dropGroup(rep)
+    } else if (conflicts.size) {
+      return conflicts.size === 1 ? (conflicts.values().next().value ?? null) : null
     }
-    if (input.source !== 'trusted-api') {
-      const authoritative = [...sharedExact].filter(
-        (rep) => this.#groups.get(rep)?.source === 'trusted-api',
-      )
-      if (authoritative.length)
-        return authoritative.length === 1 ? (authoritative[0] ?? null) : null
-    } else {
-      // A trusted API URL takes exact-URL attribution away from provisional groups,
-      // even when a page hint supplied a different representation key.
-      for (const rep of sharedExact) {
-        if (rep === priorId || this.#groups.get(rep)?.source === 'trusted-api') continue
-        this.#dropGroup(rep)
-      }
-    }
-    const admitted = admittedSources.map((route) => route.url)
     const refresh =
-      !!prior &&
-      input.source === 'trusted-api' &&
-      prior.source === 'trusted-api' &&
-      input.refreshTrustedSources === true
+      !!prior && trusted && prior.source === 'trusted-api' && input.refreshTrustedSources === true
     const refreshed =
       refresh &&
       (admitted.length !== prior.routes.length ||
-        admitted.some((url) => !prior.routes.some((route) => route.url === url)))
-    const promoted = !!prior && input.source === 'trusted-api' && prior.source !== 'trusted-api'
+        admitted.some(({ url }) => !prior.routes.some((route) => route.url === url)))
+    const promoted = !!prior && trusted && prior.source !== 'trusted-api'
     // Each observed video list is a bounded snapshot. Never accumulate old signatures
     // or grant a same-key page hint a place in the current player inventory.
     const playerVideo = input.source === 'player-mpd' && input.kind === 'video'
     if (
       playerVideo &&
       prior?.mpdRevision &&
-      admittedSources[0]?.rawIndex === 0 &&
+      admitted[0]?.rawIndex === 0 &&
       prior.bandwidth === input.bandwidth &&
       prior.frameRate === declaredFrameRate(input.frameRate) &&
       admitted.length === prior.routes.length &&
-      admitted.every((url, index) => prior.routes[index]?.url === url)
+      admitted.every(({ url }, index) => prior.routes[index]?.url === url)
     )
       return priorId ?? null
     const replaced = promoted || refreshed || (playerVideo && !!prior)
-    const cap = input.kind === 'video' ? MAX_VIDEO_GROUPS : MAX_AUDIO_GROUPS
-    if (
-      !prior &&
-      [...this.#groups.values()].filter((group) => group.identity.kind === input.kind).length >= cap
-    )
-      return null
+    if (!prior && this.#groupFull(input.kind)) return null
     const rep = priorId ?? representationId(`${input.kind}:group-${++this.#serial}`)
     if (replaced && priorId && prior) {
       this.#revokeGroupRoutes(priorId, prior)
@@ -175,9 +177,9 @@ export class SignedRouteVault implements SignedRouteVaultPort {
     const routes: StoredRoute[] = replaced
       ? []
       : refresh
-        ? admitted.map((url) => prior.routes.find((route) => route.url === url)!)
+        ? admitted.map(({ url }) => prior.routes.find((route) => route.url === url)!)
         : [...(prior?.routes ?? [])]
-    for (const source of admittedSources) {
+    for (const source of admitted) {
       if (this.#urlChars + source.url.length > MAX_URL_CHARS) continue
       if (routes.some((route) => route.url === source.url)) continue
       if (routes.length >= MAX_URLS_PER_GROUP) {
@@ -220,8 +222,8 @@ export class SignedRouteVault implements SignedRouteVaultPort {
           })
     const mpd =
       playerVideo &&
-      admittedSources[0]?.rawIndex === 0 &&
-      admittedSources[0].url === routes[0]?.url &&
+      admitted[0]?.rawIndex === 0 &&
+      admitted[0].url === routes[0]?.url &&
       routes[0]?.selectable &&
       Number.isSafeInteger(input.height) &&
       input.height > 0 &&
@@ -229,7 +231,7 @@ export class SignedRouteVault implements SignedRouteVaultPort {
     // The declared DASH primary can itself have been rejected. Select only
     // from admitted routes and retire the handle with this source snapshot.
     const opaqueDash =
-      input.source === 'trusted-api' &&
+      trusted &&
       input.codec !== 'mp4' &&
       input.codec !== 'flv' &&
       parseMediaUrl(input.urls[0] ?? '')?.kind === 'unknown'
@@ -459,40 +461,24 @@ export class SignedRouteVault implements SignedRouteVaultPort {
 
   candidates(
     representation: RepresentationId,
-    unlockedHosts: ReadonlySet<string>,
+    unlockedHosts?: ReadonlySet<string>,
   ): VaultCandidates {
     const group = this.#groups.get(representation)
     if (!group) return { native: Object.freeze([]), root: null }
-    const invalid = this.#invalid.get(representation) ?? new Set<string>()
-    const native = group.routes
-      .filter(
-        (route) =>
-          route.selectable &&
-          !invalid.has(route.host) &&
-          (route.activelyExplorable || unlockedHosts.has(route.host)),
-      )
-      .map((route) =>
-        Object.freeze({
-          type: 'native-signed' as const,
-          host: route.host,
-          kind: group.identity.kind,
-
-          route: group.identity,
-          handle: route.handle,
-          activelyExplorable: route.activelyExplorable,
-        }),
-      )
-    const first = group.routes.find((route) => route.selectable && !invalid.has(route.host))
-    const root = first
-      ? Object.freeze({
-          type: 'root-original' as const,
-          host: first.host,
-          kind: group.identity.kind,
-
-          route: group.identity,
-          handle: first.handle,
-        })
-      : null
+    const invalid = this.#invalid.get(representation)
+    const native: NativeCandidate[] = []
+    let root: VaultCandidates['root'] = null
+    const route = group.identity
+    const kind = route.kind
+    for (const { selectable, host, handle, activelyExplorable } of group.routes) {
+      if (!selectable || invalid?.has(host)) continue
+      // An original route can be playable without being unlocked for exploration.
+      root ??= Object.freeze({ type: 'root-original', host, kind, route, handle })
+      if (activelyExplorable || unlockedHosts?.has(host))
+        native.push(
+          Object.freeze({ type: 'native-signed', host, kind, route, handle, activelyExplorable }),
+        )
+    }
     return { native: Object.freeze(native), root }
   }
 

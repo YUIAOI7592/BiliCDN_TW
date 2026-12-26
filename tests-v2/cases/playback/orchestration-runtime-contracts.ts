@@ -5,6 +5,7 @@ import assert from 'node:assert/strict'
 import { type TestContext } from 'node:test'
 import { playurlResult } from '../../support/playurl.ts'
 import { RuntimeController } from '../../../src-v2/application/runtime-controller.ts'
+import { PagePlayinfoAdapter } from '../../../src-v2/adapters/playurl/page-playinfo.ts'
 import { LifecycleController } from '../../../src-v2/application/lifecycle-controller.ts'
 import { ControlCommands } from '../../../src-v2/application/control-commands.ts'
 import { RouteCoordinator } from '../../../src-v2/application/routing/route-coordinator.ts'
@@ -318,6 +319,27 @@ async function checkClearLearningOrder(t: TestContext): Promise<void> {
   assert.deepEqual(base.meta.get(), { catalogCursor: 0, lastChallengeAt: 0 })
 }
 
+test('nested page hints retain the latest accepted assignment when the adapter is released', (t) => {
+  const scope = testScope(t),
+    page: { __playinfo__?: unknown } = {},
+    first = {},
+    latest = {}
+  scope.defineGlobal('unsafeWindow', { configurable: true, value: page })
+  const adapter = scope.own(
+    new PagePlayinfoAdapter(
+      (payload) => {
+        if (payload === first) page.__playinfo__ = latest
+        return true
+      },
+      () => true,
+    ),
+  )
+  adapter.install()
+  page.__playinfo__ = first
+  adapter.dispose()
+  assert.equal(page.__playinfo__, latest)
+})
+
 async function checkLifecycleOwnership(t: TestContext): Promise<void> {
   const base = createLifecycleResources(t)
   const vault = new SignedRouteVault(),
@@ -367,7 +389,7 @@ async function checkLifecycleOwnership(t: TestContext): Promise<void> {
   const initial = base.session.get().generation
   lifecycle.start()
   assert.strictEqual(base.session.get().generation, initial, 'lifecycle installation is idempotent')
-  lifecycle.acceptPageAssignment({}, 1)
+  lifecycle.acceptPageAssignment({})
   base.clock.advance(0)
   assert.strictEqual(transformed, 1, 'accepted page assignment is not ingested twice by microtask')
   pageKey = '/video/b'
@@ -381,7 +403,7 @@ async function checkLifecycleOwnership(t: TestContext): Promise<void> {
   assert.strictEqual(base.session.get().disabled, true, 'disable starts a disabled generation')
   await base.settings.update({ disabled: false })
   accept = false
-  lifecycle.acceptPageAssignment({}, 2)
+  lifecycle.acceptPageAssignment({})
   const beforeDispose = transformed
   lifecycle.dispose()
   base.clock.advance(0)
@@ -497,7 +519,7 @@ test('V2222 failed lifecycle startup abandons subscriptions and queued work', (t
       },
       {
         install: () => {
-          lifecycle.acceptPageAssignment({}, 1)
+          lifecycle.acceptPageAssignment({})
         },
         dispose: () => {
           calls.push('playinfo.dispose')
@@ -530,7 +552,7 @@ test('V2222 failed lifecycle startup abandons subscriptions and queued work', (t
   clock.advance(0)
   assert.equal(session.get(), before)
   assert.equal(calls.filter((call) => call === 'monitor.start').length, started)
-  assert.equal(lifecycle.acceptPageAssignment({}, 2), false)
+  assert.equal(lifecycle.acceptPageAssignment({}), false)
   assert.equal(transformations, 1)
 })
 

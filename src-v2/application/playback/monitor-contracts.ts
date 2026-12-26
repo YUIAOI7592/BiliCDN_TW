@@ -28,7 +28,6 @@ export interface MonitorSnapshot {
     readonly phase: 'stalled' | 'confirming' | 'settling' | 'stable-retained'
     readonly action: 'waiting' | 'armed' | 'spent'
     readonly startedAt: number
-    readonly fallbackAt: number
     readonly reloadAt: number
     readonly fallbackAvailable: boolean
   } | null

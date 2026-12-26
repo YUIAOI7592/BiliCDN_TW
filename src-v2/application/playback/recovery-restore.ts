@@ -52,6 +52,21 @@ function positionMatches(reading: RestoreReadback, now: () => number, plan?: Res
   return restorePositionMatches(reading, anchor, now)
 }
 
+function recordPositionBaseline(
+  step: RestoreCommandStep,
+  reading: RestoreReadback,
+  now: () => number,
+): boolean {
+  if (reading.positionSec === null || reading.rate === null || reading.paused === null) return false
+  step.positionBaseline = {
+    positionSec: reading.positionSec,
+    at: now(),
+    rate: reading.rate,
+    paused: reading.paused,
+  }
+  return true
+}
+
 export function advanceRestoreCommands(
   plan: RestorePlan,
   player: Pick<RecoveryPlayerPort, 'performRestore' | 'readRestore' | 'correctRestore'>,
@@ -82,17 +97,9 @@ export function advanceRestoreCommands(
           !beforeRate.owned ||
           !positionMatches(beforeRate, now, plan) ||
           !ready() ||
-          beforeRate.positionSec === null ||
-          beforeRate.rate === null ||
-          beforeRate.paused === null
+          !recordPositionBaseline(plan.step, beforeRate, now)
         )
           return
-        plan.step.positionBaseline = {
-          positionSec: beforeRate.positionSec,
-          at: now(),
-          rate: beforeRate.rate,
-          paused: beforeRate.paused,
-        }
       }
       plan.step.issuedAt = now()
       plan.step.attempt = player.performRestore(
@@ -146,13 +153,7 @@ export function advanceRestoreCommands(
     }
     plan.result = 'verified'
     if (plan.step.phase === 'position') {
-      if (reading.positionSec === null || reading.rate === null || reading.paused === null) return
-      plan.step.positionBaseline = {
-        positionSec: reading.positionSec,
-        at: now(),
-        rate: reading.rate,
-        paused: reading.paused,
-      }
+      if (!recordPositionBaseline(plan.step, reading, now)) return
       if (!advanceRestore(plan, { ...plan.step, phase: 'rate', attempt: null })) return
       continue
     }
@@ -161,13 +162,7 @@ export function advanceRestoreCommands(
       !positionMatches(player.readRestore(plan.step.positionAttempt), now, plan)
     )
       return
-    if (reading.positionSec === null || reading.rate === null || reading.paused === null) return
-    plan.step.positionBaseline = {
-      positionSec: reading.positionSec,
-      at: now(),
-      rate: reading.rate,
-      paused: reading.paused,
-    }
+    if (!recordPositionBaseline(plan.step, reading, now)) return
     return plan.step.attempt
   }
 }

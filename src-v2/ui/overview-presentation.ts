@@ -247,7 +247,9 @@ export function routePresentation(model: ControlCenterSnapshot) {
 
 export function overviewPresentation(model: ControlCenterSnapshot, now: number) {
   const video = model.monitor.video,
-    routes = model.routes
+    routes = model.routes,
+    elapsedMs = model.measurement.startup?.elapsedMs,
+    range = model.measurement.range
   const dimensions =
     video.available &&
     Number.isInteger(video.width) &&
@@ -296,5 +298,9 @@ export function overviewPresentation(model: ControlCenterSnapshot, now: number) 
     ...routePresentation(model),
     format,
     transfers,
+    startupMs: elapsedMs != null && Number.isFinite(elapsedMs) ? Math.round(elapsedMs) : null,
+    probeRange: range
+      ? [range.mode === 'middle' ? '中段' : '首段', range.sizeKnown ? '大小已驗證' : '大小未知']
+      : null,
   }
 }

@@ -155,7 +155,7 @@ export const start = (): void => {
   )
   let lifecycle: LifecycleController | null = null
   const pagePlayinfo = new PagePlayinfoAdapter(
-    (payload, serial) => lifecycle?.acceptPageAssignment(payload, serial),
+    (payload) => lifecycle?.acceptPageAssignment(payload),
     () => !settings.get().disabled && routes.isCatalogOnly(),
   )
   lifecycle = new LifecycleController(

@@ -35,6 +35,39 @@ export function transportSnapshot(observation: TransportObservation): RouteTrans
   })
 }
 
+/** Called only for a direct, unexpired timeout. The coordinator owns any pending entry. */
+export function timeoutDisposition(
+  observation: TransportObservation,
+  sequence: number | undefined,
+  terminalTick: number | null,
+) {
+  const video = observation.kind === 'video'
+  if (
+    observation.timingBasis === 'xhr-terminal' &&
+    ((video && !observation.nativeXhrTimeout) || sequence === undefined || terminalTick === null)
+  )
+    return 'ignore'
+  return observation.nativeXhrTimeout === true && observation.status === 0 && video
+    ? 'pending'
+    : 'ordinary'
+}
+
+/** A direct success can prove connectivity without meeting the higher speed sample threshold. */
+export function deliverySequence(
+  observation: TransportObservation,
+  sequence: number | undefined,
+): number | undefined {
+  return observation.status >= 200 &&
+    observation.status < 300 &&
+    sequence !== undefined &&
+    observation.responseUrlMatchesRequest !== false &&
+    observation.speedEligible !== false &&
+    observation.bytes > 0 &&
+    observation.elapsedMs > 0
+    ? sequence
+    : undefined
+}
+
 /** Static transport facts only; persistence, current ownership and timing stay at the call site. */
 export function circuitCreditEligible(
   observation: TransportObservation,

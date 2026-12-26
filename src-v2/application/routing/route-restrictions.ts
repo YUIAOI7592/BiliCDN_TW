@@ -76,7 +76,7 @@ export function canUseDecision(
       !policy.incompatible(policy.vault.rootUrl(context.representation) ?? '', decision.host)
     )
   if (!context) return false
-  return policy.vault
-    .candidates(context.representation, policy.unlockedNative(context.representation))
-    .native.some((route) => route.handle === candidate.handle && route.host === decision.host)
+  return policy
+    .nativeCandidates(context.representation)
+    .some((route) => route.handle === candidate.handle && route.host === decision.host)
 }

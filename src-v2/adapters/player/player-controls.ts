@@ -1,12 +1,19 @@
 import {
   PlayerInputBindings,
+  bindKeyboardDispatch,
   isControlKeyboard,
   isEditableTarget,
   progressPointerId,
 } from './input-bindings.ts'
 import { type PlayerControlSnapshot } from '../../application/playback/player-contracts.ts'
 import { type TimeoutSchedulerPort } from '../../application/scheduler-contracts.ts'
-import { safeCall, type UnknownRecord, observeMethod, isRecord } from './player-sdk.ts'
+import {
+  safeCall,
+  type UnknownRecord,
+  observeMethod,
+  observeSdkPlay,
+  isRecord,
+} from './player-sdk.ts'
 import { PlayerReloadOwnership, type PlayerControlSources } from './player-reload.ts'
 import { PlayerRestoreCommands, type RestoreCommandResult } from './player-restore.ts'
 import {
@@ -62,27 +69,22 @@ interface PendingGoal {
   progress: number
   initialization: { revision: number; seekRevision: number; position: number } | null
 }
-interface KeyboardSeek {
+interface KeyboardCandidate {
   readonly event: KeyboardEvent
   readonly video: HTMLVideoElement
   readonly player: UnknownRecord | null
   readonly lifecycle: string
-  readonly position: number
   readonly core: unknown
   readonly revision: number
   stop: () => void
 }
-interface KeyboardPlayback {
-  readonly event: KeyboardEvent
-  readonly video: HTMLVideoElement
-  readonly player: UnknownRecord | null
-  readonly core: unknown
-  readonly lifecycle: string
+interface KeyboardSeek extends KeyboardCandidate {
+  readonly position: number
+}
+interface KeyboardPlayback extends KeyboardCandidate {
   readonly paused: boolean
   readonly rate: number
   readonly kind: 'pause' | 'rate'
-  readonly revision: number
-  stop: () => void
 }
 interface NativePosition {
   readonly video: HTMLVideoElement
@@ -292,6 +294,18 @@ export class PlayerControlObserver {
     )
   }
 
+  #samePlayer(
+    video: HTMLVideoElement | null,
+    player: UnknownRecord | null,
+    lifecycle: string,
+  ): boolean {
+    return (
+      video === this.sources.video() &&
+      player === this.sources.player() &&
+      lifecycle === this.sources.lifecycleKey()
+    )
+  }
+
   #goalCurrent(goal: PendingGoal): boolean {
     const video = this.sources.video(),
       player = this.sources.player(),
@@ -310,9 +324,7 @@ export class PlayerControlObserver {
         (!!reload &&
           this.#reload.owner() === reload &&
           (core === null || core === undefined || core === reload.replacement))) &&
-      video === this.sources.video() &&
-      player === this.sources.player() &&
-      lifecycle === this.sources.lifecycleKey() &&
+      this.#samePlayer(video, player, lifecycle) &&
       this.#seek.goal === goal &&
       goal.userRevision === this.#userRevision
     )
@@ -335,9 +347,7 @@ export class PlayerControlObserver {
       lifecycle = this.sources.lifecycleKey(),
       core = safeCall(player, '__core')
     if (
-      video !== this.sources.video() ||
-      player !== this.sources.player() ||
-      lifecycle !== this.sources.lifecycleKey() ||
+      !this.#samePlayer(video, player, lifecycle) ||
       revision !== this.#userRevision ||
       controlRevision !== this.#controlRevision
     )
@@ -555,10 +565,7 @@ export class PlayerControlObserver {
           : null
       const position = video.currentTime
       const current =
-        video === this.sources.video() &&
-        player === this.sources.player() &&
-        lifecycle === this.sources.lifecycleKey() &&
-        this.environment.isActuallyVisible()
+        this.#samePlayer(video, player, lifecycle) && this.environment.isActuallyVisible()
       if (
         !current ||
         video !== this.#controlVideo ||
@@ -971,35 +978,27 @@ export class PlayerControlObserver {
     }
     if (lifecycle !== candidate.lifecycle || revision !== this.#keyboardRevision) return
     this.#seek.keyboard = candidate
-    // A late bubble observer covers direct currentTime writes without wrapping media accessors.
-    const type = event.type
-    const finish = (observed: Event): void => {
-      if (observed === event && this.#seek.keyboard === candidate) this.#confirmKeyboardSeek()
-    }
-    window.addEventListener(type, finish)
-    const cancel = this.environment.scheduler.timeout(() => {
-      if (this.#seek.keyboard === candidate) this.#clearKeyboardSeek()
-    }, 0)
-    candidate.stop = () => {
-      cancel()
-      window.removeEventListener(type, finish)
-    }
+    candidate.stop = bindKeyboardDispatch(event, this.environment, event.type, (phase) => {
+      if (this.#seek.keyboard !== candidate) return
+      if (phase === 'bubble') this.#confirmKeyboardSeek()
+      else this.#clearKeyboardSeek()
+    })
   }
 
   #confirmKeyboardSeek(): void {
     const candidate = this.#seek.keyboard
     if (!candidate) return
+    const currentPlayer = () =>
+      candidate.video === this.#controlVideo &&
+      candidate.player === this.#seekOwner &&
+      this.#samePlayer(candidate.video, candidate.player, candidate.lifecycle) &&
+      this.environment.isActuallyVisible()
     try {
       // A timer only releases references. Dispatch ownership, not elapsed time, grants attribution.
       if (
         candidate.event.eventPhase === Event.NONE ||
         candidate.revision !== this.#keyboardRevision ||
-        candidate.video !== this.#controlVideo ||
-        candidate.player !== this.#seekOwner ||
-        candidate.video !== this.sources.video() ||
-        candidate.player !== this.sources.player() ||
-        candidate.lifecycle !== this.sources.lifecycleKey() ||
-        !this.environment.isActuallyVisible()
+        !currentPlayer()
       ) {
         if (this.#seek.keyboard === candidate) this.#clearKeyboardSeek()
         return
@@ -1014,15 +1013,7 @@ export class PlayerControlObserver {
       const actualSeek =
         seeking || (readyState === 0 && core === candidate.core && !this.#reload.inCall)
       if (this.#seek.keyboard !== candidate || candidate.revision !== this.#keyboardRevision) return
-      if (
-        candidate.event.eventPhase === Event.NONE ||
-        candidate.video !== this.#controlVideo ||
-        candidate.player !== this.#seekOwner ||
-        candidate.video !== this.sources.video() ||
-        candidate.player !== this.sources.player() ||
-        candidate.lifecycle !== this.sources.lifecycleKey() ||
-        !this.environment.isActuallyVisible()
-      ) {
+      if (candidate.event.eventPhase === Event.NONE || !currentPlayer()) {
         if (this.#seek.keyboard === candidate) this.#clearKeyboardSeek()
         return
       }
@@ -1077,18 +1068,11 @@ export class PlayerControlObserver {
     )
       return
     this.#keyboardPlayback = candidate
-    const finish = (observed: Event): void => {
-      if (observed === event && this.#keyboardPlayback === candidate)
-        this.#confirmKeyboardPlayback()
-    }
-    window.addEventListener(event.type, finish)
-    const cancel = this.environment.scheduler.timeout(() => {
-      if (this.#keyboardPlayback === candidate) this.#clearKeyboardPlayback()
-    }, 0)
-    candidate.stop = () => {
-      cancel()
-      window.removeEventListener(event.type, finish)
-    }
+    candidate.stop = bindKeyboardDispatch(event, this.environment, undefined, (phase) => {
+      if (this.#keyboardPlayback !== candidate) return
+      if (phase === 'bubble') this.#confirmKeyboardPlayback()
+      else this.#clearKeyboardPlayback()
+    })
   }
 
   #confirmKeyboardPlayback(): void {
@@ -1157,9 +1141,7 @@ export class PlayerControlObserver {
       drag.player !== this.#seekOwner ||
       !this.environment.isActuallyVisible() ||
       drag.video.isConnected === false ||
-      drag.video !== this.sources.video() ||
-      drag.player !== this.sources.player() ||
-      drag.lifecycle !== this.sources.lifecycleKey()
+      !this.#samePlayer(drag.video, drag.player, drag.lifecycle)
     ) {
       if (this.#seek.drag === drag) {
         this.#seek.drag = null
@@ -1186,27 +1168,24 @@ export class PlayerControlObserver {
   }
 
   observePlayIntent(listener: () => void): () => void {
-    const target = this.sources.player(),
-      original = target?.play
+    const target = this.sources.player()
     let stopped = false
-    const stops: (() => void)[] = []
-    if (target && typeof original === 'function') {
-      const wrapped = function (this: unknown, ...args: unknown[]): unknown {
-        let active = false
-        try {
-          active = unsafeWindow.navigator.userActivation?.isActive === true
-        } catch {
-          /* unsupported */
-        }
-        if (!stopped && active) listener()
-        return Reflect.apply(original, this, args)
-      }
-      try {
-        stops.push(observeMethod(target, 'play', original, wrapped))
-      } catch {
-        /* UI observation remains available */
-      }
+    const isStopped = () => stopped
+    const stopSdk = observeSdkPlay(target, isStopped, listener)
+    const stopButton = this.#observePlayButton(target, isStopped, listener)
+    return () => {
+      if (stopped) return
+      stopped = true
+      stopButton?.()
+      stopSdk?.()
     }
+  }
+
+  #observePlayButton(
+    target: UnknownRecord | null,
+    stopped: () => boolean,
+    listener: () => void,
+  ): (() => void) | undefined {
     // An uninitialized website core can ignore its own play button without
     // calling the public SDK method. The trusted control still expresses play
     // intent; the controller retains all pause, route, quota and deadline checks.
@@ -1216,52 +1195,41 @@ export class PlayerControlObserver {
       const region =
         video?.closest('.bpx-player-container, .bilibili-player') ?? video?.parentElement
       const controlRevision = this.#controlRevision
-      if (video && target && region) {
-        const ownerDocument = document
-        const click = (event: Event): void => {
-          if (stopped || !event.isTrusted || !(event.target instanceof Element)) return
-          const userRevision = this.#userRevision
-          const button = event.target.closest('.bpx-player-ctrl-play')
-          if (
-            !button ||
-            !region.contains(button) ||
-            !this.environment.isActuallyVisible() ||
-            video !== this.sources.video() ||
-            target !== this.sources.player() ||
-            lifecycle !== this.sources.lifecycleKey() ||
-            !video.paused ||
-            video.ended ||
-            video.error
-          )
-            return
-          // DOM/SDK reads may reenter cleanup or replace the observed owner.
-          if (
-            stopped ||
-            controlRevision !== this.#controlRevision ||
-            userRevision !== this.#userRevision ||
-            video !== this.sources.video() ||
-            target !== this.sources.player() ||
-            lifecycle !== this.sources.lifecycleKey() ||
-            !this.environment.isActuallyVisible() ||
-            lifecycle !== this.sources.lifecycleKey() ||
-            stopped ||
-            controlRevision !== this.#controlRevision ||
-            userRevision !== this.#userRevision
-          )
-            return
-          listener()
-        }
-        ownerDocument.addEventListener('click', click, { capture: true })
-        stops.push(() => ownerDocument.removeEventListener('click', click, { capture: true }))
+      if (!video || !target || !region) return
+      const ownerDocument = document
+      const click = (event: Event): void => {
+        if (stopped() || !event.isTrusted || !(event.target instanceof Element)) return
+        const userRevision = this.#userRevision
+        const current = () =>
+          !stopped() &&
+          controlRevision === this.#controlRevision &&
+          userRevision === this.#userRevision
+        const button = event.target.closest('.bpx-player-ctrl-play')
+        if (
+          !button ||
+          !region.contains(button) ||
+          !this.environment.isActuallyVisible() ||
+          !this.#samePlayer(video, target, lifecycle) ||
+          !video.paused ||
+          video.ended ||
+          video.error
+        )
+          return
+        // DOM/SDK reads may reenter cleanup or replace the observed owner.
+        if (
+          !current() ||
+          !this.#samePlayer(video, target, lifecycle) ||
+          !this.environment.isActuallyVisible() ||
+          lifecycle !== this.sources.lifecycleKey() ||
+          !current()
+        )
+          return
+        listener()
       }
+      ownerDocument.addEventListener('click', click, { capture: true })
+      return () => ownerDocument.removeEventListener('click', click, { capture: true })
     } catch {
       /* A missing DOM does not remove the existing SDK observer. */
-    }
-    return () => {
-      if (!stopped) {
-        stopped = true
-        for (const stop of stops.reverse()) stop()
-      }
     }
   }
 
@@ -1293,9 +1261,7 @@ export class PlayerControlObserver {
       try {
         if (!canCommit() || !revisionsMatch()) return false
         const same =
-          video === this.sources.video() &&
-          player === this.sources.player() &&
-          lifecycle === this.sources.lifecycleKey() &&
+          this.#samePlayer(video, player, lifecycle) &&
           core === safeCall(player, '__core') &&
           this.environment.isActuallyVisible()
         return same && canCommit() && revisionsMatch()

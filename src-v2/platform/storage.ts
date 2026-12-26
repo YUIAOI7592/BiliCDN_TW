@@ -26,14 +26,6 @@ export class TampermonkeyStorage implements StoragePort {
     GM_setValue(key, value)
   }
 
-  delete(key: string): void {
-    try {
-      GM_deleteValue(key)
-    } catch {
-      /* fail-open */
-    }
-  }
-
   listen<T>(key: string, listener: (value: T, remote: boolean) => void): () => void {
     if (typeof GM_addValueChangeListener !== 'function') return () => undefined
     let id: number

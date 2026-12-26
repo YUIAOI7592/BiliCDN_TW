@@ -56,7 +56,7 @@ export class LifecycleController implements LifecyclePort {
     }
   }
 
-  acceptPageAssignment(payload: unknown, _serial: number): boolean {
+  acceptPageAssignment(payload: unknown): boolean {
     if (!this.#active) return false
     this.#pending = {
       payload,
@@ -124,6 +124,6 @@ interface LifecycleRoutesPort extends Pick<RouteCoordinatorPort, 'resetEpoch'> {
 interface LifecycleMonitorPort extends Pick<MonitorPort, 'start' | 'stop' | 'reset'> {}
 interface LifecyclePort {
   start(): void
-  acceptPageAssignment(payload: unknown, serial: number): boolean
+  acceptPageAssignment(payload: unknown): boolean
   dispose(): void
 }

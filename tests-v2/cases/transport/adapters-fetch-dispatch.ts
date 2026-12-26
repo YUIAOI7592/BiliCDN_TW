@@ -787,6 +787,43 @@ test('V232 Fetch releases a synchronous native refusal and preserves the thrown 
   )
 })
 
+test('XHR completion pairs native listeners in order across send and reuse', async (t) => {
+  const calls: [string, string, unknown, unknown][] = []
+  const base = await createTransportFixture(t, (_, { FakeXhr }) => {
+    const proto = FakeXhr.prototype
+    for (const key of ['addEventListener', 'removeEventListener'] as const) {
+      const original = proto[key]
+      proto[key] = function (type, listener, options) {
+        calls.push([key, type, listener, options])
+        Reflect.apply(original, this, arguments)
+      }
+    }
+  })
+  const xhr = new base.FakeXhr()
+  for (const media of [true, false]) {
+    xhr.open('GET', media ? base.gatedUrl : 'https://www.bilibili.com/')
+    calls.length = 0 // Exclude relays installed for the lifetime of the hook.
+    xhr.send()
+    const types = [
+      'readystatechange',
+      ...(media ? ['progress'] : []),
+      'load',
+      'error',
+      'timeout',
+      'abort',
+    ]
+    const added = calls.slice(0, types.length)
+    assert.deepEqual(
+      added.map(([method, type, , options]) => [method, type, options]),
+      types.map((type) => ['addEventListener', type, type === 'timeout' ? true : undefined]),
+    )
+    assert.deepEqual(
+      calls.slice(types.length),
+      added.map(([, type, listener, options]) => ['removeEventListener', type, listener, options]),
+    )
+  }
+})
+
 test('V232 XHR accepts once after native send returns, never on open or a thrown send', async (t) => {
   const failure = new TypeError('refused')
   let fail = true
@@ -925,6 +962,24 @@ for (const transport of ['Fetch', 'XHR']) {
     assert.equal(observed, 1)
   })
 }
+
+test('bodyless media Fetch returns the original response and settles its HTTP failure once', async (t) => {
+  const response = new Response(null, { status: 503 })
+  const base = await createTransportFixture(t, (_, resources) => {
+    resources.fakeWindow.fetch = async () => response
+  })
+  assert.equal(await base.fakeWindow.fetch(base.gatedUrl), response)
+  assert.deepEqual(
+    base.observations.map(({ outcome, failureKind, status, bytes, timingBasis }) => [
+      outcome,
+      failureKind,
+      status,
+      bytes,
+      timingBasis,
+    ]),
+    [['failure', 'http-5xx', 503, 0, 'fetch-consumer']],
+  )
+})
 
 test('managed Fetch uses one response reader and reports caller cancellation once', async (t) => {
   const base = await createTransportFixture(t)

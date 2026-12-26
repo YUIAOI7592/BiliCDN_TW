@@ -53,3 +53,27 @@ export const observeMethod = (
     }
   }
 }
+
+export function observeSdkPlay(
+  target: UnknownRecord | null,
+  stopped: () => boolean,
+  listener: () => void,
+): (() => void) | undefined {
+  const original = target?.play
+  if (!target || typeof original !== 'function') return
+  const wrapped = function (this: unknown, ...args: unknown[]): unknown {
+    let active = false
+    try {
+      active = unsafeWindow.navigator.userActivation?.isActive === true
+    } catch {
+      /* unsupported */
+    }
+    if (!stopped() && active) listener()
+    return Reflect.apply(original, this, args)
+  }
+  try {
+    return observeMethod(target, 'play', original, wrapped)
+  } catch {
+    /* UI observation remains available */
+  }
+}

@@ -1,8 +1,7 @@
 import {
   type ControlCenterSnapshot,
-  type ControlViewFrame,
   type ControlViewActions,
-  type ControlViewBinding,
+  type ControlViewRefresh,
 } from './control-contracts.ts'
 import { createButton } from './elements.ts'
 import { describeStatus } from './status-summary.ts'
@@ -24,11 +23,11 @@ function metric(label: string, unit: string) {
   return { node, value, hint }
 }
 export function renderOverview(
-  frame: ControlViewFrame,
+  body: HTMLDivElement,
   actions: ControlViewActions,
   now: () => number,
   initialModel: ControlCenterSnapshot,
-): ControlViewBinding {
+): ControlViewRefresh {
   const status = text('h3', 'playback'),
     format = text('span', 'badge')
   const hero = text('div', 'hero')
@@ -65,8 +64,8 @@ export function renderOverview(
     details.replaceChildren(...(expanded ? [summary] : []))
     if (expanded) summary.textContent = describeStatus(currentModel, now())
   })
-  frame.body.append(hero, supply, metrics, routes, selected, activity, expand, details)
-  const refresh = (model: ControlCenterSnapshot): void => {
+  body.append(hero, supply, metrics, routes, selected, activity, expand, details)
+  return (model) => {
     currentModel = model
     const video = model.monitor.video
     const display = overviewPresentation(model, now())
@@ -95,21 +94,10 @@ export function renderOverview(
     const start = model.measurement.startup
     startup.textContent =
       '起播：' +
-      (start
-        ? startupLabel(start.state, start.reason, start.result) +
-          (start.elapsedMs != null && Number.isFinite(start.elapsedMs)
-            ? ' · ' + Math.round(start.elapsedMs) + ' ms'
-            : '')
-        : '尚無起播量測')
-    const range = model.measurement.range
+      (start ? startupLabel(start.state, start.reason, start.result) : '尚無起播量測') +
+      (display.startupMs === null ? '' : ' · ' + display.startupMs + ' ms')
     measurement.textContent =
-      display.measurement +
-      (range
-        ? ' · ' +
-          (range.mode === 'middle' ? '中段' : '首段') +
-          ' · ' +
-          (range.sizeKnown ? '大小已驗證' : '大小未知')
-        : '')
+      display.measurement + (display.probeRange ? ' · ' + display.probeRange.join(' · ') : '')
     retry.textContent =
       '提前重試：' +
       (model.earlyRetry
@@ -124,5 +112,4 @@ export function renderOverview(
         : '尚未取得狀態')
     // The long summary is captured only on request, never rebuilt by the playback tick.
   }
-  return { refresh }
 }

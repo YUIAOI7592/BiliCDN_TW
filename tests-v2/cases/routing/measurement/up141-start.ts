@@ -42,7 +42,6 @@ function startup(t: TestContext, cached = false) {
         startupOptions: () => ({
           candidates,
           demand: { kind: 'video', requiredMbps: 1, highDemand: false },
-          originalHost: '',
         }),
         startupDisconnected: (context) => {
           assert.equal(context, identity)

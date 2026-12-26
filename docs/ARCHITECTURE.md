@@ -80,9 +80,9 @@ UI 寫入規則檢查點號呼叫的接收器名稱與列出的修改方法名�
 | --- | --- | --- |
 | RouteCoordinator | routing/ 的 request-policy、候選／限制／播放器輸出、傳輸分類、私有 RequestOwnership／RetryPermitState／RetryEvidence／PendingXhrTimeouts／SlowTransfers／ConnectionRecovery、純 route-projection 與熔斷觀察 | 所有政策修訂、計畫、工作 ID、事件、等待後重新驗證、傳輸提交、親和與 Vault 登記 |
 | ControlCenter | ControlReadModelPort／labels／styles／elements／overview／settings views | 宿主／封閉 ShadowRoot、鍵盤／焦點、視圖版本與非同步命令 |
-| PlayerAdapter | media／sdk／input-bindings 與單一 PlayerControlObserver，Observer 使用私有 PlayerReloadOwnership／PlayerRestoreCommands | Observer 保有操作修訂、可信目標及觀察接線。私有助手分別管理自有重載與替換核心的證明，以及還原命令、回讀與落地紀錄。PlayerAdapter 保有既有呼叫與測試覆寫介面。 |
-| PlayerMonitor／RecoveryController | domain/playback-progress 的純控制身分、時間及影格比較，共用的 recovery-timing 核心與停滯期限判斷，以及 Recovery 私有的 recovery-restore 位置／倍速步驟 | Monitor 保有停滯段。Recovery 持有 token、期限、額度、breaker、核心重載與還原計畫，並決定何時播放和確認進度。 |
-| XhrHookAdapter | xhr-values／xhr-dispatch／xhr-request／xhr-response | 唯一 metadata WeakMap、原生 getter／guards、send 派送、安裝與按所有權還原；dispatch 只處理本次原生準備，request 管理當筆終止，response 只轉換及快取當筆狀態 |
+| PlayerAdapter | media／sdk／input-bindings 與單一 PlayerControlObserver，Observer 使用私有 PlayerReloadOwnership／PlayerRestoreCommands | Observer 保有操作修訂、可信目標及觀察接線。兩種鍵盤意圖共用監聽與清理，確認跳轉和確認播放鍵各自重查操作歸屬。私有助手分別管理自有重載與替換核心的證明，以及還原命令、回讀與落地紀錄。PlayerAdapter 保有既有呼叫與測試覆寫介面。 |
+| PlayerMonitor／RecoveryController | domain/playback-progress 的純控制身分、時間及影格比較，共用的 recovery-timing 備援、核心重載與停滯期限判斷，以及 Recovery 私有的 recovery-restore 位置／倍速步驟 | Monitor 依序採樣、更新停滯段並通知恢復。Recovery 持有 token、期限、額度、breaker、核心重載與還原計畫，並決定何時播放和確認進度。 |
+| XhrHookAdapter | xhr-values／xhr-dispatch／xhr-request／xhr-response | 唯一 metadata WeakMap、原生 getter／guards、send 派送、安裝與按所有權還原。dispatch 處理本次原生準備，request 依送出順序登記和解除每筆事件監聽並結案，response 處理文字及 JSON 轉換與快取 |
 
 助手沒有第二份 Native 授權索引或可獨立變更親和的能力。詳見 [v2.2.15 模組歸屬紀錄](../archive/retired/docs/MODULARIZATION_v2.2.15_2026-11-08.md)。
 
@@ -131,7 +131,7 @@ Vault 是唯一 Native 授權來源。每組可信 API 來源只掃描 primary �
 
 可信 DASH 與 MP4／FLV 都以最後接納的最多四個 URL 集合比較，未接納項目變動不旋轉權限。相同集合更新 primary／順序但保留 handles／aliases／authority；真正新增、移除、換簽名或可信提升撤銷舊 handles／aliases／輸出對照並旋轉授權。較低信任提示不能延伸既有 trusted 群組，舊 authority 的晚到工作不取得健康或控制例外。Native 輸出只使用已接納來源；Vault 滿額的相容 fallback 也受相同四筆接納結果限制，不以額外 alias 放回被排除的來源。無合法新來源不復用舊簽名。
 
-`SignedRouteVault` 依本次接納陣列的順序判斷原站與備站，角色不另存序號。先判別角色再篩選可用性。原站不可選時，後續第一個合法來源仍是備站。MPD 保留網站原索引，缺少索引零時不把備站當成主來源。
+`SignedRouteVault` 依本次接納陣列的順序判斷原站與備站，角色不另存序號。先判別角色再篩選可用性。原站不可選時，後續第一個合法來源仍是備站。MPD 保留網站原索引，缺少索引零時不把備站當成主來源。 候選查詢一次走訪當前群組，同時交回可用原線及允許選路的原生候選。原線可播放不代表已取得主動探測資格。起播提交和播放器備站共用精確查找，每次以當前身分解析並核對完整網址。
 
 同一影片表示以 `trusted-api` 優先。尚無可信 API 來源時，播放器目前的 DASH 清單（`player-mpd`）會取代先前的頁面提示。之後的 `page-hint` 不能改寫這份清單、補入網址或預先改選路線。只用 Catalog 時仍會過濾頁面輸出。播放器清單與提示均不更新內容基準。
 
@@ -147,7 +147,7 @@ DomainEvent 只保留有產生者與功能消費者的事件；TransportObservat
 
 [PlayurlAdapter](../src-v2/adapters/playurl/playurl.ts) 在有界深度內走訪已辨識的根層／`data`／`result`／`video_info` 容器，先統計所有容器的 DASH、Dolby／FLAC 與 MP4／FLV `durl` 項目總數，並凍結每個容器的成員數。超過影片 128／音訊 64 時，在讀取任何成員欄位前拒絕；通過後只處理已計入預檢的索引，讀取成員時的陣列增長不擴大解析額度，再逐項驗證及正規化。分段身分包含分支、格式、畫質及陣列索引；缺少或重複的 `order` 不會合併不同分段。資料內容保留原始分段順序與中繼資料，DASH 表示順序由網站保留。格式錯誤、非零頂層 `code` 及不支援格式仍拒絕。
 
-容器預檢與正規化共用第一次取得的分支。每筆的編碼、高度、碼率與分段主網址各取一次，分段共用同一組宣告格式與畫質。識別、摘要與輸出使用已正規化的值。成員讀取或數字轉換拋錯時整批拒絕，交付控制器前重查世代與內容週期。
+容器預檢與正規化共用第一次取得的分支。每筆的編碼、高度、碼率與分段主網址各取一次，分段共用同一組宣告格式與畫質。識別、摘要與輸出使用已正規化的值。成員讀取或數字轉換拋錯時整批拒絕，交付控制器前重查世代與內容週期。 控制器分開處理內容切換、來源登記與輸出規劃。一般路線與僅用內建站各自核對來源後，共用別名及輸出登記。需要的漸進式分段被拒時，在寫回任何項目前返回。
 
 控制器逐段登記，維持當前世代／內容週期及可信來源提升規則。漸進式 Catalog 生成從 `SignedRouteVault` 取得該段第一個安全來源的不透明識別碼，不假設第一個提供的 URL 可以改寫。精確來源路徑／查詢字串保持與本段關聯。Vault 僅在換主機後能生成正常內建 Catalog 目標時，才可為此保留安全可改寫的 PCDN 來源；它不取得 Native 可選資格，也不得成為第二份 URL 索引。DASH 保留既有行為：同媒體表示中，傳入的安全精確 URL 或 Catalog 別名 URL 連同當前查詢字串保留。
 
@@ -191,7 +191,7 @@ Catalog HTTP 403、404／410 只失效當前資源／主機配對，影響後續
 
 資源排除表為空時略過這項查詢所需的資源識別計算。無須排序的 Catalog 輸出預覽遇到不合格站繼續尋找，取得一主五備後停下，嚴格固定只取指定站。正式排名仍處理完整合格候選。
 
-[傳輸結果](../src-v2/application/routing/transport-result.ts)依回應及請求資料分類 HTTP 結果，並判斷鎖定期間的合法備站回應是否能提供速度樣本。`RouteCoordinator` 核對派送歸屬，再處理配對失效、主機鎖、Native 撤銷與主線切換。傳輸故障仍優先於區間偏好。
+[傳輸結果](../src-v2/application/routing/transport-result.ts)依回應、派送序號及終止時點判讀 HTTP 結果、逾時與直接交付，並判斷鎖定期間的合法備站回應是否能提供速度樣本。`RouteCoordinator` 核對派送歸屬、保留待判逾時，並在等待後重查網路、內容與授權，再處理配對失效、主機鎖、Native 撤銷與主線切換。傳輸故障仍優先於區間偏好。
 
 **一般 Catalog 403。** 在允許原生來源的自動模式下，鎖定採用含查詢參數的資源識別。腳本停止對同資源再生成其他目標。合法原線可用時優先保留，原線被禁或該配對遭拒時不得自動另選站。若網站自行選了不同主機、同資源且仍獲精確授權的備站，保留原網址及原區間，不額外重試。這項限制同時適用於規劃、起播結算、派送及故障恢復。僅內建模式排除被拒配對，仍可用其他合法站測速及試連。嚴格固定只可用指定的合法站。切換模式不會清除拒絕紀錄。拖曳試用失敗沿用個別規則。
 
@@ -224,11 +224,11 @@ XHR 每次 open 建立獨立 metadata，區分 opened／waiting／sent／termina
 
 Chrome 同步選項驗證失敗可能把原生 XHR 清成 UNSENT；只有尚未送出的 waiting 請求可標記 needsNativeOpen，在 gate 釋放時重新準備，再檢查所有權與最新政策；已送出的請求絕不因此重播。版本別例外對照由 [HISTORY](HISTORY.md) 追溯。
 
-XHR 的 response／responseText 共用同一組文字轉換及快取助手，JSON 分支也由該助手處理；助手只取得當次 metadata 與最小轉換能力。原生 getter、readyState／responseType／世代檢查與依模式、固定主機及政策修訂重置快取仍在 hook，status 延遲至原有摘要通知位置讀取。重入只保留當次 metadata，沒有新增 in-flight 去重或第二索引。
+XHR 的文字與 JSON 共用播放清單轉換及摘要回報。文字解析與序列化、JSON 複製、失敗回退及兩種快取哨值保持分開。原生 getter、readyState／responseType／世代檢查與依模式、固定主機及政策修訂重置快取仍在 hook，status 延遲至原有摘要通知位置讀取。重入只保留當次 metadata，沒有新增 in-flight 去重或第二索引。
 
 Fetch 輸入與原生送出共用同一正規化 Request，保持單一讀取器。Fetch／XHR 只共用相同失敗分類與完成資料組裝；各自保有原生回應、重入、取消及重用規則，不建立通用傳輸框架。普通 XHR 和播放資料 API 保留請求統計與終止清理，略過媒體專用的進度監聽與回應標頭讀取。位元組單位不分大小寫，仍逐一核對區間端點及總大小。
 
-影片或音訊的 Fetch 觀察原生讀取器的 `closed` 拒絕，網站停止拉取後仍能傳遞底層錯誤。讀取與錯誤通知共用一次結算，網站明確取消時傳遞原始原因並等待原生取消完成。只有讀到 EOF 才確認交付。
+影片或音訊的 Fetch 觀察原生讀取器的 `closed` 拒絕，網站停止拉取後仍能傳遞底層錯誤。無本文回應及串流終止都走單次結算。無本文時保留原生回應，不重複核對區間。讀取與錯誤通知共用一次結算，網站明確取消時傳遞原始原因並等待原生取消完成。只有讀到 EOF 才確認交付。
 
 Fetch 在自己的適配器內同步處理已讀取的 playurl 文字，沿用該次請求的世代、序號及內容身分。需要建立替換回應時共用一個助手，沿用 HTTP 狀態、狀態文字、標頭及瀏覽器允許複製的回應屬性。無本文的原生放行、安全拒絕、串流讀取與取消仍由各自路徑處理。
 
@@ -322,7 +322,7 @@ Fetch 與 XHR 的起播預檢只問有無合法候選，找到第一筆就停止
 
 候選列舉完成後讀一次牆鐘，每站彙總一次速度，排名與測速大小共用這次結果。內建站仍有合格近期速度時，恰滿 300,000 毫秒仍可用 16 KiB 試連。若最後一筆已超過期限且入選，改用一般 256 KiB 或高需求 512 KiB 上限，不追加候選或延長期限。有效速度樣本仍須至少 64 KiB 並通過內容、區間及計時檢查。
 
-起播從完整合法池按共用證據分組選最多三個；有近期足速且存在探索候選時，最多兩個已知名額加一個探索名額。探索按隔離到期待驗證、從未測試、證據已舊，再沿既有游標／固定順序；Native 備援依原順序跳過被限制、不相容或失效者，成功接納一個才停止，數量與精確授權資格保持。結果依本輪足速、最快有效、一次合法未測退路；普通同分按原候選序號，不受完成先後影響。起播提前放行固定啟用，所有合法模式（原始、Catalog、精確 Native）的首個本輪有效且達需求 1 倍的結果可提前收束；它是足夠快而非全輪最快。接納前重讀當前需求、內容、政策及授權，倍率變更不重開窗口；封存後取消其餘自有探測，晚到結果不回填。沒有足速結果時，仍依整輪完成、截止或失效取消契約收束；近期 Catalog 快取仍須完整 16 KiB 直接 HTTPS 206，只證明可達性，不更新速度或新鮮度。沒有未測退路時明確耗盡，Native 依限制原樣交還網站，Catalog 不復活舊計畫；晚到探測不新增學習或再次提交。
+起播從完整合法池按共用證據分組選最多三個；有近期足速且存在探索候選時，最多兩個已知名額加一個探索名額。探索按隔離到期待驗證、從未測試、證據已舊，再沿既有游標／固定順序；Native 備援依原順序跳過被限制、不相容或失效者，成功接納一個才停止，數量與精確授權資格保持。探索站以一次走訪選出。[起播結果](../src-v2/application/measurement/startup-evaluation.ts)只排一次，從同一份順序取得首個足速站、最快有效站及完整順序。同分按原候選序號，不受完成先後影響。兩者皆無時，由量測控制器請求一次合法未測退路。起播提前放行固定啟用，所有合法模式（原始、Catalog、精確 Native）的首個本輪有效且達需求 1 倍的結果可提前收束；它是足夠快而非全輪最快。接納前重讀當前需求、內容、政策及授權，倍率變更不重開窗口；封存後取消其餘自有探測，晚到結果不回填。沒有足速結果時，仍依整輪完成、截止或失效取消契約收束；近期 Catalog 快取仍須完整 16 KiB 直接 HTTPS 206，只證明可達性，不更新速度或新鮮度。沒有未測退路時明確耗盡，Native 依限制原樣交還網站，Catalog 不復活舊計畫；晚到探測不新增學習或再次提交。
 
 嚴格固定時先處理斷線試連與進行中工作的取消，接著略過一般健康測速規劃、讀取及預約。斷線時只可向指定站作 16 KiB 試連。僅關閉原生來源仍屬自動選路。
 
@@ -585,7 +585,7 @@ Vault 的輸出對照及來源大小只附著於既有 handle 與 RouteIdentity�
 
 ControlCenter 只提供總覽、CDN、維護工具三頁，經 ControlReadModelPort 訂閱並取得當次快照。每次建構／刷新共用單份模型，CDN 開關不各自取快照；snapshot() 沒有詳細證據參數。CDN 頁不提供網路分組開關。清除紀錄與還原預設各自依[狀態層](#狀態層)處理。
 
-總覽和詳細狀態從同一份標籤表取得相同的提前重試用語，顯示當前執行狀態與本分頁嘗試次數。
+總覽和詳細狀態共用起播耗時、量測區間及資料量的格式，從同一份標籤表取得提前重試用語。摘要只產生短文，展開後才產生詳細說明。兩者都顯示當前執行狀態與本分頁嘗試次數。
 
 `createControlReadModel(sources)` 只組合畫面使用的功能來源，不接收版本或時鐘；版本與顯示時間仍由入口直接注入 ControlCenter。量測快照不投影未使用的 lastAttemptAt、remainingProbes、delayed，恢復快照不投影 pauseSec／breakerSec；內部期限與預算繼續由原控制器持有。Session 不另保存 recovering；Monitor 直接取得恢復狀態，noteDecision 仍更換 Session 快照身分以隔離晚到播放事實。快照不包含未使用的 version／releaseStage，亦不展開其他表示的 recentPlans。RouteCoordinator 保留私有計畫集合、目前影音請求與回應摘要；無 request 觀察的政策檢查使用私有決策 ID → 政策修訂索引，最多 256 筆並保持插入淘汰順序，不再另存完整決策紀錄或公開測試查詢；健康學習由 EvidenceStore 保存，不另維護沒有產品消費者的最後成功主機索引。
 

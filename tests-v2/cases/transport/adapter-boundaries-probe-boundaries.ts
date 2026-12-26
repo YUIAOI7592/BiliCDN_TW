@@ -84,6 +84,21 @@ test('V231 probe rejects non-HTTPS, credentials, custom ports and host mismatch 
   }
 })
 
+test('a complete probe one byte below 64 KiB proves reachability without speed credit', async () => {
+  const limit = 65_535
+  const response = new Response(new Uint8Array(limit), { status: 206 })
+  Object.defineProperty(response, 'url', { value: url })
+  let tick = 0
+  const result = await new RangeProbeAdapter(
+    async () => response,
+    () => tick++,
+  ).read({ ...input(), limit })
+  assert.equal(result.directRange, true)
+  assert.equal(result.payloadValid, true)
+  assert.equal(result.receivedBytes, limit)
+  assert.equal(result.speedEligible, false)
+})
+
 test('probe caps consumed bytes at its declared limit [1]', { timeout: 5000 }, async () => {
   const f = responseFixture(206, url)
   let requestInit: RequestInit | undefined
