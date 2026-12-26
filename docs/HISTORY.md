@@ -10,7 +10,7 @@
 
 ## 版本
 
-- [v2.4.7 起播精簡、恢復時間與候選限制（2026-12-26）](TEST_REPORT.md#驗收結論)，含[五階段驗收](TEST_REPORT.md#受控案例)、[公開交付核對](TEST_REPORT.md#v247-release)及[安裝狀態](TEST_REPORT.md#來源隔離與實際安裝)。
+- [v2.4.7 起播精簡、恢復時間與候選限制（2026-12-26）](TEST_REPORT.md#驗收結論)，含[五階段驗收](TEST_REPORT.md#受控案例)、[公開交付核對](TEST_REPORT.md#v247-release)及[更新後實站驗收](TEST_REPORT.md#v247-iab-r1)。
 - [v2.4.6 播放流程簡化與防護驗證（2026-12-25）](../archive/retired/docs/TEST_REPORT_HISTORY.md#v246-完整正文保存2026-12-26)，含[公開交付核對](../archive/retired/docs/TEST_REPORT_HISTORY.md#v246-公開交付核對2026-12-25)及[安裝後實站驗收](../archive/retired/docs/TEST_REPORT_HISTORY.md#v246-iab-r1)。
 - [v2.4.5 原生尋位與 100 毫秒補發（2026-12-25）](../archive/retired/docs/TEST_REPORT_HISTORY.md#v245-完整正文保存2026-12-25)，含[公開交付核對](../archive/retired/docs/TEST_REPORT_HISTORY.md#v245-公開交付核對2026-12-25)及[安裝後觸發驗證](../archive/retired/docs/TEST_REPORT_HISTORY.md#v245-iab-r1)。
 - [v2.4.4 共用速度紀錄、主站確認與按需測速（2026-12-25）](../archive/retired/docs/TEST_REPORT_HISTORY.md#v244-完整正文保存2026-12-25)，含[公開交付核對](../archive/retired/docs/TEST_REPORT_HISTORY.md#v244-公開交付核對2026-12-25)、[首次更新查證](../archive/retired/docs/TEST_REPORT_HISTORY.md#v244-更新查證2026-12-25)及[安裝與實站驗收](../archive/retired/docs/TEST_REPORT_HISTORY.md#v244-iab-r1)。
@@ -405,7 +405,7 @@
 
 ### 版本安裝紀錄
 
-- [v2.4.7 更新入口及安裝前置查證](TEST_REPORT.md#v247-install-check)。
+- [v2.4.7 更新入口及安裝前置查證](TEST_REPORT.md#v247-install-check)，另見[更新後的控制中心、兩種倍速順播、拖曳與補發](TEST_REPORT.md#v247-iab-r1)。
 - [v2.4.6 兩種倍速順播、畫格和四次拖曳](../archive/retired/docs/TEST_REPORT_HISTORY.md#v246-iab-r1)。
 - [v2.4.5 安裝後原生尋位與實際補發](../archive/retired/docs/TEST_REPORT_HISTORY.md#v245-iab-r1)。
 - [v2.4.4 成品驗證與實站範圍](../archive/retired/docs/TEST_REPORT_HISTORY.md#v244-完整正文保存2026-12-25)。
