@@ -33,7 +33,7 @@ interface Receipt {
   readonly epoch: number
   readonly stamp: CircuitControlStamp | null
 }
-export interface CircuitProposal {
+interface CircuitProposal {
   readonly request: RequestContext
   readonly host: string
   readonly kind: MediaKind

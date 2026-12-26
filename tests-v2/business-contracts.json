@@ -1,4 +1,172 @@
 {
+  "v2.4.7 量測、恢復與選路整合": [
+    {
+      "id": "v247-shared-measurement",
+      "rule": "跨頁輪替與探測預約以鎖內重讀為準，只有確定無紀錄才能初始化。讀取失敗或工作失效不得覆寫，歸還未送出的預約也適用。",
+      "tests": [
+        ["measurement-state", "V247 meta: health handles missing without guessing a shared cursor"],
+        ["measurement-state", "V247 meta: health handles peer reservation without guessing a shared cursor"],
+        ["measurement-state", "V247 meta: health handles lock-free failure without guessing a shared cursor"],
+        ["measurement-state", "V247 meta: health handles locked failure without guessing a shared cursor"],
+        ["measurement-state", "V247 meta: health handles update failure without guessing a shared cursor"],
+        ["measurement-state", "V247 meta: startup handles missing without guessing a shared cursor"],
+        ["measurement-state", "V247 meta: startup handles peer reservation without guessing a shared cursor"],
+        ["measurement-state", "V247 meta: startup handles lock-free failure without guessing a shared cursor"],
+        ["measurement-state", "V247 meta: startup handles locked failure without guessing a shared cursor"],
+        ["measurement-state", "V247 meta: startup handles update failure without guessing a shared cursor"],
+        ["measurement-state", "V247 meta: reset during the final startup read prevents a stale write"],
+        ["measurement-state", "V247 meta: reset during the final health read prevents a stale write"],
+        ["measurement-state", "V247 meta: reset during the final refund read prevents a stale write"],
+        ["measurement-state", "V247 meta: unsent refund stops on a failed locked read"],
+        ["measurement-state", "V247 meta: unsent refund stops on a failed update read"]
+      ]
+    },
+    {
+      "id": "v247-recovery-progress",
+      "rule": "恢復已取得首次有效進度後，晚到的播放回報不得推翻該進度。繼續前進才算成功，逾時失敗，真正暫停仍須正確顯示。",
+      "tests": [
+        ["application", "V247 SDK play settlement after first progress: progress at 1x"],
+        ["application", "V247 SDK play settlement after first progress: gap at 1x"],
+        ["application", "V247 SDK play settlement after first progress: timeout at 1x"],
+        ["application", "V247 SDK play settlement after first progress: resolved at 1x"],
+        ["application", "V247 SDK play settlement after first progress: finished at 1x"],
+        ["application", "V247 rejected SDK play with a paused video still reports pause at 1x"],
+        ["application", "V247 SDK play settlement after first progress: progress at 2x"],
+        ["application", "V247 SDK play settlement after first progress: gap at 2x"],
+        ["application", "V247 SDK play settlement after first progress: timeout at 2x"],
+        ["application", "V247 SDK play settlement after first progress: resolved at 2x"],
+        ["application", "V247 SDK play settlement after first progress: finished at 2x"],
+        ["application", "V247 rejected SDK play with a paused video still reports pause at 2x"]
+      ]
+    },
+    {
+      "id": "v247-reload-deadline",
+      "rule": "恢復畫面與實際重載共用最近有效採樣的期限，起算點、網路保護及重載額度不變。沒有估算時不顯示秒數。",
+      "tests": [
+        ["application", "V247 reload deadline: dead core at 1x"],
+        ["application", "V247 reload deadline: live core at 1x"],
+        ["application", "V247 reload deadline: core dies at 1x"],
+        ["application", "V247 reload deadline: core recovers at 1x"],
+        ["application", "V247 reload deadline: cold start at 1x"],
+        ["application", "V247 reload deadline: buffer restored at 1x"],
+        ["application", "V247 reload deadline: ordinary stall at 1x"],
+        ["application", "V247 reload deadline: long seek at 1x"],
+        ["application", "V247 reload deadline: dead core at 2x"],
+        ["application", "V247 reload deadline: live core at 2x"],
+        ["application", "V247 reload deadline: core dies at 2x"],
+        ["application", "V247 reload deadline: core recovers at 2x"],
+        ["application", "V247 reload deadline: cold start at 2x"],
+        ["application", "V247 reload deadline: buffer restored at 2x"],
+        ["application", "V247 reload deadline: ordinary stall at 2x"],
+        ["application", "V247 reload deadline: long seek at 2x"],
+        ["application", "V247 reload deadline: unavailable samples and reset discard old estimates"],
+        ["application", "V247 reload deadline: protection blocks a due reload and preserves its budget"],
+        ["control-center", "V247 UI: await-reload-deadline describes the snapshot deadline with delay 999"],
+        ["control-center", "V247 UI: await-reload-deadline describes the snapshot deadline with delay undefined"],
+        ["control-center", "V247 UI: await-reload-deadline describes the snapshot deadline with delay Infinity"],
+        ["control-center", "V247 UI: verify-restore describes the snapshot deadline with delay 4000"]
+      ]
+    },
+    {
+      "id": "v247-fixed-measurement",
+      "rule": "嚴格固定時跳過一般健康探測與預約。斷線後仍可試連指定站，解除固定後可恢復健康探測。",
+      "tests": [
+        ["measurement-state", "V247 health: fixed mode skips 60 rounds then resumes auto exploration native=false"],
+        ["measurement-state", "V247 health: fixed mode skips 60 rounds then resumes auto exploration native=true"],
+        ["measurement-state", "V247 health: fixed mode retains the single 16 KiB reconnect to the designated host"],
+        ["measurement-state", "V247 health: entering fixed mode during the lock wait cannot dispatch an automatic probe"],
+        ["control-center", "V247 UI: fixed-host waiting explains the paused measurement on both pages"]
+      ]
+    },
+    {
+      "id": "v247-startup-freshness",
+      "rule": "起播預檢只確認候選存在，正式選站前重查權限。內建站的排名和試連大小採同一時點，最後一筆速度超過五分鐘後才重新測速。",
+      "tests": [
+        ["application", "V247 startup: ranking chooses probe size at five minutes before high=false"],
+        ["application", "V247 startup: ranking chooses probe size at five minutes exact high=false"],
+        ["application", "V247 startup: ranking chooses probe size at five minutes after high=false"],
+        ["application", "V247 startup: ranking chooses probe size at five minutes cross high=false"],
+        ["application", "V247 startup: ranking chooses probe size at five minutes before high=true"],
+        ["application", "V247 startup: ranking chooses probe size at five minutes exact high=true"],
+        ["application", "V247 startup: ranking chooses probe size at five minutes after high=true"],
+        ["application", "V247 startup: ranking chooses probe size at five minutes cross high=true"],
+        ["application", "V247 startup: eligibility checks neither rank nor reserve work, even for a joining request"],
+        ["application", "V247 startup: admission is rechecked before reservation when fixed"],
+        ["application", "V247 startup: admission is rechecked before reservation when disabled"],
+        ["application", "V247 startup: admission is rechecked before reservation when revoked"],
+        ["application", "V247 startup: admission is rechecked before reservation when excluded"]
+      ]
+    },
+    {
+      "id": "v247-response-scope",
+      "rule": "備站預覽要補足合法候選。403 主機鎖、404／410 資源排除、其他回應與原生授權失效分開判定。",
+      "tests": [
+        ["application", "V247 preview: refill five legal backups and scope HTTP 403 to its resource"],
+        ["application", "V247 preview: refill five legal backups and scope HTTP 404 to its resource"],
+        ["application", "V247 preview: refill five legal backups and scope HTTP 410 to its resource"],
+        ["application", "V247 preview: refill five legal backups and scope HTTP 500 to its resource"],
+        ["application", "V247 routing: HTTP classification keeps resource, host lock and Native revocation distinct"]
+      ]
+    },
+    {
+      "id": "v247-playurl-read",
+      "rule": "先驗證清單容器和筆數，識別、摘要與寫回共用一次讀值。格式有誤、讀取失敗或換片不得部分採用。",
+      "tests": [
+        ["progressive-playurl", "V247 DASH: a single read keeps the key and metadata coherent dynamic=false"],
+        ["progressive-playurl", "V247 DASH: a single read keeps the key and metadata coherent dynamic=true"],
+        ["progressive-playurl", "V247 parser: container getters keep their first inventory through preflight"],
+        ["progressive-playurl", "V247 durl: format, output and backup_url use only the first validated values"],
+        ["progressive-playurl", "V247 durl: format, output and backupUrl use only the first validated values"],
+        ["progressive-playurl", "V247 durl: multiple segments share one declared format and quality conversion"],
+        ["progressive-playurl", "V247 parser: changing epoch during a member read cancels stale page ingestion"],
+        ["progressive-playurl", "V247 parser: changing generation during a member read cancels stale page ingestion"],
+        ["progressive-playurl", "V247 parser: throw segment getter rejects mixed data before ingestion or writes"],
+        ["progressive-playurl", "V247 parser: invalid segment getter rejects mixed data before ingestion or writes"],
+        ["progressive-playurl", "V247 parser: a 129th video item rejects the inventory before any member read"],
+        ["progressive-playurl", "V247 parser: a failed numeric conversion cannot publish or rewrite earlier items"]
+      ]
+    },
+    {
+      "id": "v247-restricted-candidates",
+      "rule": "限制摘要依完整決策中的順序列出最多五筆受限候選。保留同主機不同來源的原因，主線容量與選站確認獨立判斷。",
+      "tests": [
+        ["control-center", "V247 UI: restrictions follow a quality switch while capacity waits for confirmation"],
+        ["control-center", "V247 UI: auto lists up to five restricted candidates disabled=0"],
+        ["control-center", "V247 UI: auto lists up to five restricted candidates disabled=1"],
+        ["control-center", "V247 UI: auto lists up to five restricted candidates disabled=2"],
+        ["control-center", "V247 UI: auto lists up to five restricted candidates disabled=3"],
+        ["control-center", "V247 UI: auto lists up to five restricted candidates disabled=6"],
+        ["control-center", "V247 UI: auto lists up to five restricted candidates disabled=10"],
+        ["control-center", "V247 UI: catalog lists up to five restricted candidates disabled=0"],
+        ["control-center", "V247 UI: catalog lists up to five restricted candidates disabled=1"],
+        ["control-center", "V247 UI: catalog lists up to five restricted candidates disabled=2"],
+        ["control-center", "V247 UI: catalog lists up to five restricted candidates disabled=3"],
+        ["control-center", "V247 UI: catalog lists up to five restricted candidates disabled=6"],
+        ["control-center", "V247 UI: catalog lists up to five restricted candidates disabled=10"],
+        ["control-center", "V247 UI: a fixed route lists only locked alternatives and still blocks a forbidden target"],
+        ["control-center", "V247 UI: one host retains the ordered manual restrictions and circuit isolation"],
+        ["control-center", "V247 UI: original and Native candidates on one restricted host retain separate rows"]
+      ]
+    },
+    {
+      "id": "v247-recovery-owner",
+      "rule": "應用層僅由恢復控制器準備核心重載，保留適配器的實際轉接。",
+      "tests": [
+        ["architecture", "V247 prepareReload rejects a non-owner: application/playback/player-monitor.ts"],
+        ["architecture", "V247 prepareReload rejects a non-owner: application/playback/internal/recovery-controller.ts"],
+        ["architecture", "V247 prepareReload permits the recovery owner and adapter forwarding"]
+      ]
+    },
+    {
+      "id": "v247-source-order",
+      "rule": "依接納後的陣列順序判別來源角色。相同集合重排保留識別，移除來源時撤銷舊識別，第一個可選備站不升為原站。",
+      "tests": [
+        ["state", "V247 vault: every four-source order updates roles without changing handles until removal"],
+        ["state", "V247 vault: a missing raw MPD primary cannot be replaced by a playable backup"],
+        ["state", "V247 vault: first selectable source after an opaque primary retains its backup role"]
+      ]
+    }
+  ],
   "v2.4 播放與網路整合": [
     {
       "id": "v243-seek-prediction",
@@ -1139,13 +1307,13 @@
     },
     {
       "id": "route-current-capacity",
-      "rule": "主線、備援與起播規劃後的已確認學習可更新容量；TTL、媒體隔離、過期完成與排名截斷仍各自適用。",
+      "rule": "主線、備援與起播規劃後的已確認學習可更新容量。時效、媒體隔離與過期完成各自適用，限制摘要不影響主線容量。",
       "tests": [
         ["progressive-routing", "V225 current capacity learns after primary planning without changing routing"],
         ["progressive-routing", "V225 current capacity learns after backup planning without changing routing"],
         ["progressive-routing", "V225 current capacity learns after startup planning without changing routing"],
         ["progressive-routing", "V225 capacity refresh respects inclusive TTL without deleting stored evidence"],
-        ["progressive-routing", "V225 current capacity survives a selected host outside the twelve ranking rows"],
+        ["progressive-routing", "V225 current capacity survives a selected host beyond the first twelve decision candidates"],
         ["progressive-routing", "V225 capacity isolates media and host evidence, clear and remote updates"],
         ["progressive-routing", "V225 failed evidence writes and stale completions do not create current capacity"]
       ]

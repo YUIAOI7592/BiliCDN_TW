@@ -97,6 +97,7 @@ import {
   type RouteSnapshot,
   type RouteTransferSnapshot,
   type StartupCandidate,
+  type StartupSource,
   type StartupOptions,
   type RouteCoordinatorPort,
   type RouteSessionPort,
@@ -126,6 +127,8 @@ import {
 import { type RoutingPolicyReader } from './routing-ports.ts'
 import {
   catalogObservationAllowed,
+  type RouteRejection,
+  lockedBackupSample,
   circuitCreditEligible,
   retryTransportEligible,
   seekTrialMatches,
@@ -149,17 +152,27 @@ interface SeekTrial {
   samplingExpired?: true
 }
 
-interface SeekOpportunity {
-  /** Absent only for a website-selected MPD backup. It can never commit a route. */
-  readonly intent: SeekRouteIntent | null
-  readonly mpdRevision: number | null
-  readonly backupRemaining?: number
+interface TrialContext {
   readonly origin: RequestContext
   readonly previous: RouteDecision
   readonly identity: RouteIdentity
   checking?: boolean
+}
+
+interface SeekOffer extends TrialContext {
+  readonly intent: SeekRouteIntent
+  readonly mpdRevision: number | null
   trial?: SeekTrial
 }
+
+interface PlayerBackup extends TrialContext {
+  readonly intent: null
+  readonly mpdRevision: number
+  readonly backupRemaining: number
+  readonly trial: SeekTrial & { readonly mpdSource: SignedRouteHandle }
+}
+
+type SeekOpportunity = SeekOffer | PlayerBackup
 
 interface CapacityProposal {
   outer?: WeakMap<RequestContext, RequestContext>
@@ -1318,15 +1331,12 @@ export class RouteCoordinator implements RouteCoordinatorPort {
     )
   }
 
-  #startupPool(
-    url: string,
-    catalogCursor = 0,
-  ): (StartupOptions & { readonly exploration?: StartupCandidate | null }) | null {
+  #startupSources(url: string, catalogCursor: number) {
     const parsed = parseMediaUrl(url),
       match = this.vault.match(url)
     const context = match.status === 'matched' || match.source === 'exact' ? match.context : null
     const source = context && this.isCatalogOnly() ? this.#catalogSource(context, url) : url
-    const parsedSource = source ? parseMediaUrl(source) : null
+    const parsedSource = source === url ? parsed : source ? parseMediaUrl(source) : null
     if (
       !parsed ||
       !source ||
@@ -1338,28 +1348,45 @@ export class RouteCoordinator implements RouteCoordinatorPort {
       this.session.get().disabled
     )
       return null
-    const demand = this.#demandFor(context.representation, context.kind)
     const owner = this.vault.startupMediaKind()
     if (context.kind === 'video' && owner === 'audio') return null
-    if (context.kind === 'audio' && owner !== 'audio')
-      return { candidates: [], demand, originalHost: parsedSource.host, deferredToVideo: true }
-    const candidates: StartupCandidate[] = []
-    for (const candidate of startupCandidates({
-      clock: this.clock,
-      evidence: { get: (host, kind) => this.#capacityEvidence(host, kind) },
-      policy: this.#policyReader(),
-      context,
-      parsed,
-      source,
-      catalogCursor,
-      limit: TRUSTED_CATALOG.length + 2,
-    }))
-      candidates.push(candidate)
+    const sources =
+      context.kind === 'audio' && owner !== 'audio'
+        ? null
+        : startupCandidates({
+            policy: this.#policyReader(),
+            context,
+            parsed,
+            source,
+            catalogCursor,
+          })
+    return { context, originalHost: parsedSource.host, sources }
+  }
+
+  hasStartupCandidate(url: string): boolean {
+    return this.#startupSources(url, 0)?.sources?.next().done === false
+  }
+
+  #startupPool(
+    url: string,
+    catalogCursor = 0,
+  ): (StartupOptions & { readonly exploration?: StartupCandidate | null }) | null {
+    const input = this.#startupSources(url, catalogCursor)
+    if (!input) return null
+    const { context, originalHost, sources } = input
+    const demand = this.#demandFor(context.representation, context.kind)
+    if (!sources) return { candidates: [], demand, originalHost, deferredToVideo: true }
+    const candidates = [...sources]
+    // At the five-minute boundary the ranking and probe size must agree.
     const now = this.clock.now()
     const ranked = candidates.map((candidate, index) => {
       const metrics = evidenceMetrics(this.#capacityEvidence(candidate.host, context.kind), now)
+      const cachedSafeMbps =
+        candidate.type === 'catalog-generated' && recentCapacity(metrics)
+          ? metrics.safeThroughputMbps
+          : null
       return {
-        candidate,
+        candidate: { ...candidate, cachedSafeMbps },
         candidateOrder: index,
         ...metrics,
         demandRatio:
@@ -1373,7 +1400,7 @@ export class RouteCoordinator implements RouteCoordinatorPort {
       candidates: pool.ranked.map((row) => row.candidate),
       exploration: pool.exploration?.candidate ?? null,
       demand,
-      originalHost: parsedSource.host,
+      originalHost,
     }
   }
 
@@ -1401,7 +1428,7 @@ export class RouteCoordinator implements RouteCoordinatorPort {
     )
   }
 
-  #startupTargetAllowed(candidate: StartupCandidate, source?: string): boolean {
+  #startupTargetAllowed(candidate: StartupSource, source?: string): boolean {
     if (this.#incompatible(candidate.url, candidate.host)) return false
     const root = this.vault.rootUrl(candidate.context.representation)
     const resource = source ?? (candidate.type === 'native-signed' ? root : candidate.url)
@@ -1446,7 +1473,7 @@ export class RouteCoordinator implements RouteCoordinatorPort {
 
   commitStartupChoice(
     url: string,
-    selected: StartupCandidate | null,
+    selected: StartupSource | null,
     reason: string,
   ): RouteDecision | null {
     if (this.session.get().disabled || this.settings.get().disabled) return null
@@ -2310,12 +2337,14 @@ export class RouteCoordinator implements RouteCoordinatorPort {
         parsed.url.port
       )
         continue
-      const outputs = hosts.flatMap((host) => {
-        if (this.#hardRestriction(host, kind) || this.#incompatible(source, host)) return []
+      const outputs: string[] = []
+      for (const host of hosts) {
+        if (this.#hardRestriction(host, kind) || this.#incompatible(source, host)) continue
         const output = replaceUrlHost(source, host)
-        return output && parseMediaUrl(output)?.kind === 'normal' ? [output] : []
-      })
-      const [primary, ...backups] = outputs.slice(0, 6)
+        if (output && parseMediaUrl(output)?.kind === 'normal') outputs.push(output)
+        if (outputs.length === 6) break
+      }
+      const [primary, ...backups] = outputs
       if (primary) return { primary, backups }
     }
     return null
@@ -2828,13 +2857,10 @@ export class RouteCoordinator implements RouteCoordinatorPort {
     const policy = this.#policyReader()
     const pool = [
       ...startupCandidates({
-        clock: this.clock,
-        evidence: this.evidence,
         context,
         parsed,
         source,
         catalogCursor: 0,
-        limit: TRUSTED_CATALOG.length + 2,
         policy: {
           ...policy,
           hardRestriction: (host, k) => {
@@ -2985,6 +3011,30 @@ export class RouteCoordinator implements RouteCoordinatorPort {
     return null
   }
 
+  #applyRejection(result: RouteRejection, observation: TransportObservation, trial: boolean): void {
+    const { representation, kind, request, targetHost } = observation
+    if (result.type === 'native-invalid') this.vault.invalidate(result.representation, result.host)
+    else this.#markIncompatibleKey(result.streamKey, targetHost)
+    // An unsuccessful trial never displaces the current plan or initiates recovery.
+    if (trial) return
+    if (result.type === 'catalog-forbidden') {
+      this.#hostLockedStreams.add(result.streamKey)
+      if (representation && this.#hostLocked(result.streamKey)) this.#plans.delete(representation)
+      if (kind === 'video' && representation)
+        this.recoverStartup(representation, this.#demandFor(representation, kind), targetHost, [])
+      return
+    }
+    if (representation && kind)
+      this.recover(
+        representation,
+        this.#demandFor(representation, kind),
+        'verified-failure',
+        result.type === 'native-invalid' ? result.host : targetHost,
+        request?.expectedBytes ?? null,
+        request?.timingBasis,
+      )
+  }
+
   async observe(observation: TransportObservation): Promise<void> {
     const receipt = this.#ownership.beginObservation(observation)
     if (!receipt) return
@@ -3015,21 +3065,8 @@ export class RouteCoordinator implements RouteCoordinatorPort {
         )
           return
         if (owner.lockedEntry.role === 'backup') {
-          // Independent website delivery grants a speed sample only. No failure,
-          // recovery, circuit credit, retry, selection or affinity effects.
-          if (
-            (!owner.mediaRangeEligible && !owner.mpdRange?.temporary) ||
-            !seekTrialMatches(owner, observation) ||
-            !seekTrialDelivered(owner, observation)
-          )
-            return
-          const result = classifyTransportResult(observation)
-          if (
-            result.type !== 'success' ||
-            result.sample.ttfbMs === null ||
-            !circuitCreditEligible(observation, result.sample)
-          )
-            return
+          const result = lockedBackupSample(owner, observation)
+          if (!result) return
           // A website-selected backup cannot clear a due revalidation.
           const canLearn = () =>
             valid() &&
@@ -3106,53 +3143,11 @@ export class RouteCoordinator implements RouteCoordinatorPort {
       const mpdTrial = observation.request?.mpdRange?.temporary === true
       if (mpdTrial && (result.type !== 'success' || !trialCurrent())) return
       const canReport = () => (seek ? trialCurrent() : controlsCurrent())
-      if (result.type === 'catalog-resource-missing') {
-        if (!canReport()) return
-        this.#markIncompatibleKey(observation.streamKey!, observation.targetHost)
-        if (seek) return
-        if (observation.representation && observation.kind)
-          this.recover(
-            observation.representation,
-            this.#demandFor(observation.representation, observation.kind),
-            'verified-failure',
-            observation.targetHost,
-            observation.request?.expectedBytes ?? null,
-            observation.request?.timingBasis,
-          )
-        return
-      }
-      if (result.type === 'catalog-forbidden') {
-        if (!canReport()) return
-        this.#markIncompatibleKey(observation.streamKey!, observation.targetHost)
-        if (seek) return
-        this.#hostLockedStreams.add(observation.streamKey!)
-        if (observation.representation && this.#hostLocked(observation.streamKey))
-          this.#plans.delete(observation.representation)
-        if (observation.kind === 'video' && observation.representation)
-          this.recoverStartup(
-            observation.representation,
-            this.#demandFor(observation.representation, 'video'),
-            observation.targetHost,
-            [],
-          )
+      if (!('sample' in result)) {
+        if (canReport()) this.#applyRejection(result, observation, !!seek)
         return
       }
       const representation = observation.representation
-      if (result.type === 'native-invalid') {
-        if (!canReport()) return
-        this.vault.invalidate(representation!, result.host)
-        if (seek) return
-        const demand = this.#demandFor(representation, result.kind)
-        this.recover(
-          representation!,
-          demand,
-          'verified-failure',
-          result.host,
-          observation.request?.expectedBytes ?? null,
-          observation.request?.timingBasis,
-        )
-        return
-      }
       const owner = observation.request && this.#ownership.owner(observation.request)
       const sequence = owner?.dispatchSequence
       const context = representation && this.vault.identity(representation)
@@ -3655,7 +3650,6 @@ export class RouteCoordinator implements RouteCoordinatorPort {
         selection?.phase === 'pending' ? this.#ownership.sampleCount : 0,
       ),
       activePlan: activePlanSummary(active),
-      affinity: session.affinity,
       latest: Object.freeze(Object.fromEntries(this.#latest)),
       requested: Object.freeze(Object.fromEntries(this.#requested)),
       attribution:
@@ -3716,8 +3710,12 @@ export class RouteCoordinator implements RouteCoordinatorPort {
       requestBytes,
       this.#requested.get('video')?.timingBasis,
     )
-    const { estimatedCompletionMs, predictionReason, safeMbps, speeds, sampleStatus } =
-      capacityNumbers(evidence, metrics, now, budget, requestBytes)
+    const { estimatedCompletionMs, safeMbps, speeds, sampleStatus } = capacityNumbers(
+      evidence,
+      metrics,
+      now,
+      budget,
+    )
     // External reads may reenter and replace the plan, policy or content identity.
     if (!this.#decisionAllowed(plan, identity, 'video') || !current()) return null
     return Object.freeze({
@@ -3729,11 +3727,7 @@ export class RouteCoordinator implements RouteCoordinatorPort {
       routeType: plan.routeType,
       safeMbps,
       capacityConfidence: metrics.capacityConfidence,
-      freshSpeedCount: metrics.freshSpeedCount,
-      newestSpeedAt: metrics.newestSpeedAt,
-      safePayloadMbps: metrics.safePayloadMbps,
       estimatedCompletionMs,
-      predictionReason,
       sampleStatus,
       evidenceOrigin:
         safeMbps === null
@@ -4308,7 +4302,7 @@ export class RouteCoordinator implements RouteCoordinatorPort {
     if (!seek.intent) {
       // A saved website backup is only a measurement. It never owns the plan.
       if (this.#backupBudget?.identity === identity && this.#backupBudget.host === owner.targetHost)
-        this.#backupBudget.remaining = seek.backupRemaining ?? 0
+        this.#backupBudget.remaining = seek.backupRemaining
       return
     }
     const comparison = this.#seekComparison(seek, owner.expectedBytes, owner.timingBasis)
@@ -4336,7 +4330,7 @@ export class RouteCoordinator implements RouteCoordinatorPort {
   }
 
   #seekComparison(
-    seek: SeekOpportunity,
+    seek: Pick<SeekOpportunity, 'intent' | 'identity' | 'origin'>,
     requestBytes: number | null | undefined,
     timingBasis: TimingBasis | undefined,
   ) {
@@ -4390,7 +4384,7 @@ export class RouteCoordinator implements RouteCoordinatorPort {
   }
 
   #backupAllowance(
-    seek: SeekOpportunity,
+    seek: Pick<PlayerBackup, 'intent' | 'identity' | 'origin'>,
     host: string,
     requestBytes: number | null | undefined,
     basis: TimingBasis | undefined,
@@ -4470,7 +4464,7 @@ export class RouteCoordinator implements RouteCoordinatorPort {
     )
       return null
     const decision = { ...choice, reason: 'mpd-backup', ranking }
-    const request: SeekOpportunity = {
+    const request: PlayerBackup = {
       ...seek,
       trial: { decision, revision: ++this.#routeSerial, mpdSource: entry.handle },
       backupRemaining: Math.min(budget?.remaining ?? 2, missing) - 1,
@@ -4482,7 +4476,7 @@ export class RouteCoordinator implements RouteCoordinatorPort {
   }
 
   #seekAlternative(
-    seek: SeekOpportunity,
+    seek: SeekOffer,
     context: RouteIdentity,
     source: string,
     input: RankRoutesInput,
@@ -4878,6 +4872,7 @@ export class RouteCoordinator implements RouteCoordinatorPort {
     return decisionId(`decision-${++this.#serial}`)
   }
   #incompatible(url: string, host: string): boolean {
+    if (!this.#startupIncompatible.size) return false
     const key = mediaIdentity(url)
     return !!key && (this.#startupIncompatible.get(key)?.has(host) ?? false)
   }

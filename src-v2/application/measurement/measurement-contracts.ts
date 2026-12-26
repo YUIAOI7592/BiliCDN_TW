@@ -29,19 +29,8 @@ export interface MeasurementSnapshot {
   readonly startup?: {
     readonly state: 'idle' | 'running' | 'complete' | 'skipped' | 'cancelled'
     readonly result?: 'adequate' | 'insufficient' | 'unverified' | 'none'
-    readonly deadlineAt?: number
     readonly reason: string
-    readonly candidates: number
-    readonly selectedHost: string | null
     readonly elapsedMs?: number
-    readonly results?: readonly {
-      readonly host: string
-      readonly type: string
-      readonly valid: boolean
-      readonly safeMbps: number | null
-      readonly status: number | null
-      readonly reason: string
-    }[]
   }
 }
 
@@ -54,6 +43,7 @@ export interface MeasurementRoutes
   extends
     Pick<
       RouteCoordinatorPort,
+      | 'hasStartupCandidate'
       | 'startupOptions'
       | 'startupCapacity'
       | 'startupDemand'

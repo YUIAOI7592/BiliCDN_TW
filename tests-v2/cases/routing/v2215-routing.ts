@@ -6,6 +6,7 @@ import { fixture, media, dash } from './routing-fixture.ts'
 import { start } from '../../support/route-dispatch.ts'
 import { testScope } from '../../support/scope.ts'
 import { requestId } from '../../../src-v2/domain/model.ts'
+import { completionReason } from '../../../src-v2/domain/route-completion.ts'
 import type {
   RequestContext,
   TransportObservation,
@@ -107,16 +108,20 @@ test('V2215 capacity projection preserves independent speed, missing demand and 
     )
   const before = JSON.stringify(evidence),
     metrics = evidenceMetrics(evidence, at)
-  const value = capacityNumbers(evidence, metrics, at, null, null)
+  const value = capacityNumbers(evidence, metrics, at, null)
   assert.ok(metrics.safeThroughputMbps !== null && metrics.safeThroughputMbps > 0)
   assert.equal(value.safeMbps, metrics.safeThroughputMbps)
   assert.equal(value.sampleStatus, 'available')
-  assert.equal(value.predictionReason, 'unknown-size')
+  assert.equal(completionReason(null, at), 'unknown-size')
+  assert.equal(value.estimatedCompletionMs, null)
+  const budget = { requestBytes: 100_000, playableBufferSec: 2, sampledAt: at }
+  assert.equal(capacityNumbers(evidence, metrics, at, budget).estimatedCompletionMs, null)
+  const measured = { ...metrics, safePayloadMbps: 8, predictionTtfbMs: 10 }
+  assert.equal(capacityNumbers(evidence, measured, at, budget).estimatedCompletionMs, 110)
   const expired = capacityNumbers(
     evidence,
     evidenceMetrics(evidence, at + EVIDENCE_TTL_MS + 1),
     at + EVIDENCE_TTL_MS + 1,
-    null,
     null,
   )
   assert.equal(expired.safeMbps, null)

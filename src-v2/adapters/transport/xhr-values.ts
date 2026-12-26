@@ -1,4 +1,4 @@
-export interface XhrOpenValues {
+interface XhrOpenValues {
   readonly methodString: string
   readonly originalUrl: string
   readonly asynchronous: boolean
@@ -36,7 +36,7 @@ export function convertXhrHeader(name: string, value: string): [string, string] 
   return [key, text]
 }
 
-export interface XhrBodyConverter {
+interface XhrBodyConverter {
   (
     body: Document | XMLHttpRequestBodyInit | null | undefined,
   ): Document | XMLHttpRequestBodyInit | null

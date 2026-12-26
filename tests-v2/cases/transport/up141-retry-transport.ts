@@ -85,7 +85,6 @@ async function routeFixture(
           type: 'catalog-generated',
           url: url.href,
           original: false,
-          cachedSafeMbps: null,
           context,
         },
         'retry-fixture-owned-route',

@@ -122,7 +122,7 @@ function measurementNotice(model: ControlCenterSnapshot, currentHost?: string) {
   if (settings.disabled || session.disabled) return '腳本已停用'
   if (state !== 'running' || !/^(?:candidate-[123]|slow-candidate-[12])$/.test(reason))
     return '主動量測 · ' + measurementLabel(state, reason)
-  if (settings.fixedHost) return '嚴格固定，暫停測速'
+  if (settings.fixedHost) return measurementLabel('waiting', 'fixed-host')
   if (routes.connection) return '等待網路恢復，暫停測速'
   const latest = routes.latest.video
   const delivery =
@@ -215,10 +215,8 @@ export function routePresentation(model: ControlCenterSnapshot) {
       : model.settings.fixedHost
         ? '嚴格固定 · ' + model.settings.fixedHost
         : '自動 CDN · ' + (plan?.host ?? model.session.affinity?.host ?? '尚未確認'),
-    capacityConfidence: confidence,
     historical,
     estimatedCompletionMs: capacity?.estimatedCompletionMs ?? null,
-    predictionReason: capacity?.predictionReason ?? 'unknown-size',
     safeMbps,
     ratio,
     requiredMbps,
@@ -280,7 +278,6 @@ export function overviewPresentation(model: ControlCenterSnapshot, now: number) 
     return {
       kind,
       observed,
-      requested,
       host: observed?.responseHost ?? '尚未確認回應主機',
       detail: observed
         ? transferLabel(observed) +

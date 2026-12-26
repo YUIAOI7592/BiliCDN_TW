@@ -34,6 +34,7 @@ function startup(t: TestContext, cached = false) {
     signals: AbortSignal[] = []
   const recorded: string[] = [],
     decisions: string[] = [],
+    settled: string[] = [],
     disconnected: string[] = []
   const controller = scope.own(
     new MeasurementController(
@@ -47,6 +48,7 @@ function startup(t: TestContext, cached = false) {
           assert.equal(context, identity)
           disconnected.push(context.kind)
         },
+        noteStartupProbeResult: (candidate) => settled.push(candidate.host),
         commitStartupChoice: (_url, candidate) => {
           if (!candidate) return null
           decisions.push(candidate.host)
@@ -81,7 +83,18 @@ function startup(t: TestContext, cached = false) {
     directRange: true,
     reason: 'measured',
   })
-  return { f, controller, url, pending, signals, recorded, decisions, measured, disconnected }
+  return {
+    f,
+    controller,
+    url,
+    pending,
+    signals,
+    recorded,
+    decisions,
+    measured,
+    disconnected,
+    settled,
+  }
 }
 
 test('V231 measurement: startup network exhaustion opens only the matching reconnect path without new budget', async (t) => {
@@ -99,24 +112,34 @@ test('V231 measurement: startup network exhaustion opens only the matching recon
 
 test('UP141-START qualified Catalog releases 2500ms before hanging tail and seals late learning', async (t) => {
   const f = startup(t)
+  assert.deepEqual(f.controller.snapshot().startup, { state: 'idle', reason: 'not-requested' })
   let released = false
   const wait = f.controller.prepareStartup(f.url).then(() => {
     released = true
+  })
+  assert.deepEqual(f.controller.snapshot().startup, {
+    state: 'running',
+    reason: 'player-media-request',
   })
   f.f.clock.advance(500)
   f.pending[0]!.resolve(f.measured())
   await nextTurn()
   assert.equal(released, true)
-  assert.equal(f.controller.snapshot().startup?.elapsedMs, 500)
-  assert.equal(f.controller.snapshot().startup?.reason, 'qualified-early')
+  assert.deepEqual(f.controller.snapshot().startup, {
+    state: 'complete',
+    result: 'adequate',
+    elapsedMs: 500,
+    reason: 'qualified-early',
+  })
   assert.ok(f.signals.every((signal) => signal.aborted))
   assert.equal(f.f.clock.pendingCount, 0)
   f.pending[1]!.resolve(f.measured(512 * 1024, 50))
   await wait
   await nextTurn()
-  assert.equal(f.decisions.length, 1)
-  assert.equal(f.recorded.length, 1)
-  assert.equal(f.controller.snapshot().startup?.results?.length, 1)
+  assert.deepEqual(f.decisions, ['upos-sz-mirrorali.bilivideo.com'])
+  assert.deepEqual(f.recorded, f.decisions)
+  assert.deepEqual(f.settled, f.decisions)
+  assert.deepEqual(f.controller.startupFallbackHosts(), f.decisions)
   f.controller.reset()
   await f.controller.prepareStartup(f.url)
   assert.equal(f.pending.length, 2, 'reset must not replenish the per-tab budget')
@@ -193,8 +216,13 @@ test('UP141-START cached candidate must complete all 16KiB before early release'
   f.f.clock.advance(100)
   f.pending[1]!.resolve(f.measured(16 * 1024))
   await wait
-  assert.equal(f.controller.snapshot().startup?.results?.[0]?.valid, false)
-  assert.equal(f.controller.snapshot().startup?.selectedHost, 'upos-sz-mirrorcos.bilivideo.com')
+  assert.deepEqual(f.settled, [
+    'upos-sz-mirrorali.bilivideo.com',
+    'upos-sz-mirrorcos.bilivideo.com',
+  ])
+  assert.deepEqual(f.decisions, ['upos-sz-mirrorcos.bilivideo.com'])
+  assert.deepEqual(f.controller.startupFallbackHosts(), f.decisions)
+  assert.deepEqual(f.recorded, [], 'cached reachability cannot refresh either speed')
 })
 
 test('UP141-START reset promptly releases a gate even when a probe ignores cancellation', async (t) => {

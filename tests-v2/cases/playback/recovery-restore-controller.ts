@@ -7,7 +7,10 @@ import {
   type RestoreCommand,
   type RestoreReadback,
 } from '../../../src-v2/application/playback/recovery-contracts.ts'
-import { type VideoSnapshot } from '../../../src-v2/application/playback/player-contracts.ts'
+import type {
+  PlayerPort,
+  VideoSnapshot,
+} from '../../../src-v2/application/playback/player-contracts.ts'
 import { FakeClock } from '../../support/clock.ts'
 import { testScope } from '../../support/scope.ts'
 import { idleControls } from '../../support/player.ts'
@@ -131,7 +134,7 @@ function fixture(t: TestContext, rate: number, target = 120, reloadAtZero = fals
       if (effect && attempt.kind === 'position') video.currentTime = record.command.value
       if (effect && attempt.kind === 'rate') video.playbackRate = record.command.value
     },
-  } satisfies RecoveryPlayerPort
+  } satisfies RecoveryPlayerPort & Pick<PlayerPort, 'currentTime' | 'reload' | 'seek' | 'setRate'>
   const recovery = new RecoveryController(player, now, () => active)
   scope.defer(() => {
     recovery.dispose()

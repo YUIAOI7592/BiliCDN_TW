@@ -1,4 +1,4 @@
-export interface RestorePositionFacts {
+interface RestorePositionFacts {
   readonly positionSec: number | null
   readonly rate: number | null
   readonly paused: boolean | null

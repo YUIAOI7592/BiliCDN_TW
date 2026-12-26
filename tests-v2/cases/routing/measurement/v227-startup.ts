@@ -117,7 +117,13 @@ for (const reverse of [false, true]) {
       await Promise.resolve()
     }
     await pending
-    assert.equal(controller.snapshot().startup?.selectedHost, options.candidates[0]!.host)
+    const applied = f.routes.apply(url)
+    assert.equal(applied.decision.reason, 'startup-preflight')
+    assert.equal(new URL(applied.url!).host, options.candidates[0]!.host)
+    assert.deepEqual(
+      controller.startupFallbackHosts(),
+      options.candidates.map((row) => row.host),
+    )
     assert.equal(waiting.size, 3)
   })
 }
@@ -180,19 +186,12 @@ test('V227 startup: capacity preview has no control effects and discards synchro
 for (const elapsed of [2999, 3000, 3001]) {
   test(`V228 startup: absolute deadline rejects results at elapsed=${elapsed} with delayed scheduler`, async (t) => {
     const { f, url, scope } = await setup(t)
-    let commits = 0,
-      records = 0
+    let tick = 1234
+    const deadlines: number[] = []
     const pending: ReturnType<typeof deferred<RangeProbeResult>>[] = []
-    const commit = f.routes.commitStartupChoice.bind(f.routes),
-      record = f.routes.recordStartupSuccess.bind(f.routes)
-    f.routes.commitStartupChoice = (...args) => {
-      commits++
-      return commit(...args)
-    }
-    f.routes.recordStartupSuccess = (...args) => {
-      records++
-      return record(...args)
-    }
+    const commit = t.mock.method(f.routes, 'commitStartupChoice'),
+      record = t.mock.method(f.routes, 'recordStartupSuccess'),
+      settle = t.mock.method(f.routes, 'noteStartupProbeResult')
     const controller = scope.own(
       new MeasurementController(
         f.routes,
@@ -207,7 +206,7 @@ for (const elapsed of [2999, 3000, 3001]) {
         f.clock.now,
         {
           timeout: (run, delay) => {
-            assert.equal(delay, 3000)
+            deadlines.push(tick + delay)
             return f.clock.timeout(run, delay + 10000)
           },
           interval: f.clock.interval.bind(f.clock),
@@ -216,14 +215,15 @@ for (const elapsed of [2999, 3000, 3001]) {
         undefined,
         () => 0,
         f.settings,
-        f.clock.now,
+        () => tick,
       ),
     )
-    const start = f.clock.now(),
-      done = controller.prepareStartup(url)
-    assert.equal(controller.snapshot().startup?.deadlineAt, start + 3000)
+    const done = controller.prepareStartup(url)
+    assert.deepEqual(deadlines, [tick + 3000])
     assert.equal(pending.length, 3)
-    f.clock.advance(elapsed)
+    // The wall clock crosses three seconds only when the monotonic deadline has not expired.
+    f.clock.advance(elapsed < 3000 ? 5000 : 1)
+    tick += elapsed
     for (const d of pending)
       d.resolve({
         bytes: 262144,
@@ -235,13 +235,14 @@ for (const elapsed of [2999, 3000, 3001]) {
       })
     await done
     assert.equal(controller.snapshot().startup?.result, elapsed < 3000 ? 'adequate' : 'unverified')
-    assert.equal(controller.snapshot().startup?.results?.length, elapsed < 3000 ? 1 : 0)
-    assert.equal(records, elapsed < 3000 ? 1 : 0)
-    assert.equal(commits, 1)
+    assert.equal(controller.snapshot().startup?.elapsedMs, elapsed)
+    assert.equal(settle.mock.callCount(), elapsed < 3000 ? 1 : 0)
+    assert.equal(record.mock.callCount(), elapsed < 3000 ? 1 : 0)
+    assert.equal(commit.mock.callCount(), 1)
     assert.equal(f.clock.pendingCount, 0)
     f.clock.advance(4000)
     await controller.prepareStartup(url)
-    assert.equal(commits, 1)
+    assert.equal(commit.mock.callCount(), 1)
     assert.equal(pending.length, 3)
   })
 }

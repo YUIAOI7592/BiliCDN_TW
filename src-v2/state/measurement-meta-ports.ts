@@ -7,8 +7,9 @@ export interface MeasurementMeta {
 }
 
 export interface MeasurementMetaPort {
-  get(): MeasurementMeta
-  update(change: Partial<MeasurementMeta>): void
+  /** A write decision must propagate storage read failures when the adapter reports them. */
+  get(usage?: 'for-update'): MeasurementMeta
+  update(change: Partial<MeasurementMeta>, valid?: () => boolean): void
   withLock<T>(task: (lock?: StorageLock) => Promise<T> | T): Promise<T>
   /** Optional on narrow implementations which only support ordinary exploration. */
   coordination?(lock?: StorageLock): MeasurementCoordination | null

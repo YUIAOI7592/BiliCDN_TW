@@ -63,7 +63,11 @@ for (const mode of ['root-original', 'native-signed', 'catalog-generated', 'cata
     for (let i = 0; i < 16; i++) await Promise.resolve()
     assert.equal(done, true)
     await gate
-    assert.equal(controller.snapshot().startup?.selectedHost, candidate.host)
+    const selected = f.routes.apply(url)
+    assert.equal(selected.decision.reason, 'startup-preflight')
+    assert.equal(selected.decision.host, candidate.host)
+    assert.equal(selected.url, candidate.url)
+    assert.deepEqual(controller.startupFallbackHosts(), [candidate.host])
     assert.equal(controller.snapshot().startup?.reason, 'qualified-early')
     assert.ok(signals.every((s) => s.aborted))
     assert.equal(f.clock.pendingCount, 0)
@@ -79,6 +83,8 @@ for (const mode of ['root-original', 'native-signed', 'catalog-generated', 'cata
         timingBasis: 'probe-reader',
       })
     for (let i = 0; i < 8; i++) await Promise.resolve()
+    assert.equal(f.routes.apply(url).decision, selected.decision)
+    assert.deepEqual(controller.startupFallbackHosts(), [candidate.host])
     assert.deepEqual(
       controller.snapshot(),
       saved,

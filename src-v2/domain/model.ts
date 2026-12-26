@@ -1,4 +1,4 @@
-export type Brand<T, Name extends string> = T & { readonly __brand: Name }
+type Brand<T, Name extends string> = T & { readonly __brand: Name }
 
 export type GenerationId = Brand<number, 'GenerationId'>
 

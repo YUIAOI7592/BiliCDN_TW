@@ -103,16 +103,7 @@ export interface RestoreReadback {
 
 export interface RecoveryPlayerPort extends Pick<
   PlayerPort,
-  | 'controls'
-  | 'currentTime'
-  | 'observePlayIntent'
-  | 'play'
-  | 'playbackRate'
-  | 'reload'
-  | 'ownedReload'
-  | 'seek'
-  | 'setRate'
-  | 'snapshot'
+  'controls' | 'observePlayIntent' | 'play' | 'playbackRate' | 'ownedReload' | 'snapshot'
 > {
   prepareReload(): { valid(): boolean; dispatch(commit: () => boolean): unknown } | null
   captureResumePosition(): ResumePositionCapture

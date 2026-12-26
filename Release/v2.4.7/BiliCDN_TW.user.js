@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Bilibili CDN 台灣優化
 // @namespace    BiliCDN_TW
-// @version      2.4.6
+// @version      2.4.7
 // @description  台灣 CDN 與播放整合：自動選路、香港節點、起播與健康量測、慢請求重試及三頁控制中心
 // @author       jiyunshi <chocosensei214@gmail.com>
 // @license      MIT
@@ -152,7 +152,6 @@
     selection: null,
     currentCapacity: null,
     activePlan: null,
-    affinity: null,
     latest: Object.freeze({}),
     requested: Object.freeze({}),
     attribution: "awaiting-matched-video",
@@ -253,17 +252,6 @@
   __name(stallProgressTransition, "stallProgressTransition");
 
   // src-v2/application/routing/early-retry-contracts.ts
-  var EARLY_RETRY_STATES = Object.freeze([
-    "idle",
-    "waiting",
-    "armed",
-    "timedout",
-    "claimed",
-    "dispatched",
-    "complete",
-    "cancelled",
-    "suspended"
-  ]);
   var reasons = Object.freeze([
     "not-started",
     "stable-progress",
@@ -1851,25 +1839,27 @@
       if (field(raw, "schema") !== 2 || field(raw, "catalogCursor") !== payload.catalogCursor || field(raw, "lastChallengeAt") !== payload.lastChallengeAt || field(raw, "updatedAt") !== payload.updatedAt || JSON.stringify(actualCoordination) !== JSON.stringify(expectedCoordination))
         throw Error("Measurement metadata write unconfirmed");
     }
-    get() {
-      return parse(this.storage.get(MEASUREMENT_META_KEY, null), timeValue(this.now()) ?? 0);
+    #readMeta(usage) {
+      return usage === "for-update" && this.storage.readResult ? this.#read() : this.storage.get(MEASUREMENT_META_KEY, null);
     }
-    update(change) {
+    get(usage) {
+      return parse(this.#readMeta(usage), timeValue(this.now()) ?? 0);
+    }
+    update(change, valid) {
       const now = timeValue(this.now()) ?? 0;
-      const result = this.storage.readResult?.(MEASUREMENT_META_KEY, null);
-      if (result && !result.ok) throw Error("Measurement metadata read unconfirmed");
-      const raw = result?.ok ? result.value : this.storage.get(MEASUREMENT_META_KEY, null);
+      const raw = this.#readMeta("for-update");
       const current = parse(raw, now), coordination = parseCoordination(raw);
       if (field(raw, "coordinationProtocol") !== void 0 && !coordination)
         throw Error("Invalid measurement coordination");
       if (this.#seenProtocol && !coordination) this.#protocolLost = true;
-      this.storage.set(MEASUREMENT_META_KEY, {
+      const next = {
         schema: 2,
         catalogCursor: cursorValue(field(change, "catalogCursor")) ?? current.catalogCursor,
         lastChallengeAt: timeValue(field(change, "lastChallengeAt"), now) ?? current.lastChallengeAt,
         updatedAt: now,
         ...coordinationFields(coordination)
-      });
+      };
+      if (!valid || valid()) this.storage.set(MEASUREMENT_META_KEY, next);
     }
     withLock(task) {
       return this.storage.withLock("measurement", async (lock) => {
@@ -2991,9 +2981,7 @@
         this.#revokeGroupRoutes(priorId, prior);
         if (!playerVideo) this.#invalid.delete(priorId);
       }
-      const routes = replaced ? [] : refresh ? admitted.map(
-        (url, order) => Object.freeze({ ...prior.routes.find((route) => route.url === url), order })
-      ) : [...prior?.routes ?? []];
+      const routes = replaced ? [] : refresh ? admitted.map((url) => prior.routes.find((route) => route.url === url)) : [...prior?.routes ?? []];
       for (const source of admittedSources) {
         if (this.#urlChars + source.url.length > MAX_URL_CHARS) continue;
         if (routes.some((route) => route.url === source.url)) continue;
@@ -3007,7 +2995,6 @@
             handle,
             host: source.host,
             url: source.url,
-            order: routes.length,
             activelyExplorable: source.activelyExplorable,
             selectable: source.selectable
           })
@@ -3085,8 +3072,9 @@
       if (!this.isCurrentIdentity(identity) || this.#byUrl.get(url)?.size !== 1) return null;
       if (!this.mpdRevision(identity) && this.source(identity.representation) !== "trusted-api")
         return null;
-      const route = this.#groups.get(identity.representation)?.routes.find((row) => row.url === url);
-      return route?.selectable ? Object.freeze({ handle: route.handle, role: route.order === 0 ? "primary" : "backup" }) : null;
+      const routes = this.#groups.get(identity.representation)?.routes;
+      const route = routes?.find((row) => row.url === url);
+      return route?.selectable ? Object.freeze({ handle: route.handle, role: route === routes?.[0] ? "primary" : "backup" }) : null;
     }
     isCurrentIdentity(identity) {
       return identity.generation === this.#generation && identity.epoch === this.#epoch && this.#groups.get(identity.representation)?.identity === identity;
@@ -3924,63 +3912,40 @@
   };
 
   // src-v2/application/routing/route-projection.ts
-  function planSummary(decision) {
-    return Object.freeze({
-      id: decision.id,
-      action: decision.action,
-      reason: decision.reason,
-      routeType: decision.routeType,
-      host: decision.host
-    });
-  }
-  __name(planSummary, "planSummary");
-  function rankingSummary(ranking) {
-    return Object.freeze(
-      ranking.slice(0, 12).map(
-        (row) => Object.freeze({
-          host: row.candidate.host,
-          type: row.candidate.type,
-          state: row.state,
-          eligible: row.eligible,
-          reasons: row.reasons,
-          safeMbps: row.safeThroughputMbps,
-          ratio: row.demandRatio,
-          ttfbMs: row.medianTtfbMs
-        })
-      )
-    );
-  }
-  __name(rankingSummary, "rankingSummary");
   function selectionSummary(selection, pendingSampleCount) {
     if (!selection) return null;
-    const confirmed = selection.phase === "confirmed";
-    return {
+    return Object.freeze({
       phase: selection.phase,
-      sampleCount: confirmed ? 2 : pendingSampleCount,
-      nextAction: confirmed ? "observe-playback" : "await-video-success",
-      revision: selection.revision
-    };
+      sampleCount: selection.phase === "confirmed" ? 2 : pendingSampleCount
+    });
   }
   __name(selectionSummary, "selectionSummary");
   function activePlanSummary(decision) {
     if (!decision) return null;
-    return Object.freeze({ ...planSummary(decision), ranking: rankingSummary(decision.ranking) });
+    const restrictedCandidates = [];
+    for (const row of decision.ranking) {
+      if (row.eligible) continue;
+      restrictedCandidates.push(Object.freeze({ host: row.candidate.host, reasons: row.reasons }));
+      if (restrictedCandidates.length === 5) break;
+    }
+    return Object.freeze({
+      id: decision.id,
+      action: decision.action,
+      routeType: decision.routeType,
+      host: decision.host,
+      restrictedCandidates: Object.freeze(restrictedCandidates)
+    });
   }
   __name(activePlanSummary, "activePlanSummary");
-  function capacityNumbers(evidence, metrics, now, budget, requestBytes) {
+  function capacityNumbers(evidence, metrics, now, budget) {
     const speed2 = metrics.safeThroughputMbps;
     const estimatedCompletionMs = budget ? predictCompletionMs(budget.requestBytes, metrics.safePayloadMbps, metrics.predictionTtfbMs) : null;
-    const unavailable = completionReason(
-      budget ?? { requestBytes, playableBufferSec: null, sampledAt: now },
-      now
-    );
-    const predictionReason = estimatedCompletionMs !== null ? "available" : unavailable === "available" ? "unknown-body-rate" : unavailable;
     const safeMbps = speed2 !== null && Number.isFinite(speed2) && speed2 > 0 ? speed2 : null;
     const speeds = evidence?.samples.filter(
       (sample) => sample.outcome === "success" && sample.throughputMbps !== null && Number.isFinite(sample.throughputMbps) && sample.throughputMbps > 0
     ) ?? [];
     const sampleStatus = safeMbps !== null ? "available" : speeds.length > 0 && speeds.every((sample) => now - sample.at > EVIDENCE_TTL_MS) ? "expired" : "missing";
-    return { estimatedCompletionMs, predictionReason, safeMbps, speeds, sampleStatus };
+    return { estimatedCompletionMs, safeMbps, speeds, sampleStatus };
   }
   __name(capacityNumbers, "capacityNumbers");
 
@@ -4389,28 +4354,22 @@
 
   // src-v2/application/routing/candidate-planning.ts
   function* startupCandidates(input) {
-    const { clock, evidence, policy, context, parsed, source, catalogCursor } = input;
-    const candidates = [];
-    const limit = Math.min(TRUSTED_CATALOG.length + 2, Math.max(1, input.limit ?? 3));
+    const { policy, context, parsed, source, catalogCursor } = input;
+    const seen = /* @__PURE__ */ new Set();
     const add = /* @__PURE__ */ __name((host, type, candidateUrl, original) => {
-      if (candidates.length >= limit || candidates.some((candidate) => candidate.host === host) || policy.hardRestriction(host, context.kind) || policy.vault.isInvalid(context.representation, host))
+      if (seen.has(host) || policy.hardRestriction(host, context.kind) || policy.vault.isInvalid(context.representation, host))
         return null;
       const checked = parseMediaUrl(candidateUrl);
       if (!checked || checked.kind !== "normal" || checked.host !== host) return null;
       if (policy.incompatible(candidateUrl, host)) return null;
-      const prior = evidence.get(host, context.kind);
-      const metrics = evidenceMetrics(prior, clock.now());
-      const cachedSafeMbps = type === "catalog-generated" && recentCapacity(metrics) ? metrics.safeThroughputMbps : null;
-      return { host, type, url: candidateUrl, original, cachedSafeMbps, context };
+      seen.add(host);
+      return { host, type, url: candidateUrl, original, context };
     }, "add");
     if (!policy.isCatalogOnly()) {
       const originalOnly = policy.hostLocked(mediaIdentity(source));
       if (originalOnly && parsed.url.href !== policy.vault.rootUrl(context.representation)) return;
       const original = add(parsed.host, "root-original", parsed.url.href, true);
-      if (original) {
-        yield original;
-        candidates.push(original);
-      }
+      if (original) yield original;
       if (originalOnly) return;
       const native = policy.vault.candidates(
         context.representation,
@@ -4422,23 +4381,19 @@
           const candidate = add(route.host, "native-signed", exact, false);
           if (candidate) {
             yield candidate;
-            candidates.push(candidate);
             break;
           }
         }
       }
     }
     const catalog = TRUSTED_CATALOG.filter((host) => !policy.hardRestriction(host, context.kind));
-    for (let offset = 0; offset < catalog.length && candidates.length < limit; offset++) {
+    for (let offset = 0; offset < catalog.length; offset++) {
       const host = catalog[(catalogCursor + offset) % catalog.length];
       if (!host) continue;
       const generated = replaceUrlHost(source, host);
       if (!generated) continue;
       const candidate = add(host, "catalog-generated", generated, false);
-      if (candidate) {
-        yield candidate;
-        candidates.push(candidate);
-      }
+      if (candidate) yield candidate;
     }
   }
   __name(startupCandidates, "startupCandidates");
@@ -4678,6 +4633,13 @@
     return observation.outcome === "success" && observation.status === 206 && !observation.mediaRangeIssue && observation.speedEligible === true && observation.bytes > 0 && observation.bytes === request.expectedBytes;
   }
   __name(seekTrialDelivered, "seekTrialDelivered");
+  function lockedBackupSample(request, observation) {
+    if (!request.mediaRangeEligible && !request.mpdRange?.temporary || !seekTrialMatches(request, observation) || !seekTrialDelivered(request, observation))
+      return null;
+    const result = classifyTransportResult(observation);
+    return result.type === "success" && result.sample.ttfbMs !== null && circuitCreditEligible(observation, result.sample) ? result : null;
+  }
+  __name(lockedBackupSample, "lockedBackupSample");
   function retryTransportEligible(request, observation) {
     return Number.isSafeInteger(observation.retryVerifiedBytes) && (observation.retryVerifiedBytes ?? 0) >= 64 * 1024 && request.generation === observation.generation && request.epoch === observation.epoch && request.representation === observation.representation && request.kind === observation.kind && request.targetHost === observation.targetHost && observation.kind === "video" && observation.routeType === "catalog-generated" && observation.status === 206 && observation.responseUrlMatchesRequest === true && observation.finalHost === observation.targetHost && observation.bytes >= 64 * 1024 && observation.elapsedMs > 0 && observation.ttfbMs !== null && Number.isFinite(observation.ttfbMs) && observation.ttfbMs >= 0;
   }
@@ -4686,11 +4648,13 @@
     if (observation.outcome === "abort") return { type: "ignore" };
     const evidenceHost = observation.finalHost ?? observation.targetHost;
     if (!evidenceHost) return { type: "ignore" };
-    if (observation.status === 403 && observation.streamKey && observation.routeType === "catalog-generated")
-      return { type: "catalog-forbidden" };
+    if (observation.routeType === "catalog-generated" && observation.streamKey) {
+      if (observation.status === 403)
+        return { type: "catalog-forbidden", streamKey: observation.streamKey };
+      if (observation.status === 404 || observation.status === 410)
+        return { type: "catalog-resource-missing", streamKey: observation.streamKey };
+    }
     const request = observation.request;
-    if (observation.routeType === "catalog-generated" && observation.streamKey && [404, 410].includes(observation.status))
-      return { type: "catalog-resource-missing" };
     if (observation.status >= 400 && observation.status < 500 && !(observation.failureKind === "native-invalid" && observation.representation))
       return { type: "request-rejected" };
     if (!observation.kind || request && request.attributionStatus !== "matched")
@@ -4718,7 +4682,11 @@
     }
     const failureKind = observation.failureKind;
     if (failureKind === "native-invalid" && observation.representation)
-      return { type: "native-invalid", host: evidenceHost, kind: observation.kind };
+      return {
+        type: "native-invalid",
+        host: evidenceHost,
+        representation: observation.representation
+      };
     if (!failureKind || !["network", "body", "timeout", "http-5xx"].includes(failureKind))
       return { type: "ignore" };
     return {
@@ -5447,35 +5415,40 @@
         (candidate) => !excludedHosts.has(candidate.host)
       ) ?? null;
     }
-    #startupPool(url, catalogCursor = 0) {
+    #startupSources(url, catalogCursor) {
       const parsed = parseMediaUrl(url), match = this.vault.match(url);
       const context = match.status === "matched" || match.source === "exact" ? match.context : null;
       const source = context && this.isCatalogOnly() ? this.#catalogSource(context, url) : url;
-      const parsedSource = source ? parseMediaUrl(source) : null;
+      const parsedSource = source === url ? parsed : source ? parseMediaUrl(source) : null;
       if (!parsed || !source || !parsedSource || !parsedSource.replaceable || !this.isCatalogOnly() && parsedSource.kind !== "normal" || !context || this.settings.get().fixedHost || this.session.get().disabled)
         return null;
-      const demand = this.#demandFor(context.representation, context.kind);
       const owner = this.vault.startupMediaKind();
       if (context.kind === "video" && owner === "audio") return null;
-      if (context.kind === "audio" && owner !== "audio")
-        return { candidates: [], demand, originalHost: parsedSource.host, deferredToVideo: true };
-      const candidates = [];
-      for (const candidate of startupCandidates({
-        clock: this.clock,
-        evidence: { get: /* @__PURE__ */ __name((host, kind) => this.#capacityEvidence(host, kind), "get") },
+      const sources = context.kind === "audio" && owner !== "audio" ? null : startupCandidates({
         policy: this.#policyReader(),
         context,
         parsed,
         source,
-        catalogCursor,
-        limit: TRUSTED_CATALOG.length + 2
-      }))
-        candidates.push(candidate);
+        catalogCursor
+      });
+      return { context, originalHost: parsedSource.host, sources };
+    }
+    hasStartupCandidate(url) {
+      return this.#startupSources(url, 0)?.sources?.next().done === false;
+    }
+    #startupPool(url, catalogCursor = 0) {
+      const input = this.#startupSources(url, catalogCursor);
+      if (!input) return null;
+      const { context, originalHost, sources } = input;
+      const demand = this.#demandFor(context.representation, context.kind);
+      if (!sources) return { candidates: [], demand, originalHost, deferredToVideo: true };
+      const candidates = [...sources];
       const now = this.clock.now();
       const ranked = candidates.map((candidate, index) => {
         const metrics = evidenceMetrics(this.#capacityEvidence(candidate.host, context.kind), now);
+        const cachedSafeMbps = candidate.type === "catalog-generated" && recentCapacity(metrics) ? metrics.safeThroughputMbps : null;
         return {
-          candidate,
+          candidate: { ...candidate, cachedSafeMbps },
           candidateOrder: index,
           ...metrics,
           demandRatio: metrics.safeThroughputMbps === null ? null : metrics.safeThroughputMbps / demand.requiredMbps
@@ -5486,7 +5459,7 @@
         candidates: pool.ranked.map((row) => row.candidate),
         exploration: pool.exploration?.candidate ?? null,
         demand,
-        originalHost: parsedSource.host
+        originalHost
       };
     }
     /** Read-only preview: selecting a result never commits a sample or route. */
@@ -6060,12 +6033,14 @@
         const parsed = parseMediaUrl(source);
         if (!parsed?.replaceable || parsed.url.protocol !== "https:" || parsed.url.username || parsed.url.password || parsed.url.port)
           continue;
-        const outputs = hosts.flatMap((host) => {
-          if (this.#hardRestriction(host, kind) || this.#incompatible(source, host)) return [];
+        const outputs = [];
+        for (const host of hosts) {
+          if (this.#hardRestriction(host, kind) || this.#incompatible(source, host)) continue;
           const output = replaceUrlHost(source, host);
-          return output && parseMediaUrl(output)?.kind === "normal" ? [output] : [];
-        });
-        const [primary, ...backups] = outputs.slice(0, 6);
+          if (output && parseMediaUrl(output)?.kind === "normal") outputs.push(output);
+          if (outputs.length === 6) break;
+        }
+        const [primary, ...backups] = outputs;
         if (primary) return { primary, backups };
       }
       return null;
@@ -6365,13 +6340,10 @@
       const policy = this.#policyReader();
       const pool = [
         ...startupCandidates({
-          clock: this.clock,
-          evidence: this.evidence,
           context,
           parsed,
           source,
           catalogCursor: 0,
-          limit: TRUSTED_CATALOG.length + 2,
           policy: {
             ...policy,
             hardRestriction: /* @__PURE__ */ __name((host, k) => {
@@ -6466,6 +6438,28 @@
       }
       return null;
     }
+    #applyRejection(result, observation, trial) {
+      const { representation, kind, request, targetHost } = observation;
+      if (result.type === "native-invalid") this.vault.invalidate(result.representation, result.host);
+      else this.#markIncompatibleKey(result.streamKey, targetHost);
+      if (trial) return;
+      if (result.type === "catalog-forbidden") {
+        this.#hostLockedStreams.add(result.streamKey);
+        if (representation && this.#hostLocked(result.streamKey)) this.#plans.delete(representation);
+        if (kind === "video" && representation)
+          this.recoverStartup(representation, this.#demandFor(representation, kind), targetHost, []);
+        return;
+      }
+      if (representation && kind)
+        this.recover(
+          representation,
+          this.#demandFor(representation, kind),
+          "verified-failure",
+          result.type === "native-invalid" ? result.host : targetHost,
+          request?.expectedBytes ?? null,
+          request?.timingBasis
+        );
+    }
     async observe(observation) {
       const receipt = this.#ownership.beginObservation(observation);
       if (!receipt) return;
@@ -6482,11 +6476,8 @@
           if (!owner2?.lockedEntry || !this.#acceptedLocked.has(owner2) || !valid() || !this.#lockedCurrent(owner2))
             return;
           if (owner2.lockedEntry.role === "backup") {
-            if (!owner2.mediaRangeEligible && !owner2.mpdRange?.temporary || !seekTrialMatches(owner2, observation) || !seekTrialDelivered(owner2, observation))
-              return;
-            const result2 = classifyTransportResult(observation);
-            if (result2.type !== "success" || result2.sample.ttfbMs === null || !circuitCreditEligible(observation, result2.sample))
-              return;
+            const result2 = lockedBackupSample(owner2, observation);
+            if (!result2) return;
             const canLearn = /* @__PURE__ */ __name(() => valid() && this.#lockedCurrent(owner2) && !this.evidence.get(result2.host, result2.kind)?.circuitUntil, "canLearn");
             if (!canLearn()) return;
             const saved2 = await this.evidence.commit(
@@ -6532,53 +6523,11 @@
         const mpdTrial = observation.request?.mpdRange?.temporary === true;
         if (mpdTrial && (result.type !== "success" || !trialCurrent())) return;
         const canReport = /* @__PURE__ */ __name(() => seek ? trialCurrent() : controlsCurrent(), "canReport");
-        if (result.type === "catalog-resource-missing") {
-          if (!canReport()) return;
-          this.#markIncompatibleKey(observation.streamKey, observation.targetHost);
-          if (seek) return;
-          if (observation.representation && observation.kind)
-            this.recover(
-              observation.representation,
-              this.#demandFor(observation.representation, observation.kind),
-              "verified-failure",
-              observation.targetHost,
-              observation.request?.expectedBytes ?? null,
-              observation.request?.timingBasis
-            );
-          return;
-        }
-        if (result.type === "catalog-forbidden") {
-          if (!canReport()) return;
-          this.#markIncompatibleKey(observation.streamKey, observation.targetHost);
-          if (seek) return;
-          this.#hostLockedStreams.add(observation.streamKey);
-          if (observation.representation && this.#hostLocked(observation.streamKey))
-            this.#plans.delete(observation.representation);
-          if (observation.kind === "video" && observation.representation)
-            this.recoverStartup(
-              observation.representation,
-              this.#demandFor(observation.representation, "video"),
-              observation.targetHost,
-              []
-            );
+        if (!("sample" in result)) {
+          if (canReport()) this.#applyRejection(result, observation, !!seek);
           return;
         }
         const representation = observation.representation;
-        if (result.type === "native-invalid") {
-          if (!canReport()) return;
-          this.vault.invalidate(representation, result.host);
-          if (seek) return;
-          const demand = this.#demandFor(representation, result.kind);
-          this.recover(
-            representation,
-            demand,
-            "verified-failure",
-            result.host,
-            observation.request?.expectedBytes ?? null,
-            observation.request?.timingBasis
-          );
-          return;
-        }
         const owner = observation.request && this.#ownership.owner(observation.request);
         const sequence = owner?.dispatchSequence;
         const context = representation && this.vault.identity(representation);
@@ -6888,7 +6837,6 @@
           selection?.phase === "pending" ? this.#ownership.sampleCount : 0
         ),
         activePlan: activePlanSummary(active),
-        affinity: session.affinity,
         latest: Object.freeze(Object.fromEntries(this.#latest)),
         requested: Object.freeze(Object.fromEntries(this.#requested)),
         attribution: !pending && session.representation ? "confirmed" : this.#ownership.tentativeRepresentation ? "awaiting-second-video-transfer" : "awaiting-matched-video",
@@ -6915,7 +6863,12 @@
         requestBytes,
         this.#requested.get("video")?.timingBasis
       );
-      const { estimatedCompletionMs, predictionReason, safeMbps, speeds, sampleStatus } = capacityNumbers(evidence, metrics, now, budget, requestBytes);
+      const { estimatedCompletionMs, safeMbps, speeds, sampleStatus } = capacityNumbers(
+        evidence,
+        metrics,
+        now,
+        budget
+      );
       if (!this.#decisionAllowed(plan, identity, "video") || !current()) return null;
       return Object.freeze({
         generation: session.generation,
@@ -6926,11 +6879,7 @@
         routeType: plan.routeType,
         safeMbps,
         capacityConfidence: metrics.capacityConfidence,
-        freshSpeedCount: metrics.freshSpeedCount,
-        newestSpeedAt: metrics.newestSpeedAt,
-        safePayloadMbps: metrics.safePayloadMbps,
         estimatedCompletionMs,
-        predictionReason,
         sampleStatus,
         evidenceOrigin: safeMbps === null ? null : this.#lastVideoEvidence && this.#lastVideoEvidence.host === plan.host && this.#lastVideoEvidence.identity.representation === representation && this.#lastVideoEvidence.identity === identity && speeds.some(
           (sample) => sample.requestId === this.#lastVideoEvidence.requestId && now - sample.at <= EVIDENCE_TTL_MS
@@ -7231,7 +7180,7 @@
       const { identity, origin } = seek;
       if (!seek.intent) {
         if (this.#backupBudget?.identity === identity && this.#backupBudget.host === owner.targetHost)
-          this.#backupBudget.remaining = seek.backupRemaining ?? 0;
+          this.#backupBudget.remaining = seek.backupRemaining;
         return;
       }
       const comparison = this.#seekComparison(seek, owner.expectedBytes, owner.timingBasis);
@@ -7595,6 +7544,7 @@
       return decisionId(`decision-${++this.#serial}`);
     }
     #incompatible(url, host) {
+      if (!this.#startupIncompatible.size) return false;
       const key = mediaIdentity(url);
       return !!key && (this.#startupIncompatible.get(key)?.has(host) ?? false);
     }
@@ -7729,9 +7679,7 @@
     #startupQualifiedHosts = [];
     #startupState = Object.freeze({
       state: "idle",
-      reason: "not-requested",
-      candidates: 0,
-      selectedHost: null
+      reason: "not-requested"
     });
     #snapshot = Object.freeze({
       state: "idle",
@@ -7784,9 +7732,7 @@
       this.#startupState = Object.freeze({
         state: lease.phase === "probing" ? "cancelled" : "skipped",
         result: "none",
-        reason: lease.phase === "probing" ? reason : "budget-consumed",
-        candidates: 0,
-        selectedHost: null
+        reason: lease.phase === "probing" ? reason : "budget-consumed"
       });
       if (lease.phase === "probing") lease.controller.abort(reason);
     }
@@ -7807,7 +7753,7 @@
       if (!this.#startupCurrent(marker)) return false;
       if (this.#startupLease.phase === "available" && this.#startupSeeking() && this.#startupLease.phase === "available")
         return false;
-      return this.#startupCurrent(marker) && !!this.routes.startupOptions(url)?.candidates.length && this.#startupCurrent(marker);
+      return this.#startupCurrent(marker) && this.routes.hasStartupCandidate(url) && this.#startupCurrent(marker);
     }
     #startupCurrent(marker) {
       return !this.#networkProtected() && !this.#connection && !this.#disposed && marker === this.#marker && this.#startupLease.phase !== "closed";
@@ -7846,7 +7792,7 @@
         );
         return;
       }
-      const controller = new AbortController(), deadlineAt = this.now() + TIMEOUT_MS, startedTick = readMonotonic(this.monotonicNow);
+      const controller = new AbortController(), startedTick = readMonotonic(this.monotonicNow);
       if (!this.#canReserveStartup(marker)) return;
       if (startedTick === null) {
         this.noteUnpreflighted("monotonic-unavailable");
@@ -7854,10 +7800,7 @@
       }
       this.#startupState = Object.freeze({
         state: "running",
-        reason: "player-media-request",
-        deadlineAt,
-        candidates: options.candidates.length,
-        selectedHost: null
+        reason: "player-media-request"
       });
       let release;
       const pending = new Promise((resolve) => {
@@ -7875,9 +7818,7 @@
         if (this.#startupLease === lease)
           this.#startupState = Object.freeze({
             state: "skipped",
-            reason: "preflight-error",
-            candidates: options.candidates.length,
-            selectedHost: null
+            reason: "preflight-error"
           });
       }).finally(() => {
         if (this.#startupLease === lease) this.#startupLease = { phase: "closed" };
@@ -7885,9 +7826,12 @@
       });
       void this.meta.withLock(() => {
         if (marker !== this.#marker) return;
-        const currentCursor = this.meta.get().catalogCursor;
+        const currentCursor = this.meta.get("for-update").catalogCursor;
         if (marker !== this.#marker) return;
-        this.meta.update({ catalogCursor: nextCursor(currentCursor) });
+        this.meta.update(
+          { catalogCursor: nextCursor(currentCursor) },
+          () => marker === this.#marker
+        );
       }).catch(() => void 0);
     }
     /** The player request, never a page hint, authorizes this one bounded startup window. */
@@ -7923,9 +7867,7 @@
       if (this.#startupLease.phase !== "available") return;
       this.#startupState = Object.freeze({
         state: "skipped",
-        reason: reason.slice(0, 48),
-        candidates: 0,
-        selectedHost: null
+        reason: reason.slice(0, 48)
       });
     }
     async #runStartup(url, options, lease, marker) {
@@ -8005,15 +7947,12 @@
         this.#startupState = Object.freeze({
           state: "complete",
           result: decision2 ? "unverified" : "none",
-          reason: "network-changed",
-          candidates: options.candidates.length,
-          selectedHost: decision2?.host ?? null
+          reason: "network-changed"
         });
         return;
       }
       if (releaseReason === "clock-invalid") {
         this.#startupState = Object.freeze({
-          ...this.#startupState,
           state: "cancelled",
           reason: releaseReason
         });
@@ -8069,21 +8008,7 @@
         state: decision ? "complete" : "skipped",
         result,
         reason: releaseReason === "qualified-early" ? releaseReason : valid.length ? "measured" : "inconclusive",
-        candidates: options.candidates.length,
-        selectedHost: decision?.host ?? null,
-        elapsedMs: Math.max(0, (readMonotonic(this.monotonicNow) ?? startedTick) - startedTick),
-        results: Object.freeze(
-          results.slice(0, 3).map(
-            (result2) => Object.freeze({
-              host: result2.candidate.host,
-              type: result2.candidate.type,
-              valid: result2.valid,
-              safeMbps: result2.safeMbps,
-              status: result2.status,
-              reason: result2.reason
-            })
-          )
-        )
+        elapsedMs: Math.max(0, (readMonotonic(this.monotonicNow) ?? startedTick) - startedTick)
       });
       for (const result2 of valid)
         if (result2.candidate.cachedSafeMbps === null) {
@@ -8212,6 +8137,10 @@
         return;
       }
       if (this.#failedAt !== null && this.now() - this.#failedAt < COOLDOWN_MS) return;
+      if (this.settings?.get().fixedHost) {
+        this.#snapshot = Object.freeze({ state: "waiting", reason: "fixed-host", host: null });
+        return;
+      }
       void this.#tryStart(status, slow);
     }
     async #tryStart(status, slow) {
@@ -8247,7 +8176,7 @@
           const current = this.#lastStatus;
           if (!owns() || !current || current.representation !== status.representation) return;
           const at2 = this.now();
-          const previous2 = this.meta.get();
+          const previous2 = this.meta.get("for-update");
           if (at2 - previous2.lastChallengeAt < COOLDOWN_MS) return "cross-tab-cooldown";
           const cursor2 = previous2.catalogCursor;
           const first2 = this.#reserveChallenge(
@@ -8262,7 +8191,7 @@
           if (!first2?.url) return "no-stale-candidate";
           if (!owns() || this.routes.isCatalogOnly() && first2.decision.routeType !== "catalog-generated")
             return;
-          this.meta.update({ lastChallengeAt: at2, catalogCursor: nextCursor(cursor2) });
+          this.meta.update({ lastChallengeAt: at2, catalogCursor: nextCursor(cursor2) }, owns);
           return { first: first2, previous: previous2, at: at2, cursor: cursor2 };
         });
         if (!owns() || !plan) return;
@@ -8280,11 +8209,11 @@
         await this.meta.withLock((lock) => {
           if (!lock?.exclusive || !owns() || !first.isCurrent() || !this.meta.coordinationCurrent?.(generation))
             return;
-          const current = this.meta.get();
+          const current = this.meta.get("for-update");
           if (current.lastChallengeAt !== at || current.catalogCursor !== nextCursor(cursor) || !owns())
             return;
-          this.meta.update(previous);
-          first.releaseUnsent();
+          this.meta.update(previous, owns);
+          if (owns()) first.releaseUnsent();
         });
       } catch {
         if (owns()) {
@@ -8559,6 +8488,16 @@
   }
   __name(restoreProgressMatches, "restoreProgressMatches");
 
+  // src-v2/application/playback/recovery-timing.ts
+  function isDeadVideoCore(video) {
+    return video.readyState === 0 && video.width === 0 && video.height === 0 && video.coreInitialized === false && video.manifestHasVideo;
+  }
+  __name(isDeadVideoCore, "isDeadVideoCore");
+  function stallReloadDelay(longSeek) {
+    return longSeek ? 3e4 : 12e3;
+  }
+  __name(stallReloadDelay, "stallReloadDelay");
+
   // src-v2/application/playback/recovery-restore.ts
   var nextPhase = { position: "rate", rate: "play", play: "progress", progress: null };
   function advanceRestore(plan, next) {
@@ -8659,6 +8598,12 @@
   __name(advanceRestoreCommands, "advanceRestoreCommands");
 
   // src-v2/application/playback/recovery-controller.ts
+  function reloadDeadline(token, snapshot) {
+    if (token.stall) return token.stall.startedAt + (token.stall.reloadAfterMs ?? 3e4);
+    const startupStalled = token.source === "startup-failure" && snapshot.playableBufferSec < 1 && snapshot.currentTime <= token.baselinePositionSec + 0.05 && (snapshot.frames === null || token.baselineFrames === null || snapshot.frames <= token.baselineFrames);
+    return token.startedAt + (isDeadVideoCore(snapshot) || startupStalled ? 4e3 : 3e4);
+  }
+  __name(reloadDeadline, "reloadDeadline");
   function restored(token) {
     return token?.restore?.step.phase === "progress";
   }
@@ -8797,7 +8742,7 @@
         ...this.#state,
         ...restoration ? { restoration } : {},
         remainingReloads: Math.max(0, 2 - this.#reloadCount),
-        deadlineAt: token ? token.firstProgressAt !== null ? token.firstProgressAt + 15e3 : token.reload.phase === "submitted" ? token.reload.at + 15e3 : token.stall ? token.stall.startedAt + (token.stall.reloadAfterMs ?? 3e4) : token.startedAt + (token.source === "startup-failure" ? 4e3 : 3e4) : void 0,
+        deadlineAt: token ? token.firstProgressAt !== null ? token.firstProgressAt + 15e3 : token.reload.phase === "submitted" ? token.reload.at + 15e3 : token.reloadAt : void 0,
         nextAction: token ? token.restore?.step.phase === "play" ? "await-play" : token.restore ? "verify-restore" : token.reload.phase === "submitted" ? "await-core" : "await-reload-deadline" : "none"
       });
     }
@@ -8848,11 +8793,14 @@
     armStall(snapshot, intent) {
       if (this.#token?.stall?.id === intent.id) return;
       const token = this.#token;
-      if (token && !token.stall && ["route-failure", "watchdog"].includes(token.source) && snapshot.readyState === 0 && snapshot.width === 0 && snapshot.height === 0 && snapshot.coreInitialized === false && snapshot.manifestHasVideo && this.#owns(token, this.player.controls()))
+      if (token && !token.stall && ["route-failure", "watchdog"].includes(token.source) && isDeadVideoCore(snapshot) && this.#owns(token, this.player.controls())) {
+        this.#sampleReloadDeadline(token, snapshot);
         return;
+      }
       if (token && !token.stall && !snapshot.seeking && ["route-failure", "watchdog"].includes(token.source) && intent.valid() && this.#owns(token, this.player.controls()) && this.#token === token) {
         const previousValid = token.valid;
         token.stall = intent;
+        this.#sampleReloadDeadline(token, snapshot);
         token.valid = () => previousValid() && intent.valid();
         return;
       }
@@ -9012,9 +8960,7 @@
         if (now - token.firstProgressAt >= 15e3) this.#finish("failed", "progress-not-sustained");
         return;
       }
-      const dead = snapshot.readyState === 0 && snapshot.width === 0 && snapshot.height === 0 && snapshot.manifestHasVideo && snapshot.coreInitialized === false;
-      const startupStalled = token.source === "startup-failure" && snapshot.playableBufferSec < 1 && snapshot.currentTime <= token.baselinePositionSec + 0.05 && (snapshot.frames === null || token.baselineFrames === null || snapshot.frames <= token.baselineFrames);
-      if (token.reload.phase !== "submitted" && (token.stall ? now - token.stall.startedAt >= (token.stall.reloadAfterMs ?? 3e4) : (dead || startupStalled) && now - token.startedAt >= 4e3 || now - token.startedAt >= 3e4))
+      if (token.reload.phase !== "submitted" && now >= this.#sampleReloadDeadline(token, snapshot))
         this.#reload(token);
       if (token.reload.phase === "submitted" && now - token.reload.at >= 15e3) {
         this.#breakerUntil = now + 9e4;
@@ -9054,6 +9000,7 @@
         savedRate: rate > 0 ? rate : this.#lastHealthyRate || 1,
         baselinePositionSec: snapshot.currentTime,
         baselineFrames: snapshot.frames,
+        reloadAt: void 0,
         reload: { phase: "waiting", revision: null },
         controls,
         valid,
@@ -9063,11 +9010,17 @@
         restorePosition: true,
         restore: null
       };
+      this.#sampleReloadDeadline(this.#token, snapshot);
       this.#state = Object.freeze({
         state: "play-intent",
         source,
         reloadCount: this.#reloadCount
       });
+    }
+    #sampleReloadDeadline(token, snapshot) {
+      const due = reloadDeadline(token, snapshot);
+      token.reloadAt = snapshot.available ? due : void 0;
+      return due;
     }
     #reload(token) {
       if (this.networkProtected()) return;
@@ -9222,7 +9175,9 @@
       } finally {
         this.#suppress = false;
       }
-      const ownsPlayPhase = /* @__PURE__ */ __name(() => this.#lifecycleSerial === lifecycle && this.#token === token && token.restore?.step.phase === "play", "ownsPlayPhase");
+      const awaitingProgress = /* @__PURE__ */ __name(() => this.#lifecycleSerial === lifecycle && this.#token === token && token.firstProgressAt === null, "awaitingProgress");
+      const ownsPlayPhase = /* @__PURE__ */ __name(() => awaitingProgress() && token.restore?.step.phase === "play", "ownsPlayPhase");
+      const canSettle = /* @__PURE__ */ __name(() => awaitingProgress() && this.#owns(token, this.player.controls()) && awaitingProgress(), "canSettle");
       const playCurrent = /* @__PURE__ */ __name(() => ownsPlayPhase() && this.#restoreReady(token) && ownsPlayPhase(), "playCurrent");
       const complete = /* @__PURE__ */ __name(() => {
         if (!playCurrent()) return;
@@ -9266,12 +9221,10 @@
       if (playResult !== null && (typeof playResult === "object" || typeof playResult === "function")) {
         void Promise.resolve(playResult).then(
           () => {
-            if (this.#lifecycleSerial === lifecycle && this.#token === token && this.#owns(token, this.player.controls()))
-              complete();
+            if (canSettle()) complete();
           },
           () => {
-            if (this.#lifecycleSerial === lifecycle && this.#token === token && this.#owns(token, this.player.controls()) && this.#token === token)
-              this.#finish("recovered-paused", "play-rejected");
+            if (canSettle()) this.#finish("recovered-paused", "play-rejected");
           }
         );
         if (!playCurrent()) return;
@@ -9717,7 +9670,7 @@
           action: this.#stall.action,
           startedAt: this.#stall.startedAt,
           fallbackAt: this.#stall.startedAt + (this.#stall.longSeek ? 15e3 : 6e3),
-          reloadAt: this.#stall.startedAt + (this.#stall.longSeek ? 3e4 : 12e3),
+          reloadAt: this.#stall.startedAt + stallReloadDelay(this.#stall.longSeek),
           fallbackAvailable: this.#stall.fallback === "available"
         }) : null,
         startupRescue: { state: this.#startupRescueState, ageSec: Math.floor(startupAge / 1e3) }
@@ -9758,7 +9711,7 @@
       ).next;
       const routeIntent = this.recovery.isRecovering() && ["route-failure", "watchdog"].includes(this.recovery.snapshot().source ?? "");
       if (routeIntent) stall.fallback = "submitted";
-      const deadCore = video.readyState === 0 && video.width === 0 && video.height === 0 && video.coreInitialized === false && video.manifestHasVideo;
+      const deadCore = isDeadVideoCore(video);
       const joinRouteIntent = routeIntent && !video.seeking && !deadCore;
       if (this.recovery.snapshot().reloadCount > stall.reloadCount && stall.action !== "armed")
         stall.action = "spent";
@@ -9800,7 +9753,7 @@
         id: stall.id,
         startedAt: stall.startedAt,
         targetSec: stall.targetSec,
-        reloadAfterMs: stall.longSeek ? 3e4 : 12e3,
+        reloadAfterMs: stallReloadDelay(stall.longSeek),
         valid
       });
       if (stall.fallback === "available" && !this.routes.networkRestored?.("video") && !this.routes.networkProtected?.("video")) {
@@ -9933,13 +9886,24 @@
 
   // src-v2/adapters/playurl/playurl.ts
   var isRecord = /* @__PURE__ */ __name((value) => !!value && typeof value === "object" && !Array.isArray(value), "isRecord");
-  var finite = /* @__PURE__ */ __name((value) => Number.isFinite(Number(value)) ? Math.max(0, Number(value)) : 0, "finite");
+  var finite = /* @__PURE__ */ __name((value) => {
+    const parsed = Number(value);
+    return Number.isFinite(parsed) ? Math.max(0, parsed) : 0;
+  }, "finite");
   var text = /* @__PURE__ */ __name((value) => typeof value === "string" ? value : "", "text");
   var baseUrl = /* @__PURE__ */ __name((item) => text(item.baseUrl || item.base_url), "baseUrl");
-  var backupUrls = /* @__PURE__ */ __name((item, limit) => {
-    const value = item.backupUrl || item.backup_url;
-    return Array.isArray(value) ? value.slice(0, limit - 1).map((entry) => typeof entry === "string" ? entry : "") : [];
-  }, "backupUrls");
+  var backupUrls = /* @__PURE__ */ __name((value, limit) => Array.isArray(value) ? value.slice(0, limit - 1).map(text) : [], "backupUrls");
+  function segmentBackups(item) {
+    let backups = [];
+    for (const key of ["backup_url", "backupUrl"]) {
+      if (!(key in item)) continue;
+      const value = item[key];
+      if (!Array.isArray(value)) return null;
+      backups = value;
+    }
+    return backups;
+  }
+  __name(segmentBackups, "segmentBackups");
   var codecName = /* @__PURE__ */ __name((item) => {
     const codec = text(item.codecs || item.codec).toLowerCase();
     const id2 = finite(item.codecid || item.codec_id || item.codecId);
@@ -9973,11 +9937,9 @@
       return this.controller.claimNavigation?.(previous, next, now) ?? false;
     }
     transform(payload, source = "trusted-api", responseKey, context) {
-      const root = isRecord(payload) ? payload : null;
-      const code = root?.code;
-      const upstreamCode = typeof code === "number" && Number.isInteger(code) && code >= -2147483648 && code <= 2147483647 ? code : null;
+      const lifecycle = this.controller.lifecycleKey();
       const formats = [], video = [], audio = [];
-      let segmentCount = 0, failure = null;
+      let upstreamCode = null, segmentCount = 0, failure = null;
       const result = /* @__PURE__ */ __name((reason) => Object.freeze({
         accepted: reason === null,
         formats: Object.freeze([...formats]),
@@ -9987,33 +9949,44 @@
         upstreamCode,
         reason
       }), "result");
+      let root;
+      try {
+        root = isRecord(payload) ? payload : null;
+        const code = root?.code;
+        if (typeof code === "number" && Number.isInteger(code) && code >= -2147483648 && code <= 2147483647)
+          upstreamCode = code;
+      } catch {
+        return result("malformed-payload");
+      }
       if (!this.controller.active()) return result("inactive");
-      if (!root || "code" in root && upstreamCode === null) return result("malformed-payload");
-      if (upstreamCode !== null && upstreamCode !== 0) return result("upstream-error");
       const visited = /* @__PURE__ */ new Set();
-      const primaryBranch = isRecord(root.data) ? "root.data" : isRecord(root.result) ? "root.result" : "root";
+      const rootBranches = {};
+      let primaryBranch = "root";
       const addFormat = /* @__PURE__ */ __name((format) => {
         if (!formats.includes(format)) formats.push(format);
       }, "addFormat");
-      const normalize = /* @__PURE__ */ __name((item, index, branch, progressive = false, format) => {
-        const primary = progressive ? text(item.url) : baseUrl(item);
+      const normalize = /* @__PURE__ */ __name((item, index, branch, segment) => {
+        const primary = segment ? segment.primary : baseUrl(item);
         const frameRate = declaredFrameRate(item.frame_rate ?? item.frameRate);
+        const id2 = segment ? finite(item.quality) : String(item.id ?? index);
+        const codec = segment ? segment.format : codecName(item);
+        const height = finite(item.height);
         return {
           token: item,
-          key: progressive ? `${branch}:${format}:${finite(item.quality)}:${index}` : `${branch ? branch + ":" : ""}${String(item.id ?? index)}:${codecName(item)}:${finite(item.height)}`,
-          height: finite(item.height),
-          codec: progressive ? format ?? "other" : codecName(item),
+          key: segment ? `${branch}:${codec}:${id2}:${index}` : `${branch ? branch + ":" : ""}${id2}:${codec}:${height}`,
+          height,
+          codec,
           bandwidth: finite(item.bandwidth),
           ...frameRate !== void 0 ? { frameRate } : {},
           primary,
           urls: [
             primary,
             ...backupUrls(
-              item,
+              segment ? segment.backups : item.backupUrl || item.backup_url,
               source === "trusted-api" ? TRUSTED_SOURCE_SCAN : PROVISIONAL_SOURCE_SCAN
             )
           ],
-          ...progressive ? { progressive: true } : {}
+          ...segment ? { progressive: true } : {}
         };
       }, "normalize");
       const inventory = [];
@@ -10041,15 +10014,15 @@
         if (visited.has(data)) return;
         visited.add(data);
         if ("dash" in data) {
-          if (!isRecord(data.dash)) failure = "malformed-payload";
+          const dash = data.dash;
+          if (!isRecord(dash)) failure = "malformed-payload";
           else {
-            const dash = data.dash;
             const dashBranch = branch === primaryBranch || branch === `${primaryBranch}.video_info` ? "" : `${branch}.dash`;
             addFormat("dash");
             queue(dash.video, "video", dashBranch, data);
             queue(dash.audio, "audio", dashBranch, data);
             for (const key of ["dolby", "flac"]) {
-              const variant = isRecord(dash[key]) ? dash[key] : null, nested = variant?.audio;
+              const variant = dash[key], nested = isRecord(variant) ? variant.audio : null;
               queue(isRecord(nested) ? [nested] : nested, "audio", `${dashBranch}.${key}`, data);
             }
           }
@@ -10057,27 +10030,50 @@
         if ("durl" in data) {
           queue(data.durl, "video", `${branch}.durl`, data, true);
         }
-        if (depth < 2) {
-          for (const key of ["data", "result", "video_info"])
-            if (isRecord(data[key])) collect(data[key], `${branch}.${key}`, depth + 1);
-        }
+        if (depth < 2)
+          for (const key of ["data", "result", "video_info"]) {
+            const child = depth === 0 && Object.hasOwn(rootBranches, key) ? rootBranches[key] : data[key];
+            if (isRecord(child)) collect(child, `${branch}.${key}`, depth + 1);
+          }
       }, "collect");
-      collect(root, "root", 0);
+      try {
+        if (!root || "code" in root && upstreamCode === null) return result("malformed-payload");
+        if (upstreamCode !== null && upstreamCode !== 0) return result("upstream-error");
+        for (const key of ["data", "result"]) {
+          rootBranches[key] = root[key];
+          if (isRecord(rootBranches[key])) {
+            primaryBranch = `root.${key}`;
+            break;
+          }
+        }
+        collect(root, "root", 0);
+      } catch {
+        return result("malformed-payload");
+      }
       if (failure) return result(failure);
       for (const group of inventory) {
+        const output = group.kind === "video" ? video : audio;
+        let declared, quality;
         for (let index = 0; index < group.count; index++) {
-          const item = group.items[index];
-          if (!isRecord(item)) {
-            failure = "malformed-payload";
-            continue;
-          }
-          if (group.progressive) {
-            if (typeof item.url !== "string" || !item.url || "backup_url" in item && !Array.isArray(item.backup_url) || "backupUrl" in item && !Array.isArray(item.backupUrl)) {
+          let entry;
+          try {
+            const item = group.items[index];
+            if (!isRecord(item)) {
               failure = "malformed-payload";
               continue;
             }
-            const declared = text(group.container.format).toLowerCase(), parsed = parseMediaUrl(item.url);
-            const extension = parsed?.url.pathname.match(/\.(mp4|flv)$/i)?.[1]?.toLowerCase();
+            if (!group.progressive) {
+              output.push(normalize(item, index, group.branch));
+              continue;
+            }
+            const primary = text(item.url);
+            const backups = primary ? segmentBackups(item) : null;
+            if (!backups) {
+              failure = "malformed-payload";
+              continue;
+            }
+            declared ??= text(group.container.format).toLowerCase();
+            const extension = parseMediaUrl(primary)?.url.pathname.match(/\.(mp4|flv)$/i)?.[1]?.toLowerCase();
             const format = extension === "mp4" || extension === "flv" ? extension : declared.startsWith("mp4") ? "mp4" : declared.startsWith("flv") ? "flv" : null;
             if (!format || declared && !declared.startsWith("mp4") && !declared.startsWith("flv")) {
               failure = "unsupported-format";
@@ -10085,21 +10081,19 @@
             }
             addFormat(format);
             segmentCount++;
-            const entry = normalize(
-              item,
-              index,
-              `${group.branch}:${finite(group.container.quality)}`,
-              true,
-              format
-            );
-            video.push(entry);
-            if (this.controller.catalogOnly() && !entry.urls.some((url) => parseMediaUrl(url)?.replaceable))
-              failure = "unreplaceable-source";
-          } else (group.kind === "video" ? video : audio).push(normalize(item, index, group.branch));
+            quality ??= finite(group.container.quality);
+            entry = normalize(item, index, `${group.branch}:${quality}`, { primary, format, backups });
+          } catch {
+            return result("malformed-payload");
+          }
+          output.push(entry);
+          if (this.controller.catalogOnly() && !entry.urls.some((url) => parseMediaUrl(url)?.replaceable))
+            failure = "unreplaceable-source";
         }
       }
       if (failure) return result(failure);
       if (!video.length && !audio.length) return result("unsupported-format");
+      if (this.controller.lifecycleKey() !== lifecycle) return result("inactive");
       const outputs = this.controller.ingest(
         { token: root, video, audio },
         source,
@@ -14264,6 +14258,7 @@ h2,h3,p{margin:0}h2{font-size:21px;font-weight:600}h3{font-size:15px;font-weight
         "low-buffer": "緩衝還不夠，暫不測速",
         "cross-tab-cooldown": "共用測速冷卻中",
         "storage-lock": "等待設定儲存鎖",
+        "fixed-host": "嚴格固定，暫停測速",
         "no-stale-candidate": "目前沒有需要測試的 CDN",
         "sample-recorded": "已記下測速結果",
         "slow-candidate-1": "正在尋找更快的節點 · 測試中 1 / 2",
@@ -14340,6 +14335,7 @@ h2,h3,p{margin:0}h2{font-size:21px;font-weight:600}h3{font-size:15px;font-weight
     dead: "已標記為不可用",
     "catalog-disabled": "已在設定中停用",
     "default-unavailable": "預設不使用",
+    "host-lock": "非指定路線",
     "circuit-open": "近期故障，暫時避開",
     "catalog-unavailable": "沒有合法的內建 CDN",
     "catalog-unreplaceable": "無法安全改寫成內建 CDN",
@@ -14428,7 +14424,7 @@ h2,h3,p{margin:0}h2{font-size:21px;font-weight:600}h3{font-size:15px;font-weight
     if (settings.disabled || session.disabled) return "腳本已停用";
     if (state !== "running" || !/^(?:candidate-[123]|slow-candidate-[12])$/.test(reason))
       return "主動量測 · " + measurementLabel(state, reason);
-    if (settings.fixedHost) return "嚴格固定，暫停測速";
+    if (settings.fixedHost) return measurementLabel("waiting", "fixed-host");
     if (routes.connection) return "等待網路恢復，暫停測速";
     const latest = routes.latest.video;
     const delivery = currentHost && routes.attribution === "confirmed" && latest?.outcome === "success" && !latest.mediaRangeIssue && latest.attributionStatus === "matched" && latest.generation === session.generation && latest.epoch === session.epoch && latest.representation === session.representation && latest.decisionId === routes.activePlan?.id && latest.targetHost === currentHost && latest.responseHost === currentHost ? "影片供片 · " + currentHost + "\n" : "";
@@ -14464,10 +14460,8 @@ h2,h3,p{margin:0}h2{font-size:21px;font-weight:600}h3{font-size:15px;font-weight
       ].filter(Boolean).concat(rangeNotices(model)).join("\n"),
       measurement: measurementNotice(model, capacity?.host),
       route: model.settings.disabled ? "網站自行選擇 CDN" : model.settings.fixedHost ? "嚴格固定 · " + model.settings.fixedHost : "自動 CDN · " + (plan?.host ?? model.session.affinity?.host ?? "尚未確認"),
-      capacityConfidence: confidence,
       historical,
       estimatedCompletionMs: capacity?.estimatedCompletionMs ?? null,
-      predictionReason: capacity?.predictionReason ?? "unknown-size",
       safeMbps,
       ratio,
       requiredMbps,
@@ -14489,7 +14483,6 @@ h2,h3,p{margin:0}h2{font-size:21px;font-weight:600}h3{font-size:15px;font-weight
       return {
         kind,
         observed,
-        requested,
         host: observed?.responseHost ?? "尚未確認回應主機",
         detail: observed ? transferLabel(observed) + " · HTTP " + observed.status + " · " + age + " 秒前" + (now - observed.observedAt > 6e4 ? "（較早的回應）" : "") : requested ? "已送往 " + requested.targetHost + "，等待回應" : "目前尚未觀察到請求"
       };
@@ -14577,8 +14570,12 @@ h2,h3,p{margin:0}h2{font-size:21px;font-weight:600}h3{font-size:15px;font-weight
     if (recovery.remainingReloads !== void 0)
       summary += `
 重載剩餘額度：${recovery.remainingReloads}｜${plain(recovery.nextAction, { "await-play": "等待播放命令結果", "verify-restore": "核對還原結果", "await-core": "等待核心就緒", "await-reload-deadline": "等待升級期限", none: "沒有待處理動作" })}`;
-    if (recovery.deadlineAt !== void 0)
-      summary += `｜本階段剩餘 ${Math.max(0, Math.ceil((recovery.deadlineAt - now) / 1e3))} 秒`;
+    const estimatingReload = recovery.nextAction === "await-reload-deadline";
+    const remaining = recovery.deadlineAt === void 0 ? null : recovery.deadlineAt - now;
+    if (remaining !== null && Number.isFinite(remaining)) {
+      summary += `｜本階段剩餘 ${Math.max(0, Math.ceil(remaining / 1e3))} 秒`;
+      if (estimatingReload) summary += "（依最近採樣估算）";
+    } else if (estimatingReload) summary += "｜重載時間暫無法估算";
     if (model.routes.selection?.phase === "pending")
       summary += `
 表示選擇：待確認（${model.routes.selection.sampleCount}／2 筆成功影片傳輸），等待目前選擇的下一筆成功`;
@@ -14641,8 +14638,8 @@ ${row.host}：${circuitPresentation(row)}`;
 安全吞吐：${display.speedHint}`;
     if (display.estimatedCompletionMs !== null)
       summary += "\n目前請求完成預估：約 " + (display.estimatedCompletionMs / 1e3).toFixed(2) + " 秒";
-    const restricted = activePlan?.ranking.filter((row) => !row.eligible).slice(0, 5) ?? [];
-    if (restricted.length)
+    const restricted = activePlan?.restrictedCandidates;
+    if (restricted?.length)
       summary += `
 候選限制：${restricted.map((row) => `${row.host}（${row.reasons.map(restrictionLabel).join("、")}）`).join("；")}`;
     for (const [kind, label] of [

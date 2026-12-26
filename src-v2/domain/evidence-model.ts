@@ -2,7 +2,7 @@ import { type TimingBasis } from './measurement-time.ts'
 import { type MediaKind } from './model.ts'
 export type RouteState = 'unknown' | 'usable' | 'proven' | 'degraded' | 'circuit-open' | 'forbidden'
 
-export type EvidenceSource = 'transport' | 'challenge'
+type EvidenceSource = 'transport' | 'challenge'
 
 export type CapacityConfidence =
   'missing' | 'provisional' | 'sufficient' | 'historical' | 'revalidation'

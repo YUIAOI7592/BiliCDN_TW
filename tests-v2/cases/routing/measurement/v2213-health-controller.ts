@@ -843,9 +843,9 @@ class CountedMetadata extends MeasurementMetaStore {
     this.claimCalls++
     return super.claimRevalidation(generation, claim)
   }
-  override update(change: Partial<MeasurementMeta>): void {
+  override update(change: Partial<MeasurementMeta>, valid?: () => boolean): void {
     this.updates++
-    super.update(change)
+    super.update(change, valid)
   }
 }
 

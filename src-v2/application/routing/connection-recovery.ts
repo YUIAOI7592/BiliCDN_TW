@@ -4,7 +4,7 @@ import { type MediaKind } from '../../domain/model.ts'
 import { type EvidenceSample } from '../../domain/evidence-model.ts'
 import { type ConnectionStatus } from './route-contracts.ts'
 
-export interface PendingFailure {
+interface PendingFailure {
   readonly identity: RouteIdentity
   readonly host: string
   readonly started: number
@@ -13,7 +13,7 @@ export interface PendingFailure {
   readonly sample: EvidenceSample
   readonly valid: () => boolean
 }
-export interface Outage {
+interface Outage {
   readonly identity: RouteIdentity
   readonly started: number
   readonly through: number

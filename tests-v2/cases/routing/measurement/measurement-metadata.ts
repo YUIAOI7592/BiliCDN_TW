@@ -8,8 +8,14 @@ import {
 } from '../../../../src-v2/state/measurement-meta-store.ts'
 import { type MeasurementMeta } from '../../../../src-v2/state/measurement-meta-ports.ts'
 import { MeasurementController } from '../../../../src-v2/application/measurement/measurement-controller.ts'
-import { type MeasurementStatus } from '../../../../src-v2/application/measurement/measurement-contracts.ts'
+import {
+  type MeasurementMetadataPort,
+  type MeasurementStatus,
+  type RangeProbeInput,
+} from '../../../../src-v2/application/measurement/measurement-contracts.ts'
 import { type StoragePort } from '../../../../src-v2/platform/storage-port.ts'
+import { TampermonkeyStorage } from '../../../../src-v2/platform/storage.ts'
+import { createRuntimeIds } from '../../../../src-v2/platform/runtime-ids.ts'
 import {
   generationId,
   epochId,
@@ -18,11 +24,13 @@ import {
 } from '../../../../src-v2/domain/model.ts'
 import { TRUSTED_CATALOG } from '../../../../src-v2/domain/catalog.ts'
 import { FakeStorage } from '../../../support/storage.ts'
+import { SharedEvidenceStorage } from '../../../support/shared-evidence-storage.ts'
+import { finish, start } from '../../../support/route-dispatch.ts'
+import { fixture, dash, media } from '../routing-fixture.ts'
 import { FakeClock } from '../../../support/clock.ts'
 import { testScope } from '../../../support/scope.ts'
 import { measurementRoutes } from '../../../support/controllers.ts'
 import { deferred } from '../../../support/deferred.ts'
-import { type MeasurementMetadataPort } from '../../../../src-v2/application/measurement/measurement-contracts.ts'
 import { type AppliedRouteDecision } from '../../../../src-v2/application/routing/route-contracts.ts'
 
 const at = 2_000_000_000_000
@@ -509,4 +517,293 @@ test('META I healthy planning retains exact ten-minute cooldown after startup cu
   assert.equal(challenges, 1)
   assert.equal(f.probes(), 1)
   await f.cleanup(a, b)
+})
+
+const measurementLock = 'bilicdn.v2.measurement'
+async function coordinatedMeasurement(t: TestContext, fixedHost: string | null = null) {
+  const scope = testScope(t),
+    f = fixture(scope),
+    shared = new SharedEvidenceStorage(),
+    url = media('coordinated', 'video.m4s')
+  await f.settings.update({ fixedHost, considerNativeSources: true })
+  assert.equal(f.adapter.transform(dash(url)).accepted, true)
+  const status: MeasurementStatus = {
+    generationActive: true,
+    representation: f.vault.contextForUrl(url)!.representation,
+    demand: { kind: 'video', requiredMbps: 5, highDemand: false },
+    stableProgressTicks: 25,
+    stableProgressMs: 25_000,
+    progressObservation: 'progress',
+    playableBufferSec: 40,
+    visible: true,
+    seeking: false,
+    recovering: false,
+    disabled: false,
+  }
+  const counts = { reads: 0, errors: 0, writes: 0, locks: 0, proposals: 0 }
+  const control = { failRead: 0, resetRead: 0, hideAfterWrite: false, visible: true }
+  const probes: RangeProbeInput[] = []
+  scope.defineGlobal('GM_getValue', {
+    configurable: true,
+    value: (key: string, fallback: unknown) => {
+      assert.equal(key, MEASUREMENT_META_KEY)
+      if (++counts.reads === control.failRead) {
+        counts.errors++
+        throw Error('controlled interrupted metadata read')
+      }
+      if (counts.reads === control.resetRead) controller.reset()
+      return structuredClone(shared.get(key, fallback))
+    },
+  })
+  scope.defineGlobal('GM_setValue', {
+    configurable: true,
+    value: (key: string, value: unknown) => {
+      assert.equal(key, MEASUREMENT_META_KEY)
+      counts.writes++
+      shared.set(key, value)
+      if (control.hideAfterWrite) control.visible = false
+    },
+  })
+  scope.defineGlobal('navigator', {
+    configurable: true,
+    value: {
+      locks: {
+        request: (name: string, task: () => Promise<unknown>) => {
+          assert.equal(name, measurementLock)
+          counts.locks++
+          return shared.withLock(name, task)
+        },
+      },
+    },
+  })
+  const propose = f.routes.proposeChallenge.bind(f.routes)
+  f.routes.proposeChallenge = (...args) => {
+    counts.proposals++
+    return propose(...args)
+  }
+  const ids = createRuntimeIds()
+  const meta = new MeasurementMetaStore(new TampermonkeyStorage(), f.clock.now, ids, (host, kind) =>
+    f.evidence.readCurrentControl(host, kind),
+  )
+  const controller = scope.own(
+    new MeasurementController(
+      f.routes,
+      meta,
+      {
+        read: async (input) => {
+          probes.push(input)
+          return {
+            bytes: 1024,
+            elapsedMs: 100,
+            ttfbMs: 10,
+            status: 206,
+            directRange: true,
+            reason: 'short-response',
+          }
+        },
+      },
+      f.clock.now,
+      f.clock,
+      f.vault,
+      () => 0,
+      f.settings,
+      f.clock.monotonicNow,
+      ids,
+      undefined,
+      () => control.visible,
+    ),
+  )
+  return { f, controller, url, status, shared, control, counts, probes }
+}
+
+const initialMeta = () => ({
+  schema: 2,
+  catalogCursor: 7,
+  lastChallengeAt: 0,
+  updatedAt: at,
+  coordinationProtocol: 1,
+  coordinationGeneration: 'peer',
+  revalidationClaims: [],
+})
+
+for (const path of ['health', 'startup'] as const) {
+  for (const phase of [
+    'missing',
+    'peer reservation',
+    'lock-free failure',
+    'locked failure',
+    'update failure',
+  ] as const) {
+    test(`V247 meta: ${path} handles ${phase} without guessing a shared cursor`, async (t) => {
+      const { f, controller, url, status, shared, control, counts, probes } =
+        await coordinatedMeasurement(t)
+      const startup = path === 'startup'
+      const missing = phase === 'missing'
+      const failed = phase === 'locked failure' || phase === 'update failure'
+      const initial = initialMeta()
+      // Leave health eligible for the update fault. Otherwise the peer consumes the shared round.
+      const peer = {
+        ...initial,
+        catalogCursor: 8,
+        lastChallengeAt: !startup && phase === 'update failure' ? 0 : f.clock.now(),
+      }
+      if (!missing) shared.set(MEASUREMENT_META_KEY, initial)
+      const other = shared.withLock(measurementLock, () => {
+        if (!missing) shared.set(MEASUREMENT_META_KEY, peer)
+      })
+      if (phase === 'lock-free failure') control.failRead = 1
+      if (phase === 'locked failure') control.failRead = 2
+      // Health retains a separate coordination read between the lock check and update.
+      if (phase === 'update failure') control.failRead = startup ? 3 : 4
+      const pending = startup ? controller.prepareStartup(url) : controller.tick(status)
+      assert.equal(counts.reads, 1)
+      await other
+      await pending
+      await nextTurn()
+      assert.equal(counts.errors, Number(control.failRead > 0))
+      const saved = shared.get<typeof peer>(MEASUREMENT_META_KEY, null!)
+      if (missing) {
+        assert.equal(saved.catalogCursor, 1)
+        assert.equal(saved.lastChallengeAt, startup ? 0 : f.clock.now())
+      } else {
+        const advance = startup && !failed
+        assert.deepEqual(
+          { cursor: saved.catalogCursor, writes: counts.writes, probes: probes.length },
+          { cursor: advance ? 9 : 8, writes: Number(advance), probes: startup ? 3 : 0 },
+        )
+        assert.deepEqual(saved, { ...peer, catalogCursor: advance ? 9 : 8 })
+      }
+      assert.equal(probes.length, startup || missing ? 3 : 0)
+      assert.equal(f.clock.pendingCount, 0)
+      if (startup) {
+        assert.equal(controller.snapshot().startup?.state, 'complete')
+        await controller.prepareStartup(url)
+        assert.equal(probes.length, 3)
+      } else if (failed) {
+        assert.equal(controller.snapshot().reason, 'measurement-error')
+        const reads = counts.reads
+        f.clock.advance(599_999)
+        controller.tick(status)
+        await nextTurn()
+        assert.equal(counts.reads, reads)
+        assert.equal(probes.length, 0)
+        f.clock.advance(1)
+        controller.tick(status)
+        await nextTurn()
+        assert.ok(probes.length > 0)
+        assert.equal(shared.get<typeof peer>(MEASUREMENT_META_KEY, null!).catalogCursor, 9)
+      } else if (!missing) assert.equal(controller.snapshot().reason, 'cross-tab-cooldown')
+    })
+  }
+}
+
+for (const path of ['startup', 'health', 'refund'] as const)
+  test(`V247 meta: reset during the final ${path} read prevents a stale write`, async (t) => {
+    const { f, controller, url, status, shared, control, counts, probes } =
+      await coordinatedMeasurement(t)
+    const initial = initialMeta()
+    shared.set(MEASUREMENT_META_KEY, initial)
+    control.hideAfterWrite = path === 'refund'
+    control.resetRead = path === 'startup' ? 3 : path === 'health' ? 4 : 7
+    if (path === 'startup') await controller.prepareStartup(url)
+    else controller.tick(status)
+    await nextTurn()
+    assert.equal(controller.snapshot().reason, 'generation')
+    assert.equal(counts.reads, control.resetRead)
+    assert.equal(counts.writes, path === 'refund' ? 1 : 0)
+    assert.deepEqual(
+      shared.values.get(MEASUREMENT_META_KEY),
+      path === 'refund'
+        ? { ...initial, catalogCursor: 8, lastChallengeAt: f.clock.now() }
+        : initial,
+    )
+    assert.equal(probes.length, path === 'startup' ? 3 : 0)
+    assert.equal(f.clock.pendingCount, 0)
+  })
+
+for (const phase of ['locked', 'update'] as const)
+  test(`V247 meta: unsent refund stops on a failed ${phase} read`, async (t) => {
+    const { f, controller, status, shared, control, counts, probes } =
+      await coordinatedMeasurement(t)
+    const initial = initialMeta()
+    shared.set(MEASUREMENT_META_KEY, initial)
+    control.hideAfterWrite = true
+    // Four reservation reads, then generation, owner and update reads under the refund lock.
+    control.failRead = phase === 'locked' ? 6 : 7
+    controller.tick(status)
+    await nextTurn()
+    assert.equal(counts.errors, 1)
+    assert.equal(counts.locks, 2)
+    assert.equal(counts.writes, 1)
+    assert.deepEqual(shared.values.get(MEASUREMENT_META_KEY), {
+      ...initial,
+      catalogCursor: 8,
+      lastChallengeAt: f.clock.now(),
+    })
+    assert.equal(controller.snapshot().reason, 'measurement-error')
+    assert.equal(probes.length, 0)
+    assert.equal(f.clock.pendingCount, 0)
+  })
+
+for (const native of [false, true])
+  test(`V247 health: fixed mode skips 60 rounds then resumes auto exploration native=${native}`, async (t) => {
+    const { f, controller, status, counts, probes } = await coordinatedMeasurement(
+      t,
+      TRUSTED_CATALOG[0]!,
+    )
+    await f.settings.update({ considerNativeSources: native })
+    for (let index = 0; index < 60; index++) {
+      f.clock.advance(1000)
+      controller.tick(status)
+      await nextTurn()
+    }
+    assert.deepEqual(counts, { reads: 0, errors: 0, locks: 0, writes: 0, proposals: 0 })
+    assert.equal(probes.length, 0)
+    assert.equal(controller.snapshot().state, 'waiting')
+    assert.equal(controller.snapshot().reason, 'fixed-host')
+    assert.equal(controller.snapshot().host, null)
+    await f.settings.update({ fixedHost: null })
+    f.routes.invalidateForUserSetting()
+    f.clock.advance(1000)
+    controller.tick(status)
+    await nextTurn()
+    assert.equal(probes.length, 3)
+    assert.ok(counts.locks > 0 && counts.writes > 0)
+    assert.equal(f.clock.pendingCount, 0)
+  })
+
+test('V247 health: fixed mode retains the single 16 KiB reconnect to the designated host', async (t) => {
+  const fixedHost = TRUSTED_CATALOG[2]!
+  const { f, controller, url, status, counts, probes } = await coordinatedMeasurement(t, fixedHost)
+  const request = start(f, url, 1)
+  assert.equal(request.request.targetHost, fixedHost)
+  await finish(f, request, true)
+  assert.equal(f.routes.networkProtected('video'), true)
+  f.clock.advance(2000)
+  controller.tick(status)
+  controller.tick(status)
+  await nextTurn()
+  assert.equal(probes.length, 1)
+  assert.equal(probes[0]!.host, fixedHost)
+  assert.equal(new URL(probes[0]!.url).host, fixedHost)
+  assert.equal(probes[0]!.limit, 16 * 1024)
+  assert.equal(probes[0]!.completionReason, 'connection-check-complete')
+  assert.deepEqual(counts, { reads: 0, errors: 0, locks: 0, writes: 0, proposals: 0 })
+  assert.equal(f.clock.pendingCount, 0)
+})
+
+test('V247 health: entering fixed mode during the lock wait cannot dispatch an automatic probe', async (t) => {
+  const { f, controller, status, shared, counts, probes } = await coordinatedMeasurement(t)
+  const change = shared.withLock(measurementLock, async () => {
+    await f.settings.update({ fixedHost: TRUSTED_CATALOG[0]! })
+    f.routes.invalidateForUserSetting()
+  })
+  controller.tick(status)
+  assert.equal(counts.locks, 1)
+  await change
+  await nextTurn()
+  assert.equal(probes.length, 0)
+  assert.equal(shared.get(MEASUREMENT_META_KEY, zero).lastChallengeAt, 0)
+  assert.equal(shared.get(MEASUREMENT_META_KEY, zero).catalogCursor, 0)
+  assert.equal(f.clock.pendingCount, 0)
 })

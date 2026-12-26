@@ -125,6 +125,70 @@ function fixture(
 }
 
 for (const rate of [1, 2]) {
+  for (const outcome of ['progress', 'gap', 'timeout', 'resolved', 'finished'] as const)
+    test(`V247 SDK play settlement after first progress: ${outcome} at ${rate}x`, async (t) => {
+      const f = fixture(t, rate, 'none'),
+        pending = deferred<void>()
+      f.returns.play = () => {
+        f.video().paused = false
+        return pending.promise
+      }
+      f.tick()
+      assert.equal(f.recovery.snapshot().restoration?.phase, 'progress')
+      f.progress()
+      const first = f.recovery.snapshot()
+      assert.equal(first.state, 'waiting')
+      assert.equal(first.deadlineAt, f.clock.now() + 15_000)
+      if (outcome === 'finished') f.progress()
+      if (outcome === 'resolved') pending.resolve()
+      else pending.reject(Error('synthetic late play rejection'))
+      await pending.promise.catch(() => {})
+      assert.equal(f.video().paused, false)
+      if (outcome !== 'finished') assert.deepEqual(f.recovery.snapshot(), first)
+      if (outcome === 'timeout') {
+        f.advance(14_999)
+        assert.equal(f.recovery.snapshot().state, 'waiting')
+        f.advance(1)
+        assert.equal(f.recovery.snapshot().state, 'failed')
+        assert.equal(f.recovery.snapshot().reason, 'progress-not-sustained')
+      } else {
+        if (outcome === 'gap') {
+          f.advance(1000)
+          f.progress()
+          assert.equal(f.recovery.snapshot().state, 'waiting')
+          assert.equal(f.recovery.snapshot().deadlineAt, first.deadlineAt)
+        }
+        if (outcome !== 'finished') f.progress()
+        assert.equal(f.recovery.snapshot().reason, 'recovered')
+      }
+      assert.equal(f.recovery.snapshot().source, 'stall')
+      assert.equal(f.recovery.snapshot().remainingReloads, 1)
+      assert.deepEqual(f.calls, { seek: 1, rate: 1 })
+      assert.deepEqual(
+        f.effects.map((e) => e.method),
+        ['reload', 'play'],
+      )
+    })
+
+  test(`V247 rejected SDK play with a paused video still reports pause at ${rate}x`, async (t) => {
+    const f = fixture(t, rate, 'none'),
+      pending = deferred<void>()
+    f.returns.play = () => pending.promise
+    f.tick()
+    assert.equal(f.video().paused, true)
+    assert.equal(f.recovery.snapshot().restoration?.phase, 'play')
+    pending.reject(Error('synthetic blocked play'))
+    await pending.promise.catch(() => {})
+    assert.equal(f.recovery.snapshot().state, 'recovered-paused')
+    assert.equal(f.recovery.snapshot().reason, 'play-rejected')
+    assert.equal(f.video().paused, true)
+    assert.deepEqual(f.calls, { seek: 1, rate: 1 })
+    assert.deepEqual(
+      f.effects.map((e) => e.method),
+      ['reload', 'play'],
+    )
+  })
+
   test(`V246 delayed SDK play waits for real progress at ${rate}x`, async (t) => {
     const f = fixture(t, rate, 'none'),
       pending = deferred<void>()

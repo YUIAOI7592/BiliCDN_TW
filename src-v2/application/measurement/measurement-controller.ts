@@ -102,8 +102,6 @@ export class MeasurementController implements MeasurementPort {
   #startupState: NonNullable<MeasurementSnapshot['startup']> = Object.freeze({
     state: 'idle',
     reason: 'not-requested',
-    candidates: 0,
-    selectedHost: null,
   })
   #snapshot: MeasurementSnapshot = Object.freeze({
     state: 'idle',
@@ -175,8 +173,6 @@ export class MeasurementController implements MeasurementPort {
       state: lease.phase === 'probing' ? 'cancelled' : 'skipped',
       result: 'none',
       reason: lease.phase === 'probing' ? reason : 'budget-consumed',
-      candidates: 0,
-      selectedHost: null,
     })
     if (lease.phase === 'probing') lease.controller.abort(reason)
   }
@@ -204,7 +200,7 @@ export class MeasurementController implements MeasurementPort {
       return false
     return (
       this.#startupCurrent(marker) &&
-      !!this.routes.startupOptions(url)?.candidates.length &&
+      this.routes.hasStartupCandidate(url) &&
       this.#startupCurrent(marker)
     )
   }
@@ -259,7 +255,6 @@ export class MeasurementController implements MeasurementPort {
       return
     }
     const controller = new AbortController(),
-      deadlineAt = this.now() + TIMEOUT_MS,
       startedTick = readMonotonic(this.monotonicNow)
     // Candidate selection and the clock can reenter the transport or start a seek.
     if (!this.#canReserveStartup(marker)) return
@@ -270,9 +265,6 @@ export class MeasurementController implements MeasurementPort {
     this.#startupState = Object.freeze({
       state: 'running',
       reason: 'player-media-request',
-      deadlineAt,
-      candidates: options.candidates.length,
-      selectedHost: null,
     })
     let release!: () => void
     const pending = new Promise<void>((resolve) => {
@@ -292,8 +284,6 @@ export class MeasurementController implements MeasurementPort {
           this.#startupState = Object.freeze({
             state: 'skipped',
             reason: 'preflight-error',
-            candidates: options.candidates.length,
-            selectedHost: null,
           })
       })
       .finally(() => {
@@ -303,9 +293,12 @@ export class MeasurementController implements MeasurementPort {
     void this.meta
       .withLock(() => {
         if (marker !== this.#marker) return
-        const currentCursor = this.meta.get().catalogCursor
+        const currentCursor = this.meta.get('for-update').catalogCursor
         if (marker !== this.#marker) return
-        this.meta.update({ catalogCursor: nextCursor(currentCursor) })
+        this.meta.update(
+          { catalogCursor: nextCursor(currentCursor) },
+          () => marker === this.#marker,
+        )
       })
       .catch(() => undefined)
   }
@@ -357,8 +350,6 @@ export class MeasurementController implements MeasurementPort {
     this.#startupState = Object.freeze({
       state: 'skipped',
       reason: reason.slice(0, 48),
-      candidates: 0,
-      selectedHost: null,
     })
   }
 
@@ -458,14 +449,11 @@ export class MeasurementController implements MeasurementPort {
         state: 'complete',
         result: decision ? 'unverified' : 'none',
         reason: 'network-changed',
-        candidates: options.candidates.length,
-        selectedHost: decision?.host ?? null,
       })
       return
     }
     if (releaseReason === 'clock-invalid') {
       this.#startupState = Object.freeze({
-        ...this.#startupState,
         state: 'cancelled',
         reason: releaseReason,
       })
@@ -552,21 +540,7 @@ export class MeasurementController implements MeasurementPort {
           : valid.length
             ? 'measured'
             : 'inconclusive',
-      candidates: options.candidates.length,
-      selectedHost: decision?.host ?? null,
       elapsedMs: Math.max(0, (readMonotonic(this.monotonicNow) ?? startedTick) - startedTick),
-      results: Object.freeze(
-        results.slice(0, 3).map((result) =>
-          Object.freeze({
-            host: result.candidate.host,
-            type: result.candidate.type,
-            valid: result.valid,
-            safeMbps: result.safeMbps,
-            status: result.status,
-            reason: result.reason,
-          }),
-        ),
-      ),
     })
     for (const result of valid)
       if (result.candidate.cachedSafeMbps === null) {
@@ -752,6 +726,10 @@ export class MeasurementController implements MeasurementPort {
       return
     }
     if (this.#failedAt !== null && this.now() - this.#failedAt < COOLDOWN_MS) return
+    if (this.settings?.get().fixedHost) {
+      this.#snapshot = Object.freeze({ state: 'waiting', reason: 'fixed-host', host: null })
+      return
+    }
     void this.#tryStart(status, slow)
   }
 
@@ -789,7 +767,7 @@ export class MeasurementController implements MeasurementPort {
         const current = this.#lastStatus
         if (!owns() || !current || current.representation !== status.representation) return
         const at = this.now()
-        const previous = this.meta.get()
+        const previous = this.meta.get('for-update')
         if (at - previous.lastChallengeAt < COOLDOWN_MS) return 'cross-tab-cooldown' as const
         const cursor = previous.catalogCursor
         const first = this.#reserveChallenge(
@@ -807,7 +785,7 @@ export class MeasurementController implements MeasurementPort {
           (this.routes.isCatalogOnly() && first.decision.routeType !== 'catalog-generated')
         )
           return
-        this.meta.update({ lastChallengeAt: at, catalogCursor: nextCursor(cursor) })
+        this.meta.update({ lastChallengeAt: at, catalogCursor: nextCursor(cursor) }, owns)
         return { first, previous, at, cursor }
       })
       if (!owns() || !plan) return
@@ -831,15 +809,15 @@ export class MeasurementController implements MeasurementPort {
           !this.meta.coordinationCurrent?.(generation)
         )
           return
-        const current = this.meta.get()
+        const current = this.meta.get('for-update')
         if (
           current.lastChallengeAt !== at ||
           current.catalogCursor !== nextCursor(cursor) ||
           !owns()
         )
           return
-        this.meta.update(previous)
-        first.releaseUnsent()
+        this.meta.update(previous, owns)
+        if (owns()) first.releaseUnsent()
       })
     } catch {
       // Stopping the probe does not detach the storage work. A reset does.

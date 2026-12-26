@@ -81,15 +81,20 @@ for (const mode of ['native-enabled', 'catalog-only'])
           f.clock.now,
         ),
       )
+      const settled = t.mock.method(f.routes, 'noteStartupProbeResult')
       await controller.prepareStartup(resource)
       const startup = controller.snapshot().startup!
       assert.equal(startup.result, 'adequate')
-      assert.equal(startup.selectedHost, available.host)
-      assert.equal(startup.results?.find((row) => row.host === catalog.host)?.status, status)
+      assert.deepEqual(controller.startupFallbackHosts(), [available.host])
+      assert.equal(
+        settled.mock.calls.find((call) => call.arguments[0].host === catalog.host)?.arguments[1],
+        status,
+      )
       assert.deepEqual(f.evidence.get(catalog.host, 'video'), prior)
       assert.deepEqual(f.restrictions.list(), [])
 
       const first = start(f, resource, 1)
+      assert.equal(first.applied.decision.reason, 'startup-preflight')
       assert.equal(first.request.targetHost, available.host)
       await finish(f, first, true)
       const next = start(f, resource, 2)

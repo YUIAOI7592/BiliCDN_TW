@@ -6,6 +6,7 @@ import { fixture, media, dash } from './routing-fixture.ts'
 import { testScope } from '../../support/scope.ts'
 import { MeasurementController } from '../../../src-v2/application/measurement/measurement-controller.ts'
 import { MeasurementMetaStore } from '../../../src-v2/state/measurement-meta-store.ts'
+import { TRUSTED_CATALOG } from '../../../src-v2/domain/catalog.ts'
 
 test('V226 S11: a valid original below headroom cannot win through ninety-percent preference', async (t) => {
   const scope = testScope(t),
@@ -55,7 +56,9 @@ test('V226 S11: a valid original below headroom cannot win through ninety-percen
   )
   await controller.prepareStartup(url)
   assert.equal(probes, 3)
-  assert.equal(controller.snapshot().startup?.selectedHost, other.host)
+  const applied = f.routes.apply(url)
+  assert.equal(applied.decision.reason, 'startup-preflight')
+  assert.equal(new URL(applied.url!).host, other.host)
   assert.equal(controller.snapshot().startup?.result, 'adequate')
 })
 
@@ -137,14 +140,18 @@ test('V226 R01: audio dispatch does not start the cold-video rescue clock', (t) 
           f.clock.now,
         ),
       )
+      const settled = t.mock.method(f.routes, 'noteStartupProbeResult')
       await controller.prepareStartup(url)
       const expected = successful.host
-      assert.equal(controller.snapshot().startup?.selectedHost, expected)
-      assert.equal(f.routes.apply(url).decision.host, expected)
+      const applied = f.routes.apply(url)
+      assert.equal(applied.decision.host, expected)
+      assert.equal(new URL(applied.url!).host, expected)
+      assert.deepEqual(controller.startupFallbackHosts(), [expected])
       assert.equal(
-        controller.snapshot().startup?.results?.find((r) => r.host === original.host)?.valid,
-        false,
+        settled.mock.calls.find((call) => call.arguments[0].host === original.host)?.arguments[1],
+        0,
       )
+      assert.equal(f.evidence.get(original.host, 'video'), null)
       assert.equal(f.clock.pendingCount, 0)
     },
   )
@@ -377,7 +384,7 @@ test('V226 L02 concurrent requests share selection ownership and a genuine later
   assert.equal(f.session.get().representation, return2.request.representation)
 })
 
-test('V2222 route snapshots project selection and ranking without changing route ownership', async (t) => {
+test('V2222 route snapshots project selection and restrictions without changing route ownership', async (t) => {
   const scope = testScope(t)
   const f = fixture(scope)
   let events = 0
@@ -399,6 +406,8 @@ test('V2222 route snapshots project selection and ranking without changing route
   assert.equal(initial.currentCapacity, null)
   assert.equal(initial.attribution, 'awaiting-matched-video')
 
+  const blocked = TRUSTED_CATALOG[0]
+  await f.settings.update({ catalogOverrides: { [blocked]: false } })
   const body = dash(media('snapshot', 'video.m4s'))
   assert.equal(f.adapter.transform(body).accepted, true)
   const url = body.data.dash.video[0]!.base_url
@@ -406,36 +415,24 @@ test('V2222 route snapshots project selection and ranking without changing route
     second = start(f, url, 2)
   const decision = first.applied.decision
   assert.ok(decision.ranking.length > 12)
-  const ranking = decision.ranking.slice(0, 12).map((row) => ({
-    host: row.candidate.host,
-    type: row.candidate.type,
-    state: row.state,
-    eligible: row.eligible,
-    reasons: row.reasons,
-    safeMbps: row.safeThroughputMbps,
-    ratio: row.demandRatio,
-    ttfbMs: row.medianTtfbMs,
-  }))
+  assert.equal(decision.ranking.at(-1)?.candidate.host, blocked)
+  const ranking = structuredClone(decision.ranking)
+  assert.equal(f.routes.latestRequested('video')?.selectionRevision, 1)
   const pending = read()
-  assert.deepEqual(pending.selection, {
-    phase: 'pending',
-    sampleCount: 0,
-    nextAction: 'await-video-success',
-    revision: 1,
-  })
-  assert.equal(Object.isFrozen(pending.selection), false)
+  assert.deepEqual(pending.selection, { phase: 'pending', sampleCount: 0 })
+  assert.equal(Object.isFrozen(pending.selection), true)
   assert.equal(pending.currentCapacity, null)
   assert.deepEqual(pending.activePlan, {
     id: decision.id,
     action: decision.action,
-    reason: decision.reason,
     routeType: decision.routeType,
     host: decision.host,
-    ranking,
+    restrictedCandidates: [{ host: blocked, reasons: ['catalog-disabled'] }],
   })
   assert.equal(Object.isFrozen(pending.activePlan), true)
-  assert.equal(Object.isFrozen(pending.activePlan?.ranking), true)
-  assert.equal(pending.activePlan?.ranking.every(Object.isFrozen), true)
+  assert.equal(Object.isFrozen(pending.activePlan?.restrictedCandidates), true)
+  assert.equal(pending.activePlan?.restrictedCandidates.every(Object.isFrozen), true)
+  assert.deepEqual(decision.ranking, ranking)
 
   await finish(f, first)
   const tentative = read()
@@ -443,15 +440,15 @@ test('V2222 route snapshots project selection and ranking without changing route
   assert.equal(tentative.attribution, 'awaiting-second-video-transfer')
   await finish(f, second)
   const confirmed = read()
-  assert.deepEqual(confirmed.selection, {
-    phase: 'confirmed',
-    sampleCount: 2,
-    nextAction: 'observe-playback',
-    revision: 1,
-  })
+  assert.deepEqual(confirmed.selection, { phase: 'confirmed', sampleCount: 2 })
+  assert.equal(f.routes.latestRequested('video')?.selectionRevision, 1)
   assert.equal(confirmed.attribution, 'confirmed')
   assert.equal(confirmed.currentCapacity?.host, decision.host)
-  assert.deepEqual(confirmed.activePlan?.ranking, ranking)
+  assert.deepEqual(confirmed.activePlan, pending.activePlan)
+  assert.deepEqual(decision.ranking, ranking)
+  assert.equal('affinity' in confirmed, false)
+  for (const field of ['freshSpeedCount', 'newestSpeedAt', 'safePayloadMbps', 'predictionReason'])
+    assert.equal(field in confirmed.currentCapacity!, false)
 })
 
 test('V226 L02: A returning before pending B confirms still needs two fresh successes', async (t) => {

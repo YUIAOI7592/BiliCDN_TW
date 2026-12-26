@@ -282,10 +282,11 @@ test('V244 shared: a switch during startup selects from the new pool without lat
   measurement.networkChanged()
   await loading
   assert.ok(signals.every((s) => s.aborted))
-  assert.equal(
-    measurement.snapshot().startup?.selectedHost,
-    f.routes.startupOptions(f.url)!.candidates[0]!.host,
-  )
+  const current = f.routes.startupOptions(f.url)!.candidates[0]!
+  const selected = f.routes.apply(f.url)
+  assert.equal(selected.decision.reason, 'startup-inconclusive')
+  assert.equal(selected.decision.host, current.host)
+  assert.equal(selected.url, current.url)
   pending.resolve({
     bytes: 100000,
     elapsedMs: 1,

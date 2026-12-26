@@ -119,7 +119,7 @@ for (const source of ['startup', 'health'] as const) {
   })
 }
 
-test('V225 current capacity survives a selected host outside the twelve ranking rows', async (t) => {
+test('V225 current capacity survives a selected host beyond the first twelve decision candidates', async (t) => {
   const scope = testScope(t),
     f = fixture(scope)
   await f.settings.update({
@@ -175,11 +175,9 @@ test('V225 current capacity survives a selected host outside the twelve ranking 
   await f.routes.observe(completion(f, applied, 1))
   await f.routes.observe(completion(f, applied, 2))
   const snapshot = f.routes.snapshot()
-  assert.equal(snapshot.activePlan!.ranking.length, 12)
-  assert.equal(
-    snapshot.activePlan!.ranking.some((row) => row.host === decision.host),
-    false,
-  )
+  assert.ok(decision.ranking.findIndex((row) => row.candidate.host === decision.host) >= 12)
+  assert.equal(snapshot.activePlan!.host, decision.host)
+  assert.deepEqual(snapshot.activePlan!.restrictedCandidates, [])
   assert.equal(snapshot.currentCapacity?.host, decision.host)
   assert.equal(snapshot.currentCapacity?.safeMbps, 10.48576)
   await f.settings.update({ considerNativeSources: false })

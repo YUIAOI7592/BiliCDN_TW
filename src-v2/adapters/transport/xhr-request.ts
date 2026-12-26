@@ -44,7 +44,7 @@ export interface XhrMeta {
   needsNativeOpen: boolean
 }
 
-export interface XhrRequestState {
+interface XhrRequestState {
   waiting(xhr: XMLHttpRequest, meta: XhrMeta): boolean
   finishLocal(xhr: XMLHttpRequest, meta: XhrMeta, type: 'error' | 'abort'): void
   rejectLocal(xhr: XMLHttpRequest, meta: XhrMeta): void

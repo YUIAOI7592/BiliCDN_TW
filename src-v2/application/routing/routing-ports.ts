@@ -17,7 +17,7 @@ export interface RoutingVaultReader extends Pick<
   | 'resolve'
   | 'rootUrl'
 > {}
-export interface RoutingEvidenceReader extends Pick<RouteEvidencePort, 'get'> {}
+interface RoutingEvidenceReader extends Pick<RouteEvidencePort, 'get'> {}
 export interface RoutingRestrictionsReader extends RouteRestrictionsPort {}
 export interface RoutingPolicyReader {
   readonly vault: RoutingVaultReader

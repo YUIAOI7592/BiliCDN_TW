@@ -4,7 +4,7 @@ export const MAX_EXACT_SOURCES = 4
 export const TRUSTED_SOURCE_SCAN = 16
 export const PROVISIONAL_SOURCE_SCAN = 4
 
-export interface AdmittedSource {
+interface AdmittedSource {
   readonly url: string
   readonly host: string
   readonly rawIndex: number

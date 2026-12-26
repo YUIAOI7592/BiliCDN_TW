@@ -1,13 +1,13 @@
 import { TRUSTED_CATALOG, isCatalogHost } from './catalog.ts'
 /** Plans opaque input indexes; signed URLs never enter this policy module. */
-export interface OutputCandidate {
+interface OutputCandidate {
   readonly index: number
   readonly host: string
   readonly allowed: boolean
   readonly meetsHeadroom?: boolean
 }
 
-export type CatalogFamily = 'ali' | 'cos' | 'hw' | 'bos' | 'tx' | 'hk-eq-01'
+type CatalogFamily = 'ali' | 'cos' | 'hw' | 'bos' | 'tx' | 'hk-eq-01'
 
 // Naming/provider families are a conservative preference, not proof of separate data centers.
 const CATALOG_FAMILIES: Readonly<Record<string, CatalogFamily>> = Object.freeze({

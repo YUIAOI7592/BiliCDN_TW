@@ -28,11 +28,11 @@ export interface ControlSessionReader {
   get(): SessionSnapshot
 }
 
-export interface ControlRestrictionReader {
+interface ControlRestrictionReader {
   list(): readonly RestrictionRecord[]
 }
 
-export interface ControlRouteReader {
+interface ControlRouteReader {
   subscribe?(listener: () => void): () => void
   snapshot(): RouteSnapshot
 }
@@ -42,15 +42,15 @@ export interface ControlMonitorReader {
   snapshot(): MonitorSnapshot
 }
 
-export interface ControlRecoveryReader {
+interface ControlRecoveryReader {
   snapshot(): RecoverySnapshot
 }
 
-export interface ControlMeasurementReader {
+interface ControlMeasurementReader {
   snapshot(): MeasurementSnapshot
 }
 
-export interface ControlTransportReader {
+interface ControlTransportReader {
   snapshot(): TransportSnapshot
 }
 
@@ -66,7 +66,7 @@ export interface ControlModelSources {
   readonly transport: ControlTransportReader
 }
 
-export type ControlModelChange = 'settings' | 'monitor' | 'routes'
+type ControlModelChange = 'settings' | 'monitor' | 'routes'
 export interface ControlReadModelPort {
   snapshot(): ControlCenterSnapshot
   subscribe(listener: (source: ControlModelChange) => void): () => void

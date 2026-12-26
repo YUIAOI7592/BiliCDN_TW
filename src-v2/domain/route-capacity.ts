@@ -20,7 +20,7 @@ export function capacityGrade(ratio: number | null) {
   return 'critical'
 }
 
-export interface CapacityFacts {
+interface CapacityFacts {
   readonly capacityConfidence: CapacityConfidence
   readonly safeThroughputMbps: number | null
   readonly demandRatio: number | null

@@ -158,7 +158,7 @@ export function inspectModule(source: SourceFile, root: string): ModuleInspectio
         violations.push(`${file}: only RouteCoordinator may change affinity`)
       if (
         layer === 'application' &&
-        method === 'reload' &&
+        (method === 'reload' || method === 'prepareReload') &&
         path !== 'application/playback/recovery-controller.ts'
       )
         violations.push(`${file}: only RecoveryController may reload the player`)

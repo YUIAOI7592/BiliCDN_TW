@@ -1,6 +1,6 @@
 import { predictCompletionMs } from './route-completion.ts'
 import { EARLY_RETRY_HEADROOM } from './route-capacity.ts'
-export interface EarlyRetryCapacity {
+interface EarlyRetryCapacity {
   readonly safePayloadMbps?: number | null
   readonly host: string
   readonly safeMbps: number

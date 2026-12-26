@@ -19,7 +19,7 @@ export const TRUSTED_CATALOG = Object.freeze([
   ...HK_CATALOG_HOSTS,
 ] as const)
 
-export type CatalogHost = (typeof TRUSTED_CATALOG)[number]
+type CatalogHost = (typeof TRUSTED_CATALOG)[number]
 const TRUSTED_CATALOG_SET: ReadonlySet<string> = new Set(TRUSTED_CATALOG)
 
 export const DEFAULT_UNAVAILABLE_HOSTS: ReadonlySet<string> = new Set<string>()

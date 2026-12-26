@@ -46,7 +46,6 @@ interface StoredRoute {
   readonly handle: SignedRouteHandle
   readonly host: string
   readonly url: string
-  readonly order: number
   readonly activelyExplorable: boolean
   readonly selectable: boolean
 }
@@ -176,9 +175,7 @@ export class SignedRouteVault implements SignedRouteVaultPort {
     const routes: StoredRoute[] = replaced
       ? []
       : refresh
-        ? admitted.map((url, order) =>
-            Object.freeze({ ...prior.routes.find((route) => route.url === url)!, order }),
-          )
+        ? admitted.map((url) => prior.routes.find((route) => route.url === url)!)
         : [...(prior?.routes ?? [])]
     for (const source of admittedSources) {
       if (this.#urlChars + source.url.length > MAX_URL_CHARS) continue
@@ -193,7 +190,6 @@ export class SignedRouteVault implements SignedRouteVaultPort {
           handle,
           host: source.host,
           url: source.url,
-          order: routes.length,
           activelyExplorable: source.activelyExplorable,
           selectable: source.selectable,
         }),
@@ -300,9 +296,10 @@ export class SignedRouteVault implements SignedRouteVaultPort {
     if (!this.isCurrentIdentity(identity) || this.#byUrl.get(url)?.size !== 1) return null
     if (!this.mpdRevision(identity) && this.source(identity.representation) !== 'trusted-api')
       return null
-    const route = this.#groups.get(identity.representation)?.routes.find((row) => row.url === url)
+    const routes = this.#groups.get(identity.representation)?.routes
+    const route = routes?.find((row) => row.url === url)
     return route?.selectable
-      ? Object.freeze({ handle: route.handle, role: route.order === 0 ? 'primary' : 'backup' })
+      ? Object.freeze({ handle: route.handle, role: route === routes?.[0] ? 'primary' : 'backup' })
       : null
   }
 

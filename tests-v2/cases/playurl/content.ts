@@ -348,6 +348,7 @@ for (const changed of [false, true])
     assert.ok(f.measurement instanceof MeasurementController)
     const first = payload()
     ingest(f, first, '123')
+    const choice = t.mock.method(f.routes, 'commitStartupChoice')
     const pending = f.measurement.prepareStartup(first.data.dash.video[0]!.base_url)
     assert.ok(signals.length > 0, 'real route options launched the deferred probes')
     ingest(f, payload(true), changed ? '456' : '123')
@@ -372,11 +373,13 @@ for (const changed of [false, true])
         'late results cannot publish a measurement state',
       )
     else assert.equal(f.measurement.snapshot().startup?.state, 'complete')
-    const selected = f.measurement.snapshot().startup?.selectedHost
-    if (changed) assert.equal(selected, null)
-    else
+    assert.equal(choice.mock.callCount(), changed ? 0 : 1)
+    if (!changed) {
+      const selected = choice.mock.calls[0]!.result?.host
       assert.ok(
         selected && TRUSTED_CATALOG.includes(selected as (typeof TRUSTED_CATALOG)[number]),
         'current probe publishes a legal selected host',
       )
+      assert.equal(f.routes.apply(first.data.dash.video[0]!.base_url).decision.host, selected)
+    }
   })

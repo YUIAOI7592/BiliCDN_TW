@@ -7,6 +7,7 @@ import {
   type ProgressObservation,
 } from '../../domain/playback-progress.ts'
 import { type VideoSnapshot, type PlayerControlSnapshot } from './player-contracts.ts'
+import { isDeadVideoCore, stallReloadDelay } from './recovery-timing.ts'
 import { type SchedulerPort } from '../scheduler-contracts.ts'
 import { type EarlyRetryPort } from '../routing/early-retry-contracts.ts'
 import { controlPlaybackDemand, type PlaybackDemand } from '../../domain/playback-demand.ts'
@@ -574,7 +575,7 @@ export class PlayerMonitor implements MonitorPort {
             action: this.#stall.action,
             startedAt: this.#stall.startedAt,
             fallbackAt: this.#stall.startedAt + (this.#stall.longSeek ? 15_000 : 6000),
-            reloadAt: this.#stall.startedAt + (this.#stall.longSeek ? 30_000 : 12_000),
+            reloadAt: this.#stall.startedAt + stallReloadDelay(this.#stall.longSeek),
             fallbackAvailable: this.#stall.fallback === 'available',
           })
         : null,
@@ -635,12 +636,7 @@ export class PlayerMonitor implements MonitorPort {
       this.recovery.isRecovering() &&
       ['route-failure', 'watchdog'].includes(this.recovery.snapshot().source ?? '')
     if (routeIntent) stall.fallback = 'submitted'
-    const deadCore =
-      video.readyState === 0 &&
-      video.width === 0 &&
-      video.height === 0 &&
-      video.coreInitialized === false &&
-      video.manifestHasVideo
+    const deadCore = isDeadVideoCore(video)
     const joinRouteIntent = routeIntent && !video.seeking && !deadCore
     if (this.recovery.snapshot().reloadCount > stall.reloadCount && stall.action !== 'armed')
       stall.action = 'spent'
@@ -716,7 +712,7 @@ export class PlayerMonitor implements MonitorPort {
       id: stall.id,
       startedAt: stall.startedAt,
       targetSec: stall.targetSec,
-      reloadAfterMs: stall.longSeek ? 30_000 : 12_000,
+      reloadAfterMs: stallReloadDelay(stall.longSeek),
       valid,
     })
     if (

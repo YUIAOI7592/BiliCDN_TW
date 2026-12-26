@@ -1,5 +1,6 @@
 import { restorePositionReachable, restoreProgressMatches } from '../../domain/restore-policy.ts'
 import { type VideoSnapshot, type PlayerControlSnapshot } from './player-contracts.ts'
+import { isDeadVideoCore } from './recovery-timing.ts'
 import {
   comparePlaybackControls,
   playbackTimeAdvanced,
@@ -38,6 +39,7 @@ interface ResumeToken {
   readonly savedRate: number
   readonly baselinePositionSec: number
   readonly baselineFrames: number | null
+  reloadAt: number | undefined
   reload: ReloadState
   restorePosition: boolean
   controls: PlayerControlSnapshot
@@ -46,6 +48,18 @@ interface ResumeToken {
   firstProgressAt: number | null
   readonly initiallyPaused: boolean
   restore: RestorePlan | null
+}
+
+function reloadDeadline(token: ResumeToken, snapshot: VideoSnapshot): number {
+  if (token.stall) return token.stall.startedAt + (token.stall.reloadAfterMs ?? 30_000)
+  const startupStalled =
+    token.source === 'startup-failure' &&
+    snapshot.playableBufferSec < 1 &&
+    snapshot.currentTime <= token.baselinePositionSec + 0.05 &&
+    (snapshot.frames === null ||
+      token.baselineFrames === null ||
+      snapshot.frames <= token.baselineFrames)
+  return token.startedAt + (isDeadVideoCore(snapshot) || startupStalled ? 4000 : 30_000)
 }
 
 function restored(
@@ -219,9 +233,7 @@ export class RecoveryController implements RecoveryPort {
           ? token.firstProgressAt + 15_000
           : token.reload.phase === 'submitted'
             ? token.reload.at + 15_000
-            : token.stall
-              ? token.stall.startedAt + (token.stall.reloadAfterMs ?? 30_000)
-              : token.startedAt + (token.source === 'startup-failure' ? 4000 : 30_000)
+            : token.reloadAt
         : undefined,
       nextAction: token
         ? token.restore?.step.phase === 'play'
@@ -316,14 +328,12 @@ export class RecoveryController implements RecoveryPort {
       token &&
       !token.stall &&
       ['route-failure', 'watchdog'].includes(token.source) &&
-      snapshot.readyState === 0 &&
-      snapshot.width === 0 &&
-      snapshot.height === 0 &&
-      snapshot.coreInitialized === false &&
-      snapshot.manifestHasVideo &&
+      isDeadVideoCore(snapshot) &&
       this.#owns(token, this.player.controls())
-    )
+    ) {
+      this.#sampleReloadDeadline(token, snapshot)
       return
+    }
     if (
       token &&
       !token.stall &&
@@ -335,6 +345,7 @@ export class RecoveryController implements RecoveryPort {
     ) {
       const previousValid = token.valid
       token.stall = intent
+      this.#sampleReloadDeadline(token, snapshot)
       token.valid = () => previousValid() && intent.valid()
       return
     }
@@ -604,26 +615,7 @@ export class RecoveryController implements RecoveryPort {
       if (now - token.firstProgressAt >= 15_000) this.#finish('failed', 'progress-not-sustained')
       return
     }
-    const dead =
-      snapshot.readyState === 0 &&
-      snapshot.width === 0 &&
-      snapshot.height === 0 &&
-      snapshot.manifestHasVideo &&
-      snapshot.coreInitialized === false
-    const startupStalled =
-      token.source === 'startup-failure' &&
-      snapshot.playableBufferSec < 1 &&
-      snapshot.currentTime <= token.baselinePositionSec + 0.05 &&
-      (snapshot.frames === null ||
-        token.baselineFrames === null ||
-        snapshot.frames <= token.baselineFrames)
-    if (
-      token.reload.phase !== 'submitted' &&
-      (token.stall
-        ? now - token.stall.startedAt >= (token.stall.reloadAfterMs ?? 30_000)
-        : ((dead || startupStalled) && now - token.startedAt >= 4000) ||
-          now - token.startedAt >= 30_000)
-    )
+    if (token.reload.phase !== 'submitted' && now >= this.#sampleReloadDeadline(token, snapshot))
       this.#reload(token)
     if (token.reload.phase === 'submitted' && now - token.reload.at >= 15_000) {
       this.#breakerUntil = now + 90_000
@@ -702,6 +694,7 @@ export class RecoveryController implements RecoveryPort {
       savedRate: rate > 0 ? rate : this.#lastHealthyRate || 1,
       baselinePositionSec: snapshot.currentTime,
       baselineFrames: snapshot.frames,
+      reloadAt: undefined,
       reload: { phase: 'waiting', revision: null },
       controls,
       valid,
@@ -711,11 +704,19 @@ export class RecoveryController implements RecoveryPort {
       restorePosition: true,
       restore: null,
     }
+    this.#sampleReloadDeadline(this.#token, snapshot)
     this.#state = Object.freeze({
       state: 'play-intent',
       source,
       reloadCount: this.#reloadCount,
     })
+  }
+
+  #sampleReloadDeadline(token: ResumeToken, snapshot: VideoSnapshot): number {
+    const due = reloadDeadline(token, snapshot)
+    // A missing video cannot support an estimate. Existing action limits still apply.
+    token.reloadAt = snapshot.available ? due : undefined
+    return due
   }
 
   #reload(token: ResumeToken): void {
@@ -900,10 +901,13 @@ export class RecoveryController implements RecoveryPort {
     } finally {
       this.#suppress = false
     }
-    const ownsPlayPhase = (): boolean =>
-      this.#lifecycleSerial === lifecycle &&
-      this.#token === token &&
-      token.restore?.step.phase === 'play'
+    // Native readback may start progress observation while SDK play is pending.
+    // Its settlement cannot supersede progress already accepted by this action.
+    const awaitingProgress = (): boolean =>
+      this.#lifecycleSerial === lifecycle && this.#token === token && token.firstProgressAt === null
+    const ownsPlayPhase = (): boolean => awaitingProgress() && token.restore?.step.phase === 'play'
+    const canSettle = (): boolean =>
+      awaitingProgress() && this.#owns(token, this.player.controls()) && awaitingProgress()
     const playCurrent = (): boolean =>
       ownsPlayPhase() && this.#restoreReady(token) && ownsPlayPhase()
     const complete = (): void => {
@@ -961,21 +965,10 @@ export class RecoveryController implements RecoveryPort {
       // Observe the result even if SDK play synchronously ended this recovery.
       void Promise.resolve(playResult).then(
         () => {
-          if (
-            this.#lifecycleSerial === lifecycle &&
-            this.#token === token &&
-            this.#owns(token, this.player.controls())
-          )
-            complete()
+          if (canSettle()) complete()
         },
         () => {
-          if (
-            this.#lifecycleSerial === lifecycle &&
-            this.#token === token &&
-            this.#owns(token, this.player.controls()) &&
-            this.#token === token
-          )
-            this.#finish('recovered-paused', 'play-rejected')
+          if (canSettle()) this.#finish('recovered-paused', 'play-rejected')
         },
       )
       if (!playCurrent()) return

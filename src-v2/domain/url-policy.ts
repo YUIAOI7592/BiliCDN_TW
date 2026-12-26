@@ -11,7 +11,7 @@ const PCDN_HOSTS: ReadonlySet<string> = new Set(['upos-sz-mirror14b.bilivideo.co
 
 export type DeliveryKind = 'normal' | 'pcdn' | 'suspected-pcdn' | 'live' | 'resource' | 'unknown'
 
-export interface ParsedMediaUrl {
+interface ParsedMediaUrl {
   readonly url: URL
   readonly host: string
   readonly kind: DeliveryKind

@@ -5,7 +5,7 @@ import { SignedRouteVault } from '../../../src-v2/state/signed-route-vault.ts'
 import { generationId, epochId } from '../../../src-v2/domain/model.ts'
 import { TRUSTED_CATALOG } from '../../../src-v2/domain/catalog.ts'
 import { PlayurlAdapter } from '../../../src-v2/adapters/playurl/playurl.ts'
-import { fixture } from '../routing/routing-fixture.ts'
+import { fixture, progressive } from '../routing/routing-fixture.ts'
 import { testScope } from '../../support/scope.ts'
 import { type RegisterRepresentationInput } from '../../../src-v2/state/vault-contracts.ts'
 
@@ -114,6 +114,218 @@ const payload = (sources: readonly string[]) => ({
       audio: [],
     },
   },
+})
+
+for (const dynamic of [false, true])
+  test(`V247 DASH: a single read keeps the key and metadata coherent dynamic=${dynamic}`, async (t) => {
+    const f = fixture(testScope(t))
+    await f.settings.update({ considerNativeSources: true })
+    const primary = url(hosts[0]!)
+    const body = payload([primary])
+    let codecs = 0,
+      heights = 0,
+      conversions = 0
+    Object.defineProperties(body.data.dash.video[0]!, {
+      codecs: { get: () => (++codecs === 1 || !dynamic ? 'avc1.640028' : 'hvc1') },
+      height: { get: () => (++heights === 1 || !dynamic ? 1080 : 720) },
+      bandwidth: {
+        value: { valueOf: () => (++conversions === 1 || !dynamic ? 4_000_000 : Infinity) },
+      },
+    })
+    assert.equal(f.adapter.transform(body, 'page-hint').accepted, true)
+    const identity = f.vault.match(primary).context!
+    const group = f.vault.groupSummary(identity.representation)!
+    assert.deepEqual([group.codec, group.height, group.bandwidth], ['avc', 1080, 4_000_000])
+    assert.deepEqual([codecs, heights, conversions], [1, 1, 1])
+    assert.equal(
+      f.vault.registeredRepresentation('video', '80:avc:1080', 'avc', 1080),
+      identity.representation,
+    )
+    assert.equal(f.adapter.transform(payload([primary]), 'page-hint').accepted, true)
+    assert.equal(f.vault.match(primary).status, 'matched')
+    assert.equal(f.vault.match(primary).context?.representation, identity.representation)
+  })
+
+test('V247 parser: container getters keep their first inventory through preflight', (t) => {
+  const f = fixture(testScope(t))
+  const video = payload([url(hosts[0]!)]).data.dash.video
+  const audio = payload([url(hosts[1]!).replace('/video.', '/audio.')]).data.dash.video
+  let dataReads = 0,
+    dashReads = 0,
+    variantReads = 0
+  const dash = {
+    video,
+    get dolby() {
+      return ++variantReads === 1 ? { audio } : null
+    },
+  }
+  const data = {
+    get dash() {
+      return ++dashReads === 1 ? dash : {}
+    },
+  }
+  const body = {
+    get data() {
+      return ++dataReads === 1 ? data : {}
+    },
+  }
+  const result = f.adapter.transform(body)
+  assert.equal(result.accepted, true)
+  assert.deepEqual([result.videoCount, result.audioCount], [1, 1])
+  assert.deepEqual([dataReads, dashReads, variantReads], [1, 1, 1])
+  assert.equal(f.vault.contextForUrl(video[0]!.base_url)?.kind, 'video')
+  assert.equal(f.vault.contextForUrl(audio[0]!.base_url)?.kind, 'audio')
+})
+
+for (const alias of ['backup_url', 'backupUrl'])
+  test(`V247 durl: format, output and ${alias} use only the first validated values`, async (t) => {
+    const f = fixture(testScope(t))
+    await f.settings.update({ considerNativeSources: true })
+    const primary = url(hosts[0]!).replace('.m4s', '.mp4'),
+      backup = primary.replace(hosts[0]!, hosts[1]!),
+      changed = primary.replace('.mp4', '.flv')
+    const body = progressive(primary)
+    let reads = 0,
+      backupReads = 0
+    const writes: string[] = []
+    Object.defineProperties(body.data.durl[0]!, {
+      url: {
+        get: () => (++reads < 4 ? primary : changed),
+        set: (value: string) => writes.push(value),
+      },
+      [alias]: {
+        get: () => (++backupReads === 1 ? [backup] : [changed]),
+        set: () => undefined,
+      },
+    })
+    const result = f.adapter.transform(body, 'page-hint')
+    assert.equal(result.accepted, true)
+    assert.deepEqual(result.formats, ['mp4'])
+    assert.deepEqual(writes, [primary])
+    assert.deepEqual([reads, backupReads], [1, 1])
+    const identity = f.vault.match(primary).context!
+    assert.equal(f.vault.groupSummary(identity.representation)?.codec, 'mp4')
+    assert.deepEqual(f.vault.sourceURLs(identity.representation), [primary, backup])
+    assert.equal(f.vault.match(changed).context, null)
+  })
+
+test('V247 durl: multiple segments share one declared format and quality conversion', (t) => {
+  const f = fixture(testScope(t))
+  const body = progressive(url(hosts[0]!).replace('.m4s', '.mp4'))
+  body.data.durl.push({
+    ...body.data.durl[0]!,
+    url: body.data.durl[0]!.url.replace('/video.mp4', '/next.mp4'),
+  })
+  let formats = 0,
+    conversions = 0
+  Object.defineProperties(body.data, {
+    format: { get: () => (++formats === 1 ? 'mp4' : 'unsupported') },
+    quality: { value: { valueOf: () => (++conversions === 1 ? 80 : Infinity) } },
+  })
+  const result = f.adapter.transform(body)
+  assert.equal(result.accepted, true)
+  assert.equal(result.segmentCount, 2)
+  assert.deepEqual([formats, conversions], [1, 1])
+  for (const [index, item] of body.data.durl.entries())
+    assert.equal(
+      f.vault.registeredRepresentation('video', `root.data.durl:80:mp4:0:${index}`, 'mp4', 0),
+      f.vault.contextForUrl(item.url)!.representation,
+    )
+})
+
+for (const change of ['epoch', 'generation'] as const)
+  test(`V247 parser: changing ${change} during a member read cancels stale page ingestion`, (t) => {
+    const f = fixture(testScope(t))
+    const original = url(hosts[0]!, 'old'),
+      stale = url(hosts[1]!, 'stale'),
+      fresh = url(hosts[2]!, 'fresh')
+    assert.ok(
+      f.adapter.transform(payload([original]), 'trusted-api', undefined, { contentId: '1' })
+        .accepted,
+    )
+    const prior = f.vault.match(original).context!
+    const handle = f.vault.candidates(prior.representation, new Set()).root!.handle!
+    const outer = payload([stale])
+    let reads = 0
+    Object.defineProperty(outer.data.dash.video[0]!, 'height', {
+      get() {
+        if (++reads === 1) {
+          if (change === 'generation') {
+            const current = f.session.beginGeneration(false)
+            f.vault.reset(current.generation, current.epoch)
+            f.routes.resetEpoch()
+          }
+          f.adapter.transform(payload([fresh]), 'trusted-api', undefined, { contentId: '2' })
+        }
+        return 720
+      },
+    })
+    assert.equal(f.adapter.transform(outer, 'page-hint').reason, 'inactive')
+    assert.equal(reads, 1)
+    assert.equal(outer.data.dash.video[0]!.base_url, stale)
+    assert.equal(f.vault.resolve(handle, prior), null)
+    assert.equal(f.vault.match(stale).status, 'weak')
+    assert.equal(f.vault.match(fresh).status, 'matched')
+  })
+
+for (const invalid of ['throw', 'invalid'] as const)
+  test(`V247 parser: ${invalid} segment getter rejects mixed data before ingestion or writes`, (t) => {
+    const f = fixture(testScope(t))
+    const original = url(hosts[0]!)
+    const body = payload([original])
+    let backupReads = 0
+    const segment = {
+      get url() {
+        if (invalid === 'throw') throw Error('private input')
+        return ''
+      },
+      get backup_url() {
+        backupReads++
+        return []
+      },
+    }
+    const mixed = { data: { ...body.data, durl: [segment] } }
+    const result = f.adapter.transform(mixed, 'page-hint')
+    assert.equal(result.reason, 'malformed-payload')
+    assert.equal(backupReads, 0)
+    assert.equal(body.data.dash.video[0]!.base_url, original)
+    assert.equal(f.vault.match(original).context, null)
+    assert.equal(f.session.get().lastDecisionId, null)
+  })
+
+test('V247 parser: a 129th video item rejects the inventory before any member read', (t) => {
+  const f = fixture(testScope(t))
+  let reads = 0
+  const item = {
+    get base_url() {
+      reads++
+      throw Error('oversized inventory')
+    },
+  }
+  const body = { data: { dash: { video: Array(129).fill(item) } } }
+  assert.equal(f.adapter.transform(body, 'page-hint').reason, 'malformed-payload')
+  assert.equal(reads, 0)
+})
+
+test('V247 parser: a failed numeric conversion cannot publish or rewrite earlier items', (t) => {
+  const f = fixture(testScope(t))
+  const primary = url(hosts[0]!)
+  const body = payload([primary])
+  const second = { ...body.data.dash.video[0]!, id: 120, base_url: url(hosts[1]!) }
+  let conversions = 0
+  Object.defineProperty(second, 'bandwidth', {
+    value: {
+      valueOf() {
+        conversions++
+        throw Error('invalid number')
+      },
+    },
+  })
+  body.data.dash.video.push(second)
+  assert.equal(f.adapter.transform(body).reason, 'malformed-payload')
+  assert.equal(conversions, 1)
+  assert.equal(body.data.dash.video[0]!.base_url, primary)
+  assert.equal(f.vault.match(primary).context, null)
 })
 
 const opaquePrimary = 'https://opaque.example.invalid/fixture'

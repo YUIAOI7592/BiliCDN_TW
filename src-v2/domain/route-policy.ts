@@ -8,7 +8,7 @@ export const temporaryRoute = (reason: string): boolean =>
   reason === 'seek-trial' ||
   reason === 'mpd-backup'
 
-export interface RestrictionFacts {
+interface RestrictionFacts {
   readonly black: boolean
   readonly dead: boolean
   readonly catalogDisabled: boolean
@@ -29,7 +29,7 @@ export const orderedRestrictions = (facts: RestrictionFacts) =>
 
 export type HardRestriction =
   'black' | 'dead' | 'catalog-disabled' | 'default-unavailable' | 'host-lock' | 'circuit-open'
-export interface CatalogRestrictions {
+interface CatalogRestrictions {
   readonly disabledCatalogHosts: ReadonlySet<string>
   readonly defaultUnavailableHosts: ReadonlySet<string>
 }

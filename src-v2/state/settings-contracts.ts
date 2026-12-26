@@ -17,7 +17,7 @@ export interface SettingsObserver {
   subscribe(listener: (state: SettingsState) => void): () => void
 }
 
-export interface SettingsWriter {
+interface SettingsWriter {
   update(change: SettingsChange): Promise<SettingsState>
   setCatalogEnabled(host: string, enabled: boolean): Promise<SettingsState>
   reset(): Promise<SettingsState>

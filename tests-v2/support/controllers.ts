@@ -9,6 +9,7 @@ export const measurementRoutes = (
   let demand: ReturnType<MeasurementRoutes['startupDemand']> = null
   return {
     isCatalogOnly: () => false,
+    hasStartupCandidate: (url) => !!startupOptions?.(url)?.candidates.length,
     startupOptions: (...args) => {
       const options = startupOptions?.(...args) ?? null
       demand = options?.demand ?? null

@@ -153,6 +153,7 @@ function fixture(
   return {
     monitor,
     recovery,
+    player,
     clock,
     effects,
     intents,
@@ -171,6 +172,125 @@ function fixture(
     },
   }
 }
+
+const deadCore = { readyState: 0, width: 0, height: 0, coreInitialized: false }
+const initializedCore = { readyState: 4, width: 1280, height: 720, coreInitialized: true }
+const empty = { bufferAheadSec: 0, playableBufferSec: 0 }
+
+for (const rate of [1, 2]) {
+  for (const [name, source, initial, change, initialDelay, delay] of [
+    ['dead core', 'route', deadCore, {}, 4000, 4000],
+    ['live core', 'route', {}, {}, 30_000, 30_000],
+    ['core dies', 'route', {}, deadCore, 30_000, 4000],
+    ['core recovers', 'route', deadCore, initializedCore, 4000, 30_000],
+    ['cold start', 'startup', empty, {}, 4000, 4000],
+    ['buffer restored', 'startup', empty, { playableBufferSec: 1 }, 4000, 30_000],
+    ['ordinary stall', 'stall', {}, deadCore, 12_000, 12_000],
+    ['long seek', 'stall', { seeking: true }, deadCore, 30_000, 30_000],
+  ] as const)
+    test(`V247 reload deadline: ${name} at ${rate}x`, (t) => {
+      const f = fixture(t, rate, true),
+        recovery = f.recovery!,
+        sample = f.player.snapshot
+      let reads = 0
+      f.player.snapshot = () => {
+        reads++
+        return sample()
+      }
+      const advance = (ms: number) => {
+        f.clock.advance(ms)
+        recovery.tick(sample())
+      }
+      f.set(initial)
+      if (source === 'startup') recovery.armStartupFailure(sample())
+      else if (source === 'stall')
+        recovery.armStall(sample(), {
+          id: 1,
+          startedAt: f.start,
+          targetSec: sample().currentTime,
+          reloadAfterMs: initialDelay,
+          valid: () => true,
+        })
+      else recovery.armRouteFailure('route-failure', sample())
+      assert.equal(recovery.snapshot().deadlineAt, f.start + initialDelay)
+      advance(1000)
+      f.set(change)
+      const before = reads
+      assert.equal(recovery.snapshot().deadlineAt, f.start + initialDelay)
+      assert.equal(reads, before, 'reading the estimate must not sample the player')
+      advance(2000)
+      assert.equal(recovery.snapshot().deadlineAt, f.start + delay)
+      advance(delay - 3001)
+      assert.deepEqual(f.effects, [])
+      assert.equal(recovery.snapshot().deadlineAt, f.clock.now() + 1)
+      advance(1)
+      assert.deepEqual(f.effects, ['reload'])
+      assert.equal(recovery.snapshot().remainingReloads, 1)
+      assert.equal(recovery.snapshot().deadlineAt, f.clock.now() + 15_000)
+    })
+}
+
+test('V247 reload deadline: unavailable samples and reset discard old estimates', (t) => {
+  const f = fixture(t, 1, true),
+    recovery = f.recovery!
+  const stall = {
+    startedAt: f.start,
+    targetSec: f.player.snapshot().currentTime,
+    reloadAfterMs: 12_000,
+    valid: () => true,
+  }
+  f.set({ available: false })
+  recovery.armRouteFailure('route-failure', f.player.snapshot())
+  assert.equal(recovery.isRecovering(), true)
+  assert.equal(recovery.snapshot().deadlineAt, undefined)
+  f.set({ available: true, ...deadCore })
+  recovery.tick(f.player.snapshot())
+  assert.equal(recovery.snapshot().deadlineAt, f.start + 4000)
+  f.set({ available: false })
+  recovery.tick(f.player.snapshot())
+  assert.equal(recovery.snapshot().deadlineAt, undefined)
+  f.set(initializedCore)
+  recovery.armStall(f.player.snapshot(), { ...stall, id: 1 })
+  assert.equal(recovery.snapshot().deadlineAt, undefined)
+  f.set({ available: true })
+  recovery.tick(f.player.snapshot())
+  assert.equal(recovery.snapshot().deadlineAt, f.start + 12_000)
+  recovery.reset()
+  assert.equal(recovery.snapshot().deadlineAt, undefined)
+  recovery.tick(f.player.snapshot())
+  recovery.armRouteFailure('watchdog', f.player.snapshot())
+  assert.equal(recovery.snapshot().deadlineAt, f.start + 30_000)
+  f.set(deadCore)
+  recovery.armStall(f.player.snapshot(), { ...stall, id: 2 })
+  assert.equal(recovery.snapshot().deadlineAt, f.start + 4000)
+  f.controls({ userRevision: 2 })
+  f.clock.advance(30_000)
+  recovery.tick(f.player.snapshot())
+  assert.equal(recovery.snapshot().reason, 'ownership-ended')
+  assert.equal(recovery.snapshot().deadlineAt, undefined)
+  assert.deepEqual(f.effects, [])
+})
+
+test('V247 reload deadline: protection blocks a due reload and preserves its budget', (t) => {
+  const network = { protected: false, restored: false }
+  const f = fixture(t, 2, true, network),
+    recovery = f.recovery!
+  f.set(deadCore)
+  recovery.armRouteFailure('route-failure', f.player.snapshot())
+  network.protected = true
+  f.clock.advance(4000)
+  recovery.tick(f.player.snapshot())
+  assert.deepEqual(f.effects, [])
+  assert.equal(recovery.snapshot().remainingReloads, 2)
+  assert.equal(recovery.snapshot().deadlineAt, f.start + 4000)
+  network.protected = false
+  f.clock.advance(1000)
+  recovery.tick(f.player.snapshot())
+  assert.deepEqual(f.effects, ['reload'])
+  assert.equal(recovery.snapshot().deadlineAt, f.clock.now() + 15_000)
+  assert.equal(recovery.snapshot().remainingReloads, 1)
+})
+
 test('V231 monitor: network protection retains the stall origin and reloads the restored route only once', (t) => {
   const network = { protected: true, restored: false }
   const f = fixture(t, 1, true, network)
@@ -215,6 +335,7 @@ for (const rate of [1, 2]) {
     f.set({ readyState: 0, width: 0, height: 0, coreInitialized: false })
     f.fallback()
     f.advance(1000)
+    assert.equal(f.recovery?.snapshot().deadlineAt, f.start + 9000)
     f.advance(2999)
     assert.equal(f.effects.filter((effect) => effect === 'reload').length, 0)
     f.advance(1)
@@ -306,7 +427,9 @@ for (const rate of [1, 2]) {
     f.advance(1000)
     f.fallback()
     f.tick()
+    assert.equal(f.recovery?.snapshot().deadlineAt, f.clock.now() + 30_000)
     f.advance(5000)
+    assert.equal(f.recovery?.snapshot().deadlineAt, f.start + 12_000)
     assert.equal(f.effects.filter((e) => e === 'fallback').length, 1)
     f.advance(6000)
     assert.equal(f.effects.filter((e) => e === 'reload').length, 1)

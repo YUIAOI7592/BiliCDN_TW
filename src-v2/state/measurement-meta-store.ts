@@ -121,26 +121,31 @@ export class MeasurementMetaStore implements MeasurementMetaPort {
     )
       throw Error('Measurement metadata write unconfirmed')
   }
-  get(): MeasurementMeta {
-    return parse(this.storage.get<unknown>(MEASUREMENT_META_KEY, null), timeValue(this.now()) ?? 0)
+  #readMeta(usage?: 'for-update'): unknown {
+    return usage === 'for-update' && this.storage.readResult
+      ? this.#read()
+      : this.storage.get<unknown>(MEASUREMENT_META_KEY, null)
   }
-  update(change: Partial<MeasurementMeta>): void {
+  get(usage?: 'for-update'): MeasurementMeta {
+    return parse(this.#readMeta(usage), timeValue(this.now()) ?? 0)
+  }
+  update(change: Partial<MeasurementMeta>, valid?: () => boolean): void {
     const now = timeValue(this.now()) ?? 0
-    const result = this.storage.readResult?.<unknown>(MEASUREMENT_META_KEY, null)
-    if (result && !result.ok) throw Error('Measurement metadata read unconfirmed')
-    const raw = result?.ok ? result.value : this.storage.get<unknown>(MEASUREMENT_META_KEY, null)
+    const raw = this.#readMeta('for-update')
     const current = parse(raw, now),
       coordination = parseCoordination(raw)
     if (field(raw, 'coordinationProtocol') !== undefined && !coordination)
       throw Error('Invalid measurement coordination')
     if (this.#seenProtocol && !coordination) this.#protocolLost = true
-    this.storage.set(MEASUREMENT_META_KEY, {
+    const next = {
       schema: 2,
       catalogCursor: cursorValue(field(change, 'catalogCursor')) ?? current.catalogCursor,
       lastChallengeAt: timeValue(field(change, 'lastChallengeAt'), now) ?? current.lastChallengeAt,
       updatedAt: now,
       ...coordinationFields(coordination),
-    })
+    }
+    // A synchronous storage read may have invalidated the originating work.
+    if (!valid || valid()) this.storage.set(MEASUREMENT_META_KEY, next)
   }
   withLock<T>(task: (lock?: StorageLock) => Promise<T> | T): Promise<T> {
     return this.storage.withLock('measurement', async (lock) => {

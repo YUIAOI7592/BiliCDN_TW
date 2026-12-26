@@ -43,11 +43,7 @@ export function setOverviewCapacity(
     },
     currentCapacity: {
       capacityConfidence: safeMbps !== null ? 'sufficient' : 'missing',
-      freshSpeedCount: safeMbps !== null ? 2 : 0,
-      newestSpeedAt: safeMbps !== null ? f.clock.now() : null,
-      safePayloadMbps: null,
       estimatedCompletionMs: null,
-      predictionReason: 'unknown-size',
       generation: f.session.get().generation,
       epoch: f.session.get().epoch,
       representation,
@@ -60,21 +56,9 @@ export function setOverviewCapacity(
     activePlan: {
       id: 'v224-capacity' as NonNullable<typeof before.activePlan>['id'],
       action: 'rewrite',
-      reason: 'recent-success',
       routeType: 'catalog-generated',
       host: TRUSTED_CATALOG[0],
-      ranking: [
-        {
-          host: TRUSTED_CATALOG[0],
-          type: 'catalog-generated',
-          state: 'usable',
-          eligible: true,
-          reasons: [],
-          safeMbps,
-          ratio: null,
-          ttfbMs: 30,
-        },
-      ],
+      restrictedCandidates: [],
     },
   })
 }

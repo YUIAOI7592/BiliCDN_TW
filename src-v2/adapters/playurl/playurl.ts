@@ -12,7 +12,7 @@ import {
 } from '../../domain/playurl-model.ts'
 import { parseMediaUrl } from '../../domain/url-policy.ts'
 import { PROVISIONAL_SOURCE_SCAN, TRUSTED_SOURCE_SCAN } from '../../domain/source-admission.ts'
-export interface PlayurlIngestionPort extends Pick<
+interface PlayurlIngestionPort extends Pick<
   PlayurlControllerPort,
   | 'lifecycleKey'
   | 'catalogOnly'
@@ -26,16 +26,26 @@ export interface PlayurlIngestionPort extends Pick<
 type UnknownRecord = Record<string, unknown>
 const isRecord = (value: unknown): value is UnknownRecord =>
   !!value && typeof value === 'object' && !Array.isArray(value)
-const finite = (value: unknown): number =>
-  Number.isFinite(Number(value)) ? Math.max(0, Number(value)) : 0
+const finite = (value: unknown): number => {
+  const parsed = Number(value)
+  return Number.isFinite(parsed) ? Math.max(0, parsed) : 0
+}
 const text = (value: unknown): string => (typeof value === 'string' ? value : '')
 
 const baseUrl = (item: UnknownRecord): string => text(item.baseUrl || item.base_url)
-const backupUrls = (item: UnknownRecord, limit: number): string[] => {
-  const value = item.backupUrl || item.backup_url
-  return Array.isArray(value)
-    ? value.slice(0, limit - 1).map((entry) => (typeof entry === 'string' ? entry : ''))
-    : []
+const backupUrls = (value: unknown, limit: number): string[] =>
+  Array.isArray(value) ? value.slice(0, limit - 1).map(text) : []
+
+// Validate both progressive aliases, keeping the camel-case preference used by DASH.
+function segmentBackups(item: UnknownRecord): readonly unknown[] | null {
+  let backups: readonly unknown[] = []
+  for (const key of ['backup_url', 'backupUrl']) {
+    if (!(key in item)) continue
+    const value = item[key]
+    if (!Array.isArray(value)) return null
+    backups = value
+  }
+  return backups
 }
 const codecName = (item: UnknownRecord): string => {
   const codec = text(item.codecs || item.codec).toLowerCase()
@@ -71,19 +81,12 @@ export class PlayurlAdapter {
     responseKey?: string,
     context?: PlayurlRequestContext,
   ): PlayurlTransformResult {
-    const root = isRecord(payload) ? payload : null
-    const code = root?.code
-    const upstreamCode =
-      typeof code === 'number' &&
-      Number.isInteger(code) &&
-      code >= -2147483648 &&
-      code <= 2147483647
-        ? code
-        : null
+    const lifecycle = this.controller.lifecycleKey()
     const formats: PlayurlFormat[] = [],
       video: PlayurlItem[] = [],
       audio: PlayurlItem[] = []
-    let segmentCount = 0,
+    let upstreamCode: number | null = null,
+      segmentCount = 0,
       failure: PlayurlRejection | null = null
     const result = (reason: PlayurlRejection | null): PlayurlTransformResult =>
       Object.freeze({
@@ -95,15 +98,24 @@ export class PlayurlAdapter {
         upstreamCode,
         reason,
       })
+    let root: UnknownRecord | null
+    try {
+      root = isRecord(payload) ? payload : null
+      const code = root?.code
+      if (
+        typeof code === 'number' &&
+        Number.isInteger(code) &&
+        code >= -2147483648 &&
+        code <= 2147483647
+      )
+        upstreamCode = code
+    } catch {
+      return result('malformed-payload')
+    }
     if (!this.controller.active()) return result('inactive')
-    if (!root || ('code' in root && upstreamCode === null)) return result('malformed-payload')
-    if (upstreamCode !== null && upstreamCode !== 0) return result('upstream-error')
     const visited = new Set<object>()
-    const primaryBranch = isRecord(root.data)
-      ? 'root.data'
-      : isRecord(root.result)
-        ? 'root.result'
-        : 'root'
+    const rootBranches: UnknownRecord = {}
+    let primaryBranch = 'root'
     const addFormat = (format: PlayurlFormat): void => {
       if (!formats.includes(format)) formats.push(format)
     }
@@ -111,29 +123,31 @@ export class PlayurlAdapter {
       item: UnknownRecord,
       index: number,
       branch: string,
-      progressive = false,
-      format?: PlayurlFormat,
+      segment?: { primary: string; format: 'mp4' | 'flv'; backups: readonly unknown[] },
     ): PlayurlItem => {
-      const primary = progressive ? text(item.url) : baseUrl(item)
+      const primary = segment ? segment.primary : baseUrl(item)
       const frameRate = declaredFrameRate(item.frame_rate ?? item.frameRate)
+      const id = segment ? finite(item.quality) : String(item.id ?? index)
+      const codec = segment ? segment.format : codecName(item)
+      const height = finite(item.height)
       return {
         token: item,
-        key: progressive
-          ? `${branch}:${format}:${finite(item.quality)}:${index}`
-          : `${branch ? branch + ':' : ''}${String(item.id ?? index)}:${codecName(item)}:${finite(item.height)}`,
-        height: finite(item.height),
-        codec: progressive ? (format ?? 'other') : codecName(item),
+        key: segment
+          ? `${branch}:${codec}:${id}:${index}`
+          : `${branch ? branch + ':' : ''}${id}:${codec}:${height}`,
+        height,
+        codec,
         bandwidth: finite(item.bandwidth),
         ...(frameRate !== undefined ? { frameRate } : {}),
         primary,
         urls: [
           primary,
           ...backupUrls(
-            item,
+            segment ? segment.backups : item.backupUrl || item.backup_url,
             source === 'trusted-api' ? TRUSTED_SOURCE_SCAN : PROVISIONAL_SOURCE_SCAN,
           ),
         ],
-        ...(progressive ? { progressive: true } : {}),
+        ...(segment ? { progressive: true } : {}),
       }
     }
     const inventory: {
@@ -175,9 +189,9 @@ export class PlayurlAdapter {
       if (visited.has(data)) return
       visited.add(data)
       if ('dash' in data) {
-        if (!isRecord(data.dash)) failure = 'malformed-payload'
+        const dash = data.dash
+        if (!isRecord(dash)) failure = 'malformed-payload'
         else {
-          const dash = data.dash
           const dashBranch =
             branch === primaryBranch || branch === `${primaryBranch}.video_info`
               ? ''
@@ -188,8 +202,8 @@ export class PlayurlAdapter {
           queue(dash.audio, 'audio', dashBranch, data)
           // Every recognized audio alias is planned before any payload field is changed.
           for (const key of ['dolby', 'flac'] as const) {
-            const variant = isRecord(dash[key]) ? dash[key] : null,
-              nested = variant?.audio
+            const variant = dash[key],
+              nested = isRecord(variant) ? variant.audio : null
             queue(isRecord(nested) ? [nested] : nested, 'audio', `${dashBranch}.${key}`, data)
           }
         }
@@ -198,32 +212,54 @@ export class PlayurlAdapter {
         queue(data.durl, 'video', `${branch}.durl`, data, true)
       }
       if (depth < 2)
-        for (const key of ['data', 'result', 'video_info'])
-          if (isRecord(data[key])) collect(data[key], `${branch}.${key}`, depth + 1)
+        for (const key of ['data', 'result', 'video_info']) {
+          const child =
+            depth === 0 && Object.hasOwn(rootBranches, key) ? rootBranches[key] : data[key]
+          if (isRecord(child)) collect(child, `${branch}.${key}`, depth + 1)
+        }
     }
-    collect(root, 'root', 0)
+    try {
+      if (!root || ('code' in root && upstreamCode === null)) return result('malformed-payload')
+      if (upstreamCode !== null && upstreamCode !== 0) return result('upstream-error')
+      // Keep the original branch detection order without re-reading either root accessor.
+      for (const key of ['data', 'result']) {
+        rootBranches[key] = root[key]
+        if (isRecord(rootBranches[key])) {
+          primaryBranch = `root.${key}`
+          break
+        }
+      }
+      collect(root, 'root', 0)
+    } catch {
+      return result('malformed-payload')
+    }
     if (failure) return result(failure)
     // Check every bounded container's length before touching any representation fields.
     for (const group of inventory) {
+      const output = group.kind === 'video' ? video : audio
+      let declared: string | undefined, quality: number | undefined
       for (let index = 0; index < group.count; index++) {
-        const item = group.items[index]
-        if (!isRecord(item)) {
-          failure = 'malformed-payload'
-          continue
-        }
-        if (group.progressive) {
-          if (
-            typeof item.url !== 'string' ||
-            !item.url ||
-            ('backup_url' in item && !Array.isArray(item.backup_url)) ||
-            ('backupUrl' in item && !Array.isArray(item.backupUrl))
-          ) {
+        let entry: PlayurlItem
+        try {
+          const item = group.items[index]
+          if (!isRecord(item)) {
             failure = 'malformed-payload'
             continue
           }
-          const declared = text(group.container.format).toLowerCase(),
-            parsed = parseMediaUrl(item.url)
-          const extension = parsed?.url.pathname.match(/\.(mp4|flv)$/i)?.[1]?.toLowerCase()
+          if (!group.progressive) {
+            output.push(normalize(item, index, group.branch))
+            continue
+          }
+          const primary = text(item.url)
+          const backups = primary ? segmentBackups(item) : null
+          if (!backups) {
+            failure = 'malformed-payload'
+            continue
+          }
+          declared ??= text(group.container.format).toLowerCase()
+          const extension = parseMediaUrl(primary)
+            ?.url.pathname.match(/\.(mp4|flv)$/i)?.[1]
+            ?.toLowerCase()
           const format =
             extension === 'mp4' || extension === 'flv'
               ? extension
@@ -238,24 +274,22 @@ export class PlayurlAdapter {
           }
           addFormat(format)
           segmentCount++
-          const entry = normalize(
-            item,
-            index,
-            `${group.branch}:${finite(group.container.quality)}`,
-            true,
-            format,
-          )
-          video.push(entry)
-          if (
-            this.controller.catalogOnly() &&
-            !entry.urls.some((url) => parseMediaUrl(url)?.replaceable)
-          )
-            failure = 'unreplaceable-source'
-        } else (group.kind === 'video' ? video : audio).push(normalize(item, index, group.branch))
+          quality ??= finite(group.container.quality)
+          entry = normalize(item, index, `${group.branch}:${quality}`, { primary, format, backups })
+        } catch {
+          return result('malformed-payload')
+        }
+        output.push(entry)
+        if (
+          this.controller.catalogOnly() &&
+          !entry.urls.some((url) => parseMediaUrl(url)?.replaceable)
+        )
+          failure = 'unreplaceable-source'
       }
     }
     if (failure) return result(failure)
     if (!video.length && !audio.length) return result('unsupported-format')
+    if (this.controller.lifecycleKey() !== lifecycle) return result('inactive')
     const outputs = this.controller.ingest(
       { token: root, video, audio },
       source,

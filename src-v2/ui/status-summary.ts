@@ -52,8 +52,12 @@ export function describeStatus(model: ControlCenterSnapshot, now: number): strin
   if (recovery.remainingReloads !== undefined)
     summary += `
 重載剩餘額度：${recovery.remainingReloads}｜${plain(recovery.nextAction, { 'await-play': '等待播放命令結果', 'verify-restore': '核對還原結果', 'await-core': '等待核心就緒', 'await-reload-deadline': '等待升級期限', none: '沒有待處理動作' })}`
-  if (recovery.deadlineAt !== undefined)
-    summary += `｜本階段剩餘 ${Math.max(0, Math.ceil((recovery.deadlineAt - now) / 1000))} 秒`
+  const estimatingReload = recovery.nextAction === 'await-reload-deadline'
+  const remaining = recovery.deadlineAt === undefined ? null : recovery.deadlineAt - now
+  if (remaining !== null && Number.isFinite(remaining)) {
+    summary += `｜本階段剩餘 ${Math.max(0, Math.ceil(remaining / 1000))} 秒`
+    if (estimatingReload) summary += '（依最近採樣估算）'
+  } else if (estimatingReload) summary += '｜重載時間暫無法估算'
   if (model.routes.selection?.phase === 'pending')
     summary += `
 表示選擇：待確認（${model.routes.selection.sampleCount}／2 筆成功影片傳輸），等待目前選擇的下一筆成功`
@@ -117,8 +121,8 @@ export function describeStatus(model: ControlCenterSnapshot, now: number): strin
       : `\n安全吞吐：${display.speedHint}`
   if (display.estimatedCompletionMs !== null)
     summary += '\n目前請求完成預估：約 ' + (display.estimatedCompletionMs / 1000).toFixed(2) + ' 秒'
-  const restricted = activePlan?.ranking.filter((row) => !row.eligible).slice(0, 5) ?? []
-  if (restricted.length)
+  const restricted = activePlan?.restrictedCandidates
+  if (restricted?.length)
     summary += `\n候選限制：${restricted.map((row) => `${row.host}（${row.reasons.map(restrictionLabel).join('、')}）`).join('；')}`
   for (const [kind, label] of [
     ['video', '影片'],

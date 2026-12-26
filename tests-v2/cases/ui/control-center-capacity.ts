@@ -2,6 +2,7 @@ import { createControlReadModel } from '../../../src-v2/ui/control-read-model.ts
 import test, { type TestContext } from 'node:test'
 import assert from 'node:assert/strict'
 import { media } from '../../support/runtime-fixture.ts'
+import { TRUSTED_CATALOG } from '../../../src-v2/domain/catalog.ts'
 import { overviewPresentation } from '../../../src-v2/ui/overview-presentation.ts'
 import { EVIDENCE_TTL_MS } from '../../../src-v2/domain/evidence.ts'
 import { EVIDENCE_KEY } from '../../../src-v2/state/evidence-store.ts'
@@ -144,6 +145,52 @@ test('V225 confirmed representation change uses its bitrate and keeps the two-tr
   const display = overviewPresentation(createControlReadModel(f.deps).snapshot(), f.clock.now())
   assert.equal(display.requiredMbps, 10)
   assert.equal(display.ratio, 41.94304 / 10)
+})
+
+test('V247 UI: restrictions follow a quality switch while capacity waits for confirmation', async (t) => {
+  const f = ui(t)
+  f.storage.held = false
+  const host = TRUSTED_CATALOG[0]
+  await f.settings.update({ catalogOverrides: { [host]: false } })
+  const body = media(247)
+  const first = body.data.dash.video[0]!
+  const next = {
+    ...first,
+    id: 120,
+    height: 2160,
+    bandwidth: 8_000_000,
+    base_url: first.base_url.replace('30080.m4s', '30120.m4s'),
+  }
+  body.data.dash.video.push(next)
+  assert.ok(f.playurl.transform(body).accepted)
+  await completeVideo(f, first.base_url)
+  await completeVideo(f, first.base_url)
+  const before = f.routes.snapshot()
+  assert.equal(before.representation?.height, 1080)
+  assert.equal(before.currentCapacity?.decisionId, before.activePlan!.id)
+  await completeVideo(f, next.base_url)
+  const pending = f.routes.snapshot()
+  assert.notEqual(pending.activePlan!.id, before.activePlan!.id)
+  assert.equal(pending.currentCapacity, null)
+  assert.equal(pending.representation, null)
+  assert.equal(pending.selection?.sampleCount, 1)
+  f.center.show()
+  const text = readSummary(f).textContent
+  assert.ok(text.includes(`候選限制：${host}（已在設定中停用）`))
+  assert.match(text, /待確認（1／2 筆成功影片傳輸）/)
+  assert.doesNotMatch(text, /保守吞吐 [0-9]/)
+  await completeVideo(f, next.base_url)
+  const confirmed = f.routes.snapshot()
+  assert.equal(confirmed.representation?.height, 2160)
+  assert.equal(confirmed.currentCapacity?.decisionId, pending.activePlan!.id)
+  assert.equal(confirmed.currentCapacity?.safeMbps, 41.94304)
+  assert.deepEqual(confirmed.activePlan, pending.activePlan)
+  f.button('收起詳細狀態').emit('click')
+  f.clock.advance(0)
+  const current = readSummary(f).textContent
+  assert.ok(current.includes(`候選限制：${host}（已在設定中停用）`))
+  assert.match(current, /保守吞吐 41\.94 Mbps/)
+  assert.doesNotMatch(current, /待確認（1／2 筆成功影片傳輸）/)
 })
 
 test('V225 overview expires retained samples without a transfer and recovers after learning', async (t) => {

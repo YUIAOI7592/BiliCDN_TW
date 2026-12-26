@@ -84,3 +84,34 @@ test('V2216 admission: static predicates preserve short-circuit reads', (t) => {
   }
   assert.equal(retryTransportEligible(request, unverified), false)
 })
+
+test('V247 routing: HTTP classification keeps resource, host lock and Native revocation distinct', (t) => {
+  const f = fixture(testScope(t))
+  const url = media('v247-rejected', 'a.m4s')
+  assert.ok(f.adapter.transform(dash(url)).accepted)
+  const row: TransportObservation = {
+    ...observation(start(f, url, 1).request),
+    streamKey: 'resource',
+    outcome: 'failure',
+    status: 403,
+  }
+  assert.equal(classifyTransportResult(row).type, 'catalog-forbidden')
+  for (const status of [404, 410])
+    assert.equal(classifyTransportResult({ ...row, status }).type, 'catalog-resource-missing')
+  for (const status of [403, 404, 410])
+    assert.equal(
+      classifyTransportResult({ ...row, status, streamKey: null }).type,
+      'request-rejected',
+    )
+  assert.equal(classifyTransportResult({ ...row, outcome: 'abort' }).type, 'ignore')
+  const native: TransportObservation = {
+    ...row,
+    routeType: 'native-signed',
+    failureKind: 'native-invalid',
+  }
+  assert.equal(classifyTransportResult(native).type, 'native-invalid')
+  assert.equal(
+    classifyTransportResult({ ...native, representation: null }).type,
+    'request-rejected',
+  )
+})

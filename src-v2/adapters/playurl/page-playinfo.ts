@@ -1,4 +1,4 @@
-export type PlayinfoAssignmentListener = (payload: unknown, serial: number) => boolean | void
+type PlayinfoAssignmentListener = (payload: unknown, serial: number) => boolean | void
 
 export class PagePlayinfoAdapter {
   #restore: (() => void) | null = null

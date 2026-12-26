@@ -56,6 +56,7 @@ async function startupFixture(t: TestContext) {
     },
     stallRestrictions,
     stallRoutes,
+    startupSession,
     startupGeneration,
     startupRep,
     startupRoot,
@@ -173,7 +174,7 @@ async function checkCatalogHostSignedBackupCompetesAsItsOwnExactNativeURL(
     )
     await base.stallRoutes.recordChallenge(firstFairProbe, 0, 100, 50, 'failure', null)
     assert.strictEqual(
-      base.stallRoutes.snapshot().affinity,
+      base.startupSession.get().affinity,
       null,
       'active probe failure does not change playback affinity',
     )

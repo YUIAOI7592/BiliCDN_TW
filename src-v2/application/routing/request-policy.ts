@@ -25,11 +25,11 @@ export function appliedRoute(
   }
 }
 
-export interface RequestSourceFacts {
+interface RequestSourceFacts {
   readonly kind: DeliveryKind
 }
 
-export type RequestSourceClassification =
+type RequestSourceClassification =
   | { readonly type: 'opaque' }
   | {
       readonly type: 'unreplaceable'
@@ -43,7 +43,7 @@ export function classifyRequestSource(facts: RequestSourceFacts): RequestSourceC
   return { type: 'normal' }
 }
 
-export interface CatalogRequestFacts {
+interface CatalogRequestFacts {
   readonly kind: DeliveryKind
   readonly replaceable: boolean
   readonly exactPcdn: boolean

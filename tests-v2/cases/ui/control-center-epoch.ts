@@ -87,7 +87,7 @@ for (const trigger of ['none', 'capacity', 'circuit-list', 'circuit-lock'] as co
         selection: routes.selection?.phase ?? null,
         representation: Boolean(routes.representation),
         attribution: routes.attribution,
-        affinity: Boolean(routes.affinity),
+        affinity: Boolean(model.session.affinity),
         throughput: routes.currentCapacity?.safeMbps ?? null,
         overviewThroughput: overview.safeMbps,
       },

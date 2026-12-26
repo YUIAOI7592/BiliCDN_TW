@@ -109,6 +109,7 @@ async function scene(
   }
   return {
     ...f,
+    scope,
     url,
     backup,
     audio,
@@ -511,10 +512,16 @@ async function lockedOrigin(t: TestContext, separateSignature = true, trusted = 
   assert.ok(f.routes.commitStartupChoice(f.url, catalog, 'test-preflight'))
   const rejected = f.dispatch()
   assert.equal(rejected.request.targetHost, catalog.host)
+  const reasons = new Map<string, string>()
+  f.scope.defer(
+    f.routes.subscribe((event) => {
+      if (event.type === 'route-planned') reasons.set(event.decision.id, event.decision.reason)
+    }),
+  )
   await f.response(rejected, { status: 403, outcome: 'failure', bytes: 0 })
   const plan = f.routes.snapshot().activePlan
   assert.ok(plan)
-  assert.equal(plan.reason, 'startup-stall-fallback')
+  assert.equal(reasons.get(plan.id), 'startup-stall-fallback')
   assert.equal(plan.host, f.old.host)
   let serial = 110
   // A generated alias can return to the same host but never proves exact plan ownership.

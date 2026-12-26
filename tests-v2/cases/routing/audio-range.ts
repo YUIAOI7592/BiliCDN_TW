@@ -337,7 +337,7 @@ test('audio Range skips the marked host on the next eligible XHR in normal and C
     c.f.routes.noteMediaRange(owner, firstRange, 'oversized')
     assert.equal(c.choose(c.url, false).decision.host, owner.targetHost)
     assert.notEqual(c.choose(c.url, true, 'fetch-consumer').decision.host, owner.targetHost)
-    assert.equal(c.f.routes.snapshot().affinity, null)
+    assert.equal(c.f.session.get().affinity, null)
     const next = c.choose()
     assert.ok(next.url)
     assert.notEqual(new URL(next.url).host, owner.targetHost)

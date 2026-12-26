@@ -35,7 +35,7 @@ import {
   type StartupGate,
   type TransportSessionPort,
 } from './transport-ports.ts'
-export interface DispatchCheck {
+interface DispatchCheck {
   readonly generation: GenerationId
   readonly applied: AppliedRouteDecision | null
   readonly targetUrl: string

@@ -2,7 +2,10 @@ import { test, type TestContext } from 'node:test'
 import assert from 'node:assert/strict'
 import { RecoveryController } from '../../../src-v2/application/playback/recovery-controller.ts'
 import { type RecoveryPlayerPort } from '../../../src-v2/application/playback/recovery-contracts.ts'
-import { type VideoSnapshot } from '../../../src-v2/application/playback/player-contracts.ts'
+import type {
+  PlayerPort,
+  VideoSnapshot,
+} from '../../../src-v2/application/playback/player-contracts.ts'
 import { FakeClock } from '../../support/clock.ts'
 import { testScope } from '../../support/scope.ts'
 import { idleControls } from '../../support/player.ts'
@@ -103,7 +106,8 @@ function fixture(t: TestContext, rate: number, target = 978) {
       on.play?.()
       return returns.play()
     },
-  } satisfies Omit<RecoveryPlayerPort, 'performRestore' | 'readRestore' | 'correctRestore'>
+  } satisfies Omit<RecoveryPlayerPort, 'performRestore' | 'readRestore' | 'correctRestore'> &
+    Pick<PlayerPort, 'currentTime' | 'reload' | 'seek' | 'setRate'>
   const player = Object.assign(rawPlayer, synchronousRestoreMethods(rawPlayer))
   const recovery = new RecoveryController(player, clock.now, () => active)
   scope.defer(() => {

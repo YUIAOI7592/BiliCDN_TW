@@ -1947,14 +1947,18 @@ for (const native of [false, true]) {
       try {
         assert.ok(f.measurement instanceof MeasurementController)
         const xhr = new f.NativeXhr(),
-          start = f.now()
+          start = f.now(),
+          timer = t.mock.method(f.clock!, 'timeout')
         xhr.open('GET', originalUrl)
         xhr.timeout = timeout
         xhr.send()
         assert.equal(xhr.nativeSends, 0)
         assert.ok(probes.pending.length > 0 && probes.pending.length <= 3)
         assert.equal(f.measurement.snapshot().startup?.state, 'running')
-        assert.equal(f.measurement.snapshot().startup?.deadlineAt, start + 3000)
+        assert.deepEqual(
+          timer.mock.calls.map((call) => call.arguments[1]),
+          [3000],
+        )
         const count = probes.pending.length,
           done = f.measurement.prepareStartup(originalUrl)
         f.clock!.advance(500)
@@ -1962,9 +1966,9 @@ for (const native of [false, true]) {
         probes.complete()
         await done
         await Promise.resolve()
-        const selected = f.measurement.snapshot().startup!
-        assert.equal(selected.result, 'adequate')
-        assert.equal(new URL(xhr.url).host, selected.selectedHost)
+        assert.equal(f.measurement.snapshot().startup?.result, 'adequate')
+        assert.equal(new URL(xhr.url).host, probes.pending.at(-1)!.host)
+        assert.equal(f.routes.latestRequested('video')?.targetHost, new URL(xhr.url).host)
         assert.equal(xhr.nativeSends, 1)
         assert.deepEqual(xhr.sentTimeouts, [timeout])
         assert.deepEqual(xhr.sentAt, [start + 500])
@@ -1989,14 +1993,18 @@ for (const [before, after] of [
     const probes = startupProbe(),
       f = await fixture(t, true, false, undefined, undefined, probes.probe)
     assert.ok(f.measurement instanceof MeasurementController)
-    const xhr = new f.NativeXhr()
+    const xhr = new f.NativeXhr(),
+      timer = t.mock.method(f.clock!, 'timeout')
     xhr.open('GET', originalUrl)
     xhr.timeout = before
     xhr.send()
     xhr.timeout = after
-    const deadline = f.measurement.snapshot().startup?.deadlineAt
+    assert.deepEqual(
+      timer.mock.calls.map((call) => call.arguments[1]),
+      [3000],
+    )
     const done = f.measurement.prepareStartup(originalUrl)
-    assert.equal(f.measurement.snapshot().startup?.deadlineAt, deadline)
+    assert.equal(timer.mock.callCount(), 1)
     probes.complete()
     await done
     await Promise.resolve()
@@ -2036,12 +2044,16 @@ test('V228 startup: finite XHR and Fetch share one deadline and one cancelled wa
   assert.ok(f.measurement instanceof MeasurementController)
   const a = new f.NativeXhr(),
     b = new f.NativeXhr(),
+    timer = t.mock.method(f.clock!, 'timeout'),
     events: string[] = []
   a.open('GET', originalUrl)
   a.timeout = 5000
   a.send()
-  const used = probes.pending.length,
-    deadline = f.measurement.snapshot().startup?.deadlineAt
+  const used = probes.pending.length
+  assert.deepEqual(
+    timer.mock.calls.map((call) => call.arguments[1]),
+    [3000],
+  )
   const fetched = f.fakeWindow.fetch(originalUrl)
   f.clock!.advance(2000)
   b.open('GET', originalUrl)
@@ -2052,7 +2064,7 @@ test('V228 startup: finite XHR and Fetch share one deadline and one cancelled wa
   a.abort()
   assert.deepEqual(events, ['abort', 'loadend'])
   assert.equal(probes.pending.length, used)
-  assert.equal(f.measurement.snapshot().startup?.deadlineAt, deadline)
+  assert.equal(timer.mock.callCount(), 1)
   assert.ok(probes.pending.every((p) => !p.signal.aborted))
   const done = f.measurement.prepareStartup(originalUrl)
   probes.complete()

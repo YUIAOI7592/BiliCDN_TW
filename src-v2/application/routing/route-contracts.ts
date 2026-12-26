@@ -20,17 +20,14 @@ import {
   type CircuitObservationSnapshot,
   type CircuitControlStamp,
 } from '../../domain/evidence-model.ts'
-import {
-  type ClosedByteRange,
-  type CompletionBudget,
-  type PredictionReason,
-} from '../../domain/route-completion.ts'
+import { type ClosedByteRange, type CompletionBudget } from '../../domain/route-completion.ts'
 import { type TimingBasis } from '../../domain/measurement-time.ts'
 import { type RoutePlaybackFacts, type PlaybackDemand } from '../../domain/playback-demand.ts'
 import {
   type RouteDecision,
   type RouteIdentity,
   type RouteType,
+  type RestrictionReason,
   type CatalogCandidate,
   type NativeCandidate,
 } from '../../domain/route-model.ts'
@@ -54,13 +51,16 @@ export interface AppliedRouteDecision {
   readonly playurlOutput?: PlayurlOutputSummary
 }
 
-export interface StartupCandidate {
+export interface StartupSource {
   readonly host: string
   readonly type: RouteType
   readonly url: string
   readonly original: boolean
-  readonly cachedSafeMbps: number | null
   readonly context: RouteIdentity
+}
+
+export interface StartupCandidate extends StartupSource {
+  readonly cachedSafeMbps: number | null
 }
 
 export interface ChallengePriority {
@@ -116,31 +116,20 @@ export interface RouteTransferSnapshot extends Partial<RequestContext> {
   readonly attributionStatus: AttributionStatus
   readonly mediaRangeIssue?: TransportObservation['mediaRangeIssue']
 }
-export type MediaRows<T> = Readonly<Partial<Record<MediaKind | 'unknown', T>>>
+type MediaRows<T> = Readonly<Partial<Record<MediaKind | 'unknown', T>>>
 export interface RoutePlanSummary {
   readonly id: DecisionId
   readonly action: RouteDecision['action']
-  readonly reason: string
   readonly routeType: RouteType
   readonly host: string | null
-}
-export interface RouteRankingSummary {
-  readonly host: string
-  readonly type: RouteType
-  readonly state: RouteDecision['ranking'][number]['state']
-  readonly eligible: boolean
-  readonly reasons: readonly string[]
-  readonly safeMbps: number | null
-  readonly ratio: number | null
-  readonly ttfbMs: number | null
+  readonly restrictedCandidates: readonly {
+    readonly host: string
+    readonly reasons: readonly RestrictionReason[]
+  }[]
 }
 export interface CurrentRouteCapacity {
   readonly capacityConfidence: CapacityConfidence
-  readonly freshSpeedCount: number
-  readonly newestSpeedAt: number | null
-  readonly safePayloadMbps: number | null
   readonly estimatedCompletionMs: number | null
-  readonly predictionReason: PredictionReason
   readonly generation: SessionSnapshot['generation']
   readonly epoch: SessionSnapshot['epoch']
   readonly representation: RepresentationId
@@ -184,13 +173,9 @@ export interface RouteSnapshot {
   readonly selection?: {
     readonly phase: 'pending' | 'confirmed'
     readonly sampleCount: number
-    readonly nextAction: 'await-video-success' | 'observe-playback'
-    readonly revision: number
   } | null
   readonly currentCapacity: CurrentRouteCapacity | null
-  readonly activePlan:
-    (RoutePlanSummary & { readonly ranking: readonly RouteRankingSummary[] }) | null
-  readonly affinity: SessionSnapshot['affinity']
+  readonly activePlan: RoutePlanSummary | null
   readonly latest: MediaRows<RouteTransferSnapshot>
   readonly requested: MediaRows<RequestContext>
   readonly attribution: 'confirmed' | 'awaiting-second-video-transfer' | 'awaiting-matched-video'
@@ -203,7 +188,6 @@ export const EMPTY_ROUTE_SNAPSHOT: RouteSnapshot = Object.freeze({
   selection: null,
   currentCapacity: null,
   activePlan: null,
-  affinity: null,
   latest: Object.freeze({}),
   requested: Object.freeze({}),
   attribution: 'awaiting-matched-video',
@@ -284,6 +268,7 @@ export interface RouteCoordinatorPort {
   recognizesMedia(url: string): boolean
   isBilibiliMedia(url: string): boolean
   inspectOriginal(url: string): AppliedRouteDecision
+  hasStartupCandidate(url: string): boolean
   startupOptions(
     url: string,
     catalogCursor?: number,
@@ -304,7 +289,7 @@ export interface RouteCoordinatorPort {
   noteStartupProbeResult(candidate: StartupCandidate, status: number | null): void
   commitStartupChoice(
     url: string,
-    selected: StartupCandidate | null,
+    selected: StartupSource | null,
     reason: string,
   ): RouteDecision | null
   recordStartupSuccess(
@@ -393,7 +378,7 @@ export interface RouteCoordinatorPort {
   snapshot(): RouteSnapshot
 }
 
-export type RecoveryAction =
+type RecoveryAction =
   | {
       readonly action: 'route-fallback'
       readonly id: RecoveryActionId

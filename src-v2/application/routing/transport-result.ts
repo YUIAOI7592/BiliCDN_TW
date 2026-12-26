@@ -1,7 +1,7 @@
 import { isCatalogHost } from '../../domain/catalog.ts'
 import { MIN_THROUGHPUT_BYTES, sampleTiming } from '../../domain/evidence.ts'
 import { type EvidenceSample } from '../../domain/evidence-model.ts'
-import { type MediaKind } from '../../domain/model.ts'
+import { type MediaKind, type RepresentationId } from '../../domain/model.ts'
 import { type RequestContext, type TransportObservation } from '../../domain/transport-model.ts'
 import { type RouteTransferSnapshot } from './route-contracts.ts'
 export function catalogObservationAllowed(
@@ -87,6 +87,22 @@ export function seekTrialDelivered(
   )
 }
 
+/** A website-selected backup under a host lock can contribute only a complete speed sample. */
+export function lockedBackupSample(request: RequestContext, observation: TransportObservation) {
+  if (
+    (!request.mediaRangeEligible && !request.mpdRange?.temporary) ||
+    !seekTrialMatches(request, observation) ||
+    !seekTrialDelivered(request, observation)
+  )
+    return null
+  const result = classifyTransportResult(observation)
+  return result.type === 'success' &&
+    result.sample.ttfbMs !== null &&
+    circuitCreditEligible(observation, result.sample)
+    ? result
+    : null
+}
+
 export function retryTransportEligible(
   request: RequestContext,
   observation: TransportObservation,
@@ -112,12 +128,18 @@ export function retryTransportEligible(
   )
 }
 
-export type TransportResult =
+export type RouteRejection =
+  | { readonly type: 'catalog-forbidden' | 'catalog-resource-missing'; readonly streamKey: string }
+  | {
+      readonly type: 'native-invalid'
+      readonly representation: RepresentationId
+      readonly host: string
+    }
+
+type TransportResult =
   | { readonly type: 'ignore' }
-  | { readonly type: 'catalog-forbidden' }
-  | { readonly type: 'catalog-resource-missing' }
   | { readonly type: 'request-rejected' }
-  | { readonly type: 'native-invalid'; readonly host: string; readonly kind: MediaKind }
+  | RouteRejection
   | {
       readonly type: 'success' | 'failure'
       readonly host: string
@@ -130,19 +152,13 @@ export function classifyTransportResult(observation: TransportObservation): Tran
   if (observation.outcome === 'abort') return { type: 'ignore' }
   const evidenceHost = observation.finalHost ?? observation.targetHost
   if (!evidenceHost) return { type: 'ignore' }
-  if (
-    observation.status === 403 &&
-    observation.streamKey &&
-    observation.routeType === 'catalog-generated'
-  )
-    return { type: 'catalog-forbidden' }
+  if (observation.routeType === 'catalog-generated' && observation.streamKey) {
+    if (observation.status === 403)
+      return { type: 'catalog-forbidden', streamKey: observation.streamKey }
+    if (observation.status === 404 || observation.status === 410)
+      return { type: 'catalog-resource-missing', streamKey: observation.streamKey }
+  }
   const request = observation.request
-  if (
-    observation.routeType === 'catalog-generated' &&
-    observation.streamKey &&
-    [404, 410].includes(observation.status)
-  )
-    return { type: 'catalog-resource-missing' }
   if (
     observation.status >= 400 &&
     observation.status < 500 &&
@@ -181,7 +197,11 @@ export function classifyTransportResult(observation: TransportObservation): Tran
   }
   const failureKind = observation.failureKind
   if (failureKind === 'native-invalid' && observation.representation)
-    return { type: 'native-invalid', host: evidenceHost, kind: observation.kind }
+    return {
+      type: 'native-invalid',
+      host: evidenceHost,
+      representation: observation.representation,
+    }
   if (!failureKind || !['network', 'body', 'timeout', 'http-5xx'].includes(failureKind))
     return { type: 'ignore' }
   return {

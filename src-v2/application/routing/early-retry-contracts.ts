@@ -92,18 +92,16 @@ export interface EarlyRetryRoutingPort {
   earlyRetryRequestCurrent(request: RequestContext): boolean
 }
 
-export const EARLY_RETRY_STATES = Object.freeze([
-  'idle',
-  'waiting',
-  'armed',
-  'timedout',
-  'claimed',
-  'dispatched',
-  'complete',
-  'cancelled',
-  'suspended',
-] as const)
-export type EarlyRetryState = (typeof EARLY_RETRY_STATES)[number]
+type EarlyRetryState =
+  | 'idle'
+  | 'waiting'
+  | 'armed'
+  | 'timedout'
+  | 'claimed'
+  | 'dispatched'
+  | 'complete'
+  | 'cancelled'
+  | 'suspended'
 const reasons: readonly string[] = Object.freeze([
   'not-started',
   'stable-progress',

@@ -165,8 +165,11 @@ test('V226 S13 unsuccessful probes select one legal untested fallback without mo
     },
   })
   await controller.prepareStartup(url)
-  const selected = controller.snapshot().startup?.selectedHost
+  const applied = f.routes.apply(url)
+  const selected = applied.decision.host
   assert.ok(selected)
+  assert.equal(applied.decision.reason, 'startup-inconclusive')
+  assert.equal(new URL(applied.url!).host, selected)
   assert.equal(tested.includes(selected), false)
   assert.equal(controller.snapshot().startup?.result, 'unverified')
   assert.equal(probes, 3)

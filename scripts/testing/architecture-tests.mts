@@ -164,6 +164,27 @@ test('reject re-export cycle', { timeout: 5000 }, () => {
   )
 })
 
+for (const file of [
+  'application/playback/player-monitor.ts',
+  'application/playback/internal/recovery-controller.ts',
+] as const)
+  test(`V247 prepareReload rejects a non-owner: ${file}`, () => {
+    const modules = architectureFixture({
+      [file]: 'export const run = (player: {prepareReload(): void}) => player.prepareReload()',
+    })
+    assert.throws(() => validateGraph([modules.get(file)!]), /only RecoveryController/)
+  })
+
+test('V247 prepareReload permits the recovery owner and adapter forwarding', () => {
+  const modules = architectureFixture({
+    'application/playback/recovery-controller.ts':
+      'export class Recovery { constructor(private player: {prepareReload(): void}) {} run() { this.player.prepareReload() } }',
+    'adapters/player/player.ts':
+      'export const forward = (controls: {prepareReload(): void}) => controls.prepareReload()',
+  })
+  assert.doesNotThrow(() => validateGraph([...modules.values()]))
+})
+
 for (const [file, source] of [
   [
     'application/routing/route-coordinator.ts',

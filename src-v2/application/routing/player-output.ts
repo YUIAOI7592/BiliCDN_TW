@@ -13,11 +13,11 @@ function measuredSufficientHosts(decision: RouteDecision): ReadonlySet<string> {
   )
 }
 
-export interface PlayerOutputUrls {
+interface PlayerOutputUrls {
   readonly primary: string
   readonly backups: readonly string[]
 }
-export type OutputEligibility = (url: string) => boolean
+type OutputEligibility = (url: string) => boolean
 
 export function outputAllowed(
   policy: RoutingPolicyReader,
