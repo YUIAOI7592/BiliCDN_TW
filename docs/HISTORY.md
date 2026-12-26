@@ -405,6 +405,7 @@
 
 ### 版本安裝紀錄
 
+- [v2.4.7 更新入口及安裝前置查證](TEST_REPORT.md#v247-install-check)。
 - [v2.4.6 兩種倍速順播、畫格和四次拖曳](../archive/retired/docs/TEST_REPORT_HISTORY.md#v246-iab-r1)。
 - [v2.4.5 安裝後原生尋位與實際補發](../archive/retired/docs/TEST_REPORT_HISTORY.md#v245-iab-r1)。
 - [v2.4.4 成品驗證與實站範圍](../archive/retired/docs/TEST_REPORT_HISTORY.md#v244-完整正文保存2026-12-25)。

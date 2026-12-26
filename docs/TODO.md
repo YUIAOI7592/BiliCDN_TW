@@ -6,7 +6,7 @@
 
 ## 目前狀態
 
-**v2.4.7 已[正式發布並核對公開下載](TEST_REPORT.md#v247-release)。** 本版[安裝與實站驗收](TEST_REPORT.md#來源隔離與實際安裝)涵蓋控制中心、順播與拖曳，尚未結案。
+**v2.4.7 已[正式發布並核對公開下載](TEST_REPORT.md#v247-release)。** [安裝前置查證](TEST_REPORT.md#v247-install-check)讀到 v2.4.6，兩個更新入口都未提供可操作的確認畫面。待內建瀏覽器的 Tampermonkey 更新後直接核對完整本體，再執行已核准的控制中心、順播及拖曳驗收。
 
 [v2.4.6 公開交付](../archive/retired/docs/TEST_REPORT_HISTORY.md#v246-公開交付核對2026-12-25)與[安裝後實站驗收](../archive/retired/docs/TEST_REPORT_HISTORY.md#v246-iab-r1)已結束。未自然出現的補發、試切與恢復情境保留原判，不追加窗口。
 
