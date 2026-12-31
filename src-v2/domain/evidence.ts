@@ -19,6 +19,15 @@ const positive = (value: unknown): value is number =>
 const speed = (value: number | null): number | null =>
   positive(value) ? Math.min(100_000, value) : null
 
+export const sampleThroughput = (sample: {
+  readonly speedEligible?: boolean | undefined
+  readonly bytes: number
+  readonly elapsedMs: number
+}): number | null =>
+  sample.speedEligible !== false && sample.bytes >= MIN_THROUGHPUT_BYTES && sample.elapsedMs > 0
+    ? (sample.bytes * 8) / sample.elapsedMs / 1000
+    : null
+
 /** Optional measurement facts; legacy rates remain usable without these facts. */
 export function sampleTiming(
   bytes: unknown,
@@ -88,11 +97,14 @@ function conservativeEwma(values: readonly number[]): number | null {
   }
   return speed(Math.min(fast, slow, values.at(-1)!) * (values.length === 1 ? 0.7 : 1))
 }
+
+const NO_RECORD = Object.freeze(evidenceWithPayload(null, 0).metrics)
 export const evidenceMetrics = (
   evidence: RouteEvidence | null,
   now: number,
   basis?: TimingBasis,
-): EvidenceMetrics => evidenceWithPayload(evidence, now, basis).metrics
+): EvidenceMetrics =>
+  evidence === null ? { ...NO_RECORD } : evidenceWithPayload(evidence, now, basis).metrics
 
 /** Timing rows and aggregate estimates must use exactly the same bounded, unique samples. */
 export function evidenceWithPayload(

@@ -10,7 +10,8 @@
 
 ## 版本
 
-- [v2.4.8 選路、傳輸與播放控制精簡（2026-12-26）](TEST_REPORT.md#驗收結論)，含[成品變化](TEST_REPORT.md#成品統計)、[行為核對](TEST_REPORT.md#受控案例)、[公開交付核對](TEST_REPORT.md#v248-release)及[更新後實站驗收](TEST_REPORT.md#v248-iab-r1)。
+- [v2.4.9 播放核心最佳化（2026-12-31）](TEST_REPORT.md#驗收結論)，含[成品變化](TEST_REPORT.md#成品統計)、[取捨](TEST_REPORT.md#候選取捨)、[量測](TEST_REPORT.md#效能量測)、[公開交付](TEST_REPORT.md#v249-release)及[實站驗收](TEST_REPORT.md#v249-iab-r1)。
+- [v2.4.8 選路、傳輸與播放控制精簡（2026-12-26）](../archive/retired/docs/TEST_REPORT_HISTORY.md#v248-完整正文保存2026-12-31)，含[公開交付核對](../archive/retired/docs/TEST_REPORT_HISTORY.md#v248-release)及[更新後實站驗收](../archive/retired/docs/TEST_REPORT_HISTORY.md#v248-iab-r1)。
 - [v2.4.7 起播精簡、恢復時間與候選限制（2026-12-26）](../archive/retired/docs/TEST_REPORT_HISTORY.md#v247-完整正文保存2026-12-26)，含[公開交付核對](../archive/retired/docs/TEST_REPORT_HISTORY.md#v247-release)及[更新後實站驗收](../archive/retired/docs/TEST_REPORT_HISTORY.md#v247-iab-r1)。
 - [v2.4.6 播放流程簡化與防護驗證（2026-12-25）](../archive/retired/docs/TEST_REPORT_HISTORY.md#v246-完整正文保存2026-12-26)，含[公開交付核對](../archive/retired/docs/TEST_REPORT_HISTORY.md#v246-公開交付核對2026-12-25)及[安裝後實站驗收](../archive/retired/docs/TEST_REPORT_HISTORY.md#v246-iab-r1)。
 - [v2.4.5 原生尋位與 100 毫秒補發（2026-12-25）](../archive/retired/docs/TEST_REPORT_HISTORY.md#v245-完整正文保存2026-12-25)，含[公開交付核對](../archive/retired/docs/TEST_REPORT_HISTORY.md#v245-公開交付核對2026-12-25)及[安裝後觸發驗證](../archive/retired/docs/TEST_REPORT_HISTORY.md#v245-iab-r1)。
@@ -255,7 +256,8 @@
 
 - [起播探測回報缺檔後的備援重選，v2.2.24](../archive/retired/docs/TEST_REPORT_HISTORY.md#v2224-完整正文保存2026-11-22)
 - [尋位期間的首次派送與起播測速，v2.2.25](../archive/retired/docs/TEST_REPORT_HISTORY.md#v2225-完整正文保存2026-11-22)
-- [起播探索、單次排序及原生來源更新，v2.4.8](TEST_REPORT.md#受控案例)。
+- [無紀錄排名、計速公式與 URL 建構，v2.4.9](TEST_REPORT.md#候選取捨)。
+- [起播探索、單次排序及原生來源更新，v2.4.8](../archive/retired/docs/TEST_REPORT_HISTORY.md#v248-完整正文保存2026-12-31)。
 - [量測預約、五分鐘速度時效、備站派送及受限候選，v2.4.7](../archive/retired/docs/TEST_REPORT_HISTORY.md#v247-完整正文保存2026-12-26)。
 - [起播測速、尋位、重載與備站限制，v2.4.6](../archive/retired/docs/TEST_REPORT_HISTORY.md#v246-完整正文保存2026-12-26)。
 - [尋位補發與拖曳選路分開處理，v2.4.5](../archive/retired/docs/TEST_REPORT_HISTORY.md#v245-完整正文保存2026-12-25)。
@@ -407,7 +409,8 @@
 
 ### 版本安裝紀錄
 
-- [v2.4.8 載入本體、控制中心、1× 與 2× 順播及 100 毫秒補發](TEST_REPORT.md#v248-iab-r1)。
+- [v2.4.9 拖曳配對期限與補發判定](TEST_REPORT.md#受控案例)，另見[安裝驗收](TEST_REPORT.md#v249-iab-r1)。
+- [v2.4.8 載入本體、控制中心、1× 與 2× 順播及 100 毫秒補發](../archive/retired/docs/TEST_REPORT_HISTORY.md#v248-iab-r1)。
 - [v2.4.7 更新入口及安裝前置查證](../archive/retired/docs/TEST_REPORT_HISTORY.md#v247-install-check)，另見[更新後的控制中心、兩種倍速順播、拖曳與補發](../archive/retired/docs/TEST_REPORT_HISTORY.md#v247-iab-r1)。
 - [v2.4.6 兩種倍速順播、畫格和四次拖曳](../archive/retired/docs/TEST_REPORT_HISTORY.md#v246-iab-r1)。
 - [v2.4.5 安裝後原生尋位與實際補發](../archive/retired/docs/TEST_REPORT_HISTORY.md#v245-iab-r1)。
@@ -484,7 +487,8 @@
 
 ## 日期
 
-- 2026-12-26 的 [v2.4.8 模組精簡與成品驗證](TEST_REPORT.md#自動驗證)及[安裝後實測](TEST_REPORT.md#v248-iab-r1)。
+- 2026-12-31 的 [v2.4.9 播放核心最佳化與效能驗收](TEST_REPORT.md#效能量測)。
+- 2026-12-26 的 [v2.4.8 模組精簡與成品驗證](../archive/retired/docs/TEST_REPORT_HISTORY.md#v248-完整正文保存2026-12-31)及[安裝後實測](../archive/retired/docs/TEST_REPORT_HISTORY.md#v248-iab-r1)。
 - 2026-12-26 的 [v2.4.7 五階段自動驗證](../archive/retired/docs/TEST_REPORT_HISTORY.md#v247-完整正文保存2026-12-26)。
 - 2026-12-25 的 [v2.4.6 播放、路線及設定驗證](../archive/retired/docs/TEST_REPORT_HISTORY.md#v246-完整正文保存2026-12-26)。
 - 2026-12-25 的 [v2.4.5 SeekKick 驗證](../archive/retired/docs/TEST_REPORT_HISTORY.md#v245-完整正文保存2026-12-25)。

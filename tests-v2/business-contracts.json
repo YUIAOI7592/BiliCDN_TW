@@ -287,6 +287,18 @@
       "tests": [
         ["application", "V241 SeekRoute busy release admits one early request without a wake at 1x"],
         ["application", "V241 SeekRoute busy release admits one early request without a wake at 2x"],
+        ["application", "V249 SeekRoute pairing after release by 99 ms at 1x"],
+        ["application", "V249 SeekRoute pairing after release by 100 ms at 1x"],
+        ["application", "V249 SeekRoute pairing after release by 101 ms at 1x"],
+        ["application", "V249 SeekRoute pairing after release by 99 ms at 2x"],
+        ["application", "V249 SeekRoute pairing after release by 100 ms at 2x"],
+        ["application", "V249 SeekRoute pairing after release by 101 ms at 2x"],
+        ["application", "V249 SeekRoute pairing after seeking by 99 ms at 1x"],
+        ["application", "V249 SeekRoute pairing after seeking by 100 ms at 1x"],
+        ["application", "V249 SeekRoute pairing after seeking by 101 ms at 1x"],
+        ["application", "V249 SeekRoute pairing after seeking by 99 ms at 2x"],
+        ["application", "V249 SeekRoute pairing after seeking by 100 ms at 2x"],
+        ["application", "V249 SeekRoute pairing after seeking by 101 ms at 2x"],
         ["application", "V241 seek route: a short range keeps the original route and reserves the first measurable video transfer"],
         ["domain", "V241 seek route requires two recent real transfers per video host"],
         ["domain", "V244 seek route compares shared video transfers with the same timing basis"],
@@ -923,6 +935,7 @@
       "rule": "禁止規則也覆蓋 playurl 主備、未歸類媒體、已快取備援和非 GET，禁止目標在送出前拒絕。",
       "tests": [
         ["adapters", "forbidden original cannot remain in playurl primary or backup [6]"],
+        ["application", "V249 Catalog output rejects a non-Catalog primary before rewriting"],
         ["progressive-routing", "routing unattributed originals apply the union of video and audio host restrictions"],
         ["adapters", "black invalidates cached fallback on next request [9]"],
         ["adapters", "dead invalidates cached fallback on next request [9]"],
@@ -941,7 +954,8 @@
         ["domain", "V227 routing: fresh inadequacy yields to a fresh adequate alternative"],
         ["domain", "V227 routing: provisional inadequacy reselects only when a recent adequate alternative exists"],
         ["domain", "V227 routing: legal fixed selection precedes fresh evidence and black restriction still wins"],
-        ["domain", "V246 ranking: circuit and capacity share one evidence read per candidate"]
+        ["domain", "V246 ranking: circuit and capacity share one evidence read per candidate"],
+        ["domain", "V249 absent evidence returns fresh metrics without masking an empty circuit"]
       ]
     },
     {
@@ -1384,7 +1398,13 @@
       "rule": "一般學習、熔斷信用、重試證明分開判定，短路不增加儲存或政策讀取。",
       "tests": [
         ["application", "V2216 admission: health samples, circuit credit and retry proof have separate qualifications"],
-        ["application", "V2216 admission: static predicates preserve short-circuit reads"]
+        ["application", "V2216 admission: static predicates preserve short-circuit reads"],
+        ["application", "V249 transport speed eligibility preserves short-circuit and timing reads"],
+        ["progressive-routing", "V249 speed credit: 65535 B, 100 ms, eligible=true"],
+        ["progressive-routing", "V249 speed credit: 65536 B, 0 ms, eligible=true"],
+        ["progressive-routing", "V249 speed credit: 65536 B, 100 ms, eligible=false"],
+        ["progressive-routing", "V249 speed credit: 65536 B, 100 ms, eligible=true"],
+        ["progressive-routing", "V249 speed credit: 65536 B, 100 ms, eligible=undefined"]
       ]
     },
     {
@@ -2308,7 +2328,8 @@
       "id": "data-url-limits",
       "rule": "媒體路徑辨識維持 URL 改寫長度及主機正規化上限。",
       "tests": [
-        ["domain", "V2219 media path recognition preserves the rewrite limit and oversized host boundary"]
+        ["domain", "V2219 media path recognition preserves the rewrite limit and oversized host boundary"],
+        ["domain", "V249 each rewrite owns its parsed URL and preserves the original path and query"]
       ]
     }
   ],

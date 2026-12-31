@@ -60,6 +60,44 @@ test('V2216 admission: health samples, circuit credit and retry proof have separ
   assert.equal(retryTransportEligible(request, { ...ordinary, finalHost: 'other.example' }), false)
 })
 
+test('V249 transport speed eligibility preserves short-circuit and timing reads', (t) => {
+  const f = fixture(testScope(t))
+  const url = media('admission', 'speed.m4s')
+  f.adapter.transform(dash(url))
+  const base = observation(start(f, url, 1).request)
+  for (const eligible of [false, true]) {
+    const reads: string[] = []
+    const result = classifyTransportResult({
+      ...base,
+      get speedEligible() {
+        reads.push('eligible')
+        return eligible
+      },
+      get bytes() {
+        reads.push('bytes')
+        return base.bytes
+      },
+      get elapsedMs() {
+        reads.push('duration')
+        return base.elapsedMs
+      },
+      get ttfbMs() {
+        reads.push('wait')
+        return base.ttfbMs
+      },
+    })
+    assert.equal(result.type, 'success')
+    assert.deepEqual(reads, [
+      'eligible',
+      ...(eligible ? ['bytes', 'duration', 'bytes', 'duration'] : []),
+      'wait',
+      'bytes',
+      'duration',
+      'wait',
+    ])
+  }
+})
+
 test('V2216 admission: static predicates preserve short-circuit reads', (t) => {
   const f = fixture(testScope(t)),
     url = media('admission', 'b.m4s')

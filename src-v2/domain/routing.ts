@@ -22,7 +22,6 @@ export interface RestrictionSnapshot {
   readonly defaultUnavailableHosts: ReadonlySet<string>
   readonly blackHosts: ReadonlySet<string>
   readonly deadHosts: ReadonlySet<string>
-  readonly hostLocked: ReadonlySet<string>
 }
 
 export interface RankRoutesInput {
@@ -58,8 +57,7 @@ const restrictionReasons = (
       catalogDisabled: input.restrictions.disabledCatalogHosts.has(host),
       defaultUnavailable: input.restrictions.defaultUnavailableHosts.has(host),
       hostLocked:
-        input.restrictions.hostLocked.has(host) ||
-        (!!input.fixedHost && (input.fixedHost !== host || candidate.type !== 'catalog-generated')),
+        !!input.fixedHost && (input.fixedHost !== host || candidate.type !== 'catalog-generated'),
       circuitOpen:
         !!(evidence && evidence.circuitUntil > now) ||
         (!input.fixedHost &&

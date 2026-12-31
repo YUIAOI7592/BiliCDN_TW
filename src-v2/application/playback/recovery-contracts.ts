@@ -7,6 +7,9 @@ import type { TimeoutSchedulerPort } from '../scheduler-contracts.ts'
 
 export type SeekWake = (permit: () => boolean) => void
 
+/** Exclusive limit for pairing pointer release and native seeking. SeekKick has its own timer. */
+export const SEEK_ROUTE_PAIRING_MS = 100
+
 export interface SeekRouteWindow {
   readonly at: number
   readonly route: () => boolean

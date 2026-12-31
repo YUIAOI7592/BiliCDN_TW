@@ -3,9 +3,10 @@ import assert from 'node:assert/strict'
 import { rankRoutes } from '../../../src-v2/domain/routing.ts'
 import { hardRestriction } from '../../../src-v2/domain/route-policy.ts'
 import { emptyEvidence } from '../../../src-v2/domain/evidence.ts'
+import { TRUSTED_CATALOG } from '../../../src-v2/domain/catalog.ts'
 
 test('V2213 policy: ranking and dispatch share restriction precedence', () => {
-  const host = 'upos-sz-mirrorali.bilivideo.com'
+  const [fixedHost, host] = TRUSTED_CATALOG
   const blackHosts = new Set([host]),
     deadHosts = new Set([host])
   const ranking = rankRoutes(
@@ -17,10 +18,9 @@ test('V2213 policy: ranking and dispatch share restriction precedence', () => {
         deadHosts,
         disabledCatalogHosts: new Set([host]),
         defaultUnavailableHosts: new Set([host]),
-        hostLocked: new Set([host]),
       },
       demand: { kind: 'video', requiredMbps: 5, highDemand: false },
-      fixedHost: host,
+      fixedHost,
       current: null,
       boundary: 'startup',
       failedHost: null,
@@ -30,7 +30,7 @@ test('V2213 policy: ranking and dispatch share restriction precedence', () => {
   assert.equal(
     hardRestriction(
       host,
-      { blackHosts, deadHosts, overrides: { [host]: false }, circuitUntil: 2000 },
+      { blackHosts, deadHosts, overrides: { [host]: false }, fixedHost, circuitUntil: 2000 },
       1000,
     ),
     'black',
@@ -44,4 +44,12 @@ test('V2213 policy: ranking and dispatch share restriction precedence', () => {
     'circuit-open',
   ])
   assert.equal(ranking[0]!.eligible, false)
+  assert.equal(
+    hardRestriction(
+      host,
+      { blackHosts: new Set(), deadHosts: new Set(), overrides: {}, fixedHost, circuitUntil: 2000 },
+      1000,
+    ),
+    'host-lock',
+  )
 })

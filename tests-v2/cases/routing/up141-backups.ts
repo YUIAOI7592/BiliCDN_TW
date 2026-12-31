@@ -72,6 +72,21 @@ function output(
   return result
 }
 
+test('V249 Catalog output rejects a non-Catalog primary before rewriting', () => {
+  const plan = decision([])
+  assert.equal(plan.action, 'rewrite')
+  const host = 'unlisted.bilivideo.com'
+  assert.equal(
+    catalogPlayerOutput(
+      'https://upos.example.akamaized.net/video.m4s',
+      { ...plan, host, candidate: { type: 'catalog-generated', host, kind: 'video' } },
+      () => assert.fail('unlisted target reached URL admission'),
+      () => false,
+    ),
+    null,
+  )
+})
+
 test('UP141-ROUTE measured sufficient backups diversify families before same-family headroom', () => {
   const result = output([
     ranked(ali2, 3),

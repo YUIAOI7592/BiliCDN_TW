@@ -7,6 +7,7 @@ import {
   playbackFramesAdvanced,
 } from '../../domain/playback-progress.ts'
 import {
+  SEEK_ROUTE_PAIRING_MS,
   type RecoveryPort,
   type RecoveryPlayerPort,
   type ResumePositionCapture,
@@ -198,7 +199,7 @@ export class RecoveryController implements RecoveryPort {
         now === null ||
         !Number.isFinite(now) ||
         now < at ||
-        now - at >= 100 ||
+        now - at >= SEEK_ROUTE_PAIRING_MS ||
         this.#offerRevision !== revision
       )
         return

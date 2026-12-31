@@ -56,7 +56,6 @@ function input(
       defaultUnavailableHosts: new Set(),
       blackHosts: new Set(),
       deadHosts: new Set(),
-      hostLocked: new Set(),
     },
     demand: { kind: 'video', requiredMbps: 10, highDemand: false },
     fixedHost: null,

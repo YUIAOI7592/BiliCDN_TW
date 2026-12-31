@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Bilibili CDN 台灣優化
 // @namespace    BiliCDN_TW
-// @version      2.4.8
+// @version      2.4.9
 // @description  台灣 CDN 與播放整合：自動選路、香港節點、起播與健康量測、慢請求重試及三頁控制中心
 // @author       jiyunshi <chocosensei214@gmail.com>
 // @license      MIT
@@ -250,6 +250,9 @@
   }
   __name(stallProgressTransition, "stallProgressTransition");
 
+  // src-v2/application/playback/recovery-contracts.ts
+  var SEEK_ROUTE_PAIRING_MS = 100;
+
   // src-v2/application/routing/early-retry-contracts.ts
   var reasons = Object.freeze([
     "not-started",
@@ -385,6 +388,7 @@
   var PROVEN_FAILURE_QUIET_MS = 30 * 60 * 1e3;
   var positive2 = /* @__PURE__ */ __name((value) => typeof value === "number" && Number.isFinite(value) && value > 0, "positive");
   var speed = /* @__PURE__ */ __name((value) => positive2(value) ? Math.min(1e5, value) : null, "speed");
+  var sampleThroughput = /* @__PURE__ */ __name((sample) => sample.speedEligible !== false && sample.bytes >= MIN_THROUGHPUT_BYTES && sample.elapsedMs > 0 ? sample.bytes * 8 / sample.elapsedMs / 1e3 : null, "sampleThroughput");
   function sampleTiming(bytes, elapsedMs, ttfbMs) {
     if (!Number.isSafeInteger(bytes) || !positive2(bytes) || !positive2(elapsedMs)) return null;
     if (ttfbMs != null && (typeof ttfbMs !== "number" || !Number.isFinite(ttfbMs) || ttfbMs < 0 || ttfbMs >= elapsedMs))
@@ -427,7 +431,8 @@
     return speed(Math.min(fast, slow, values.at(-1)) * (values.length === 1 ? 0.7 : 1));
   }
   __name(conservativeEwma, "conservativeEwma");
-  var evidenceMetrics = /* @__PURE__ */ __name((evidence, now, basis) => evidenceWithPayload(evidence, now, basis).metrics, "evidenceMetrics");
+  var NO_RECORD = Object.freeze(evidenceWithPayload(null, 0).metrics);
+  var evidenceMetrics = /* @__PURE__ */ __name((evidence, now, basis) => evidence === null ? { ...NO_RECORD } : evidenceWithPayload(evidence, now, basis).metrics, "evidenceMetrics");
   function evidenceWithPayload(evidence, now, basis) {
     const unique = /* @__PURE__ */ new Map();
     for (const sample of pruneSamples(evidence?.samples ?? [], now))
@@ -534,7 +539,7 @@
   var replaceUrlHost = /* @__PURE__ */ __name((value, host) => {
     const parsed = parseMediaUrl(value);
     if (!parsed || !parsed.replaceable) return null;
-    const next = new URL(parsed.url.href);
+    const next = parsed.url;
     next.hostname = host;
     next.port = "";
     next.protocol = "https:";
@@ -4230,7 +4235,7 @@
         dead: input.restrictions.deadHosts.has(host),
         catalogDisabled: input.restrictions.disabledCatalogHosts.has(host),
         defaultUnavailable: input.restrictions.defaultUnavailableHosts.has(host),
-        hostLocked: input.restrictions.hostLocked.has(host) || !!input.fixedHost && (input.fixedHost !== host || candidate.type !== "catalog-generated"),
+        hostLocked: !!input.fixedHost && (input.fixedHost !== host || candidate.type !== "catalog-generated"),
         circuitOpen: !!(evidence && evidence.circuitUntil > now) || !input.fixedHost && input.failedHost === host && ["verified-failure", "watchdog"].includes(input.boundary)
       })
     ];
@@ -4674,7 +4679,7 @@
           at: observation.completedAt,
           source: "transport",
           outcome: "success",
-          throughputMbps: observation.speedEligible !== false && observation.bytes >= MIN_THROUGHPUT_BYTES && observation.elapsedMs > 0 ? observation.bytes * 8 / observation.elapsedMs / 1e3 : null,
+          throughputMbps: sampleThroughput(observation),
           ttfbMs: observation.ttfbMs,
           failureKind: null,
           ...sampleTiming(observation.bytes, observation.elapsedMs, observation.ttfbMs) ?? {}
@@ -6123,7 +6128,11 @@
           at: this.clock.now(),
           source: "challenge",
           outcome,
-          throughputMbps: measurement?.speedEligible !== false && bytes >= MIN_THROUGHPUT_BYTES && elapsedMs > 0 ? bytes * 8 / elapsedMs / 1e3 : null,
+          throughputMbps: sampleThroughput({
+            speedEligible: measurement?.speedEligible,
+            bytes,
+            elapsedMs
+          }),
           ttfbMs,
           failureKind,
           ...sampleTiming(bytes, elapsedMs, ttfbMs) ?? {}
@@ -6863,8 +6872,7 @@
           disabledCatalogHosts,
           defaultUnavailableHosts,
           blackHosts: restriction.blackHosts,
-          deadHosts: restriction.deadHosts,
-          hostLocked: /* @__PURE__ */ new Set()
+          deadHosts: restriction.deadHosts
         }
       };
     }
@@ -7273,8 +7281,7 @@
           restrictions: {
             ...catalogRestrictions(settings.catalogOverrides),
             blackHosts: restriction.blackHosts,
-            deadHosts: restriction.deadHosts,
-            hostLocked: /* @__PURE__ */ new Set()
+            deadHosts: restriction.deadHosts
           },
           demand,
           fixedHost: settings.fixedHost,
@@ -8588,7 +8595,7 @@
         const allowed = /* @__PURE__ */ __name(() => !this.#token && this.isActive() && !this.networkProtected() && eligible() && !this.#token, "allowed");
         if (!allowed() || !route() || !intent.current() || !allowed() || !route()) return;
         const now = seek.monotonicNow();
-        if (now === null || !Number.isFinite(now) || now < at || now - at >= 100 || this.#offerRevision !== revision2)
+        if (now === null || !Number.isFinite(now) || now < at || now - at >= SEEK_ROUTE_PAIRING_MS || this.#offerRevision !== revision2)
           return;
         const valid = /* @__PURE__ */ __name(() => this.#seekRoute === offer && allowed() && route() && this.#seekRoute === offer, "valid");
         const check = /* @__PURE__ */ __name((read) => () => {
@@ -10851,7 +10858,7 @@
           return;
         if (drag?.routeCore && this.#seek.drag === drag) {
           this.#startSeekRoute(drag, position, start2, revision2);
-        } else if (released && !this.#seek.drag && released.rate === video.playbackRate && start2.at >= released.window.at && start2.at - released.window.at < 100 && released.drag.video === video && released.drag.player === this.sources.player() && released.drag.lifecycle === this.sources.lifecycleKey() && released.drag.routeCore === safeCall(released.drag.player, "__core") && released.drag.position !== position) {
+        } else if (released && !this.#seek.drag && released.rate === video.playbackRate && start2.at >= released.window.at && start2.at - released.window.at < SEEK_ROUTE_PAIRING_MS && released.drag.video === video && released.drag.player === this.sources.player() && released.drag.lifecycle === this.sources.lifecycleKey() && released.drag.routeCore === safeCall(released.drag.player, "__core") && released.drag.position !== position) {
           if (!released.window.route()) return;
           this.#startSeekRoute(released.drag, position, start2, revision2);
           if (!released.drag.start || revision2 !== this.#seek.revision || released.pointer !== this.#seek.pointerRevision || released.user !== this.#userRevision || released.goal && (released.goal !== this.#seek.goal || released.goal.position !== position))

@@ -49,6 +49,7 @@ import {
   evidenceMetrics,
   EVIDENCE_TTL_MS,
   MIN_THROUGHPUT_BYTES,
+  sampleThroughput,
   sampleTiming,
   addEvidenceSample,
   emptyEvidence,
@@ -2569,10 +2570,11 @@ export class RouteCoordinator implements RouteCoordinatorPort {
         at: this.clock.now(),
         source: 'challenge',
         outcome,
-        throughputMbps:
-          measurement?.speedEligible !== false && bytes >= MIN_THROUGHPUT_BYTES && elapsedMs > 0
-            ? (bytes * 8) / elapsedMs / 1000
-            : null,
+        throughputMbps: sampleThroughput({
+          speedEligible: measurement?.speedEligible,
+          bytes,
+          elapsedMs,
+        }),
         ttfbMs,
         failureKind,
         ...(sampleTiming(bytes, elapsedMs, ttfbMs) ?? {}),
@@ -3809,7 +3811,6 @@ export class RouteCoordinator implements RouteCoordinatorPort {
         defaultUnavailableHosts,
         blackHosts: restriction.blackHosts,
         deadHosts: restriction.deadHosts,
-        hostLocked: new Set(),
       },
     }
   }
@@ -4529,7 +4530,6 @@ export class RouteCoordinator implements RouteCoordinatorPort {
           ...catalogRestrictions(settings.catalogOverrides),
           blackHosts: restriction.blackHosts,
           deadHosts: restriction.deadHosts,
-          hostLocked: new Set(),
         },
         demand,
         fixedHost: settings.fixedHost,

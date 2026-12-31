@@ -17,6 +17,7 @@ import {
 import { PlayerReloadOwnership, type PlayerControlSources } from './player-reload.ts'
 import { PlayerRestoreCommands, type RestoreCommandResult } from './player-restore.ts'
 import {
+  SEEK_ROUTE_PAIRING_MS,
   type ResumePositionCapture,
   type RestoreCommand,
   type RestoreGuard,
@@ -872,7 +873,7 @@ export class PlayerControlObserver {
         !this.#seek.drag &&
         released.rate === video.playbackRate &&
         start.at >= released.window.at &&
-        start.at - released.window.at < 100 &&
+        start.at - released.window.at < SEEK_ROUTE_PAIRING_MS &&
         released.drag.video === video &&
         released.drag.player === this.sources.player() &&
         released.drag.lifecycle === this.sources.lifecycleKey() &&

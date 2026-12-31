@@ -1,5 +1,5 @@
 import { isCatalogHost } from '../../domain/catalog.ts'
-import { MIN_THROUGHPUT_BYTES, sampleTiming } from '../../domain/evidence.ts'
+import { MIN_THROUGHPUT_BYTES, sampleThroughput, sampleTiming } from '../../domain/evidence.ts'
 import { type EvidenceSample } from '../../domain/evidence-model.ts'
 import { type MediaKind, type RepresentationId } from '../../domain/model.ts'
 import { type RequestContext, type TransportObservation } from '../../domain/transport-model.ts'
@@ -216,12 +216,7 @@ export function classifyTransportResult(observation: TransportObservation): Tran
         at: observation.completedAt,
         source: 'transport',
         outcome: 'success',
-        throughputMbps:
-          observation.speedEligible !== false &&
-          observation.bytes >= MIN_THROUGHPUT_BYTES &&
-          observation.elapsedMs > 0
-            ? (observation.bytes * 8) / observation.elapsedMs / 1000
-            : null,
+        throughputMbps: sampleThroughput(observation),
         ttfbMs: observation.ttfbMs,
         failureKind: null,
         ...(sampleTiming(observation.bytes, observation.elapsedMs, observation.ttfbMs) ?? {}),

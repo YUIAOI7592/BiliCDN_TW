@@ -5,6 +5,7 @@ import {
   addEvidenceSample,
   emptyEvidence,
   evidenceMetrics,
+  evidenceWithPayload,
 } from '../../../src-v2/domain/evidence.ts'
 import { assessDemandRatio, chooseRoute, rankRoutes } from '../../../src-v2/domain/routing.ts'
 import { decisionId } from '../../../src-v2/domain/model.ts'
@@ -16,6 +17,25 @@ import {
   isOversizedBilibiliMedia,
   MEDIA_URL_MAX_LENGTH,
 } from '../../../src-v2/domain/url-policy.ts'
+
+test('V249 absent evidence returns fresh metrics without masking an empty circuit', () => {
+  const expected = evidenceWithPayload(null, 0).metrics
+  for (const basis of [undefined, 'fetch-consumer', 'xhr-terminal', 'probe-reader'] as const) {
+    const first = evidenceMetrics(null, 0, basis)
+    assert.deepEqual(first, expected)
+    assert.equal(Reflect.set(first, 'successCount', 99), true)
+    assert.deepEqual(evidenceMetrics(null, 2_000_000_000_000, basis), expected)
+  }
+  for (const kind of ['video', 'audio'] as const) {
+    const empty = { ...emptyEvidence(TRUSTED_CATALOG[0], kind), circuitUntil: 1000 }
+    assert.equal(evidenceMetrics(empty, 999).state, 'circuit-open')
+    assert.deepEqual(evidenceMetrics(empty, 1000), {
+      ...expected,
+      revalidationRequired: true,
+      capacityConfidence: 'revalidation',
+    })
+  }
+})
 
 test('V246 ranking: circuit and capacity share one evidence read per candidate', () => {
   const candidates = catalogCandidates('video')
@@ -32,7 +52,6 @@ test('V246 ranking: circuit and capacity share one evidence read per candidate',
         deadHosts: new Set(),
         disabledCatalogHosts: new Set(),
         defaultUnavailableHosts: new Set(),
-        hostLocked: new Set(),
       },
       demand: { kind: 'video', requiredMbps: 4, highDemand: false },
       fixedHost: null,
@@ -50,6 +69,18 @@ test('V246 ranking: circuit and capacity share one evidence read per candidate',
     ranking.filter((row) => !row.eligible).map((row) => row.candidate.host),
     [TRUSTED_CATALOG[0]],
   )
+})
+
+test('V249 each rewrite owns its parsed URL and preserves the original path and query', () => {
+  const suffix = '/upgcxcode/a%2Fb/1.m4s?item=%2B&item=two+words#part'
+  const source = `http://upos-sz-mirrorali.bilivideo.com:443${suffix}`
+  const first = parseMediaUrl(source)!.url
+  assert.notEqual(parseMediaUrl(source)!.url, first)
+  for (const host of TRUSTED_CATALOG) {
+    assert.equal(replaceUrlHost(source, host), `https://${host}${suffix}`)
+    assert.equal(first.href, source)
+  }
+  assert.equal(replaceUrlHost('//outside.example/video.m4s', TRUSTED_CATALOG[0]), null)
 })
 
 test('V2219 media path recognition preserves the rewrite limit and oversized host boundary', () => {
@@ -220,7 +251,6 @@ async function checkOneSampleUses70Percent1(t: TestContext): Promise<void> {
       defaultUnavailableHosts: new Set<string>(),
       blackHosts: new Set([candidate.host]),
       deadHosts: new Set<string>(),
-      hostLocked: new Set<string>(),
     },
     demand: { kind: 'video' as const, requiredMbps: 8, highDemand: false },
     fixedHost: candidate.host,
@@ -253,7 +283,6 @@ async function checkColdStartRewritesToCatalogDefault2(t: TestContext): Promise<
       defaultUnavailableHosts: new Set<string>(),
       blackHosts: new Set([candidate.host]),
       deadHosts: new Set<string>(),
-      hostLocked: new Set<string>(),
     },
     demand: { kind: 'video' as const, requiredMbps: 8, highDemand: false },
     fixedHost: candidate.host,

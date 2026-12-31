@@ -801,3 +801,42 @@ test('routing convergence throughput sampling keeps byte and elapsed-time bounda
     [null, null, 5.24288],
   )
 })
+
+for (const [bytes, elapsedMs, speedEligible, expected] of [
+  [65_535, 100, true, null],
+  [65_536, 0, true, null],
+  [65_536, 100, false, null],
+  [65_536, 100, true, 5.24288],
+  [65_536, 100, undefined, 5.24288],
+] as const) {
+  test(`V249 speed credit: ${bytes} B, ${elapsedMs} ms, eligible=${speedEligible}`, async (t) => {
+    const f = await capacityRoute(t)
+    const { routes, applied } = f
+    await f.evidence.clear()
+    const host = applied.decision.host!
+    const read = () => f.evidence.get(host, 'video')?.samples.at(-1)
+    const timing = speedEligible === undefined ? {} : { speedEligible }
+    const candidate = routes.startupOptions(f.url)!.candidates.find((row) => row.host === host)!
+    await routes.recordStartupSuccess(candidate, bytes, elapsedMs, 10, undefined, timing)
+    assert.equal(read()?.throughputMbps, expected ?? undefined)
+    f.clock.advance(1)
+    const saved = await routes.recordChallenge(
+      applied,
+      bytes,
+      elapsedMs,
+      10,
+      'success',
+      null,
+      undefined,
+      timing,
+    )
+    assert.ok(saved)
+    assert.equal(read()?.source, 'challenge')
+    assert.equal(read()?.throughputMbps, expected)
+    f.clock.advance(1)
+    await routes.observe(completion(f, applied, 3, { bytes, elapsedMs, ...timing }))
+    assert.equal(read()?.source, 'transport')
+    assert.equal(read()?.throughputMbps, expected)
+    assert.equal(read()?.ttfbMs, 10)
+  })
+}

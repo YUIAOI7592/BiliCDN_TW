@@ -99,7 +99,7 @@ export const isOversizedBilibiliMedia = (value: string): boolean => {
 export const replaceUrlHost = (value: string, host: string): string | null => {
   const parsed = parseMediaUrl(value)
   if (!parsed || !parsed.replaceable) return null
-  const next = new URL(parsed.url.href)
+  const next = parsed.url
   next.hostname = host
   next.port = ''
   next.protocol = 'https:'

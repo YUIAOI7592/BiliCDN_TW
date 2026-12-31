@@ -1,12 +1,14 @@
 # 目前工作
 
-現行版本 **v2.4.8**。本頁只維護工作狀態、未完成項目及停止邊界。驗收結果見 [TEST_REPORT](TEST_REPORT.md)，歷史證據由 [HISTORY](HISTORY.md) 追溯。
+現行版本 **v2.4.9**。本頁只維護工作狀態、未完成項目及停止邊界。驗收結果見 [TEST_REPORT](TEST_REPORT.md)，歷史證據由 [HISTORY](HISTORY.md) 追溯。
 
 <a name="另案處理的產品契約"></a>
 
 ## 目前狀態
 
-**v2.4.8 已[正式發布](TEST_REPORT.md#v248-release)，[更新後實站驗收](TEST_REPORT.md#v248-iab-r1)已結束。** 控制中心、順播、拖曳與補發結果已記錄。停用期間沒有排名，兩次緩衝外拖曳均無達標備站。停用原因顯示、試切及沿用缺少實站樣本，不追加窗口。
+**v2.4.9 播放核心最佳化進入發行前驗收。** [公開交付核對](TEST_REPORT.md#v249-release)後查證安裝版本，再執行一輪[重點實站驗收](TEST_REPORT.md#v249-iab-r1)。
+
+[v2.4.8 實站驗收](../archive/retired/docs/TEST_REPORT_HISTORY.md#v248-iab-r1)已結束。停用原因顯示、試切及沿用缺少實站樣本，不追加窗口。
 
 [v2.4.7 實站驗收](../archive/retired/docs/TEST_REPORT_HISTORY.md#v247-iab-r1)已結束。停用站未進入當前影片排名，且沒有可試切的備站。兩項實站證據維持不足，不追加窗口。
 

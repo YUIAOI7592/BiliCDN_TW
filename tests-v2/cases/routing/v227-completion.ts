@@ -44,7 +44,6 @@ function facts(incomplete = false, age = 0, requestBytes: number | null = 65536)
       defaultUnavailableHosts: new Set<string>(),
       blackHosts: new Set<string>(),
       deadHosts: new Set<string>(),
-      hostLocked: new Set<string>(),
     },
     demand: { kind: 'video' as const, requiredMbps: 5, highDemand: false },
     fixedHost: null,

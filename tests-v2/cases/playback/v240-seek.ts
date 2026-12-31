@@ -193,6 +193,7 @@ function dragFixture(
     send(end, hit)
   }
   return {
+    scope,
     clock,
     state,
     video,
@@ -363,6 +364,40 @@ for (const change of [
   })
 
 for (const first of ['release', 'seeking']) {
+  for (const rate of [1, 2])
+    for (const delay of [99, 100, 101])
+      test(`V249 SeekRoute pairing after ${first} by ${delay} ms at ${rate}x`, (t) => {
+        const f = dragFixture(t)
+        f.video.playbackRate = rate
+        const wakes: number[] = []
+        const onSeeking = (event: Event) => {
+          if (!event.isTrusted) wakes.push(f.clock.now())
+        }
+        f.video.addEventListener('seeking', onSeeking)
+        f.scope.defer(() => f.video.removeEventListener('seeking', onSeeking))
+        f.send('pointerdown')
+        const nativeAt = f.clock.now() + (first === 'release' ? delay : 0)
+        if (first === 'release') f.send('pointerup')
+        else f.seeking()
+        f.clock.advance(delay)
+        assert.equal(f.state.offers.length, 0)
+        if (first === 'release') f.seeking()
+        else f.send('pointerup')
+
+        const paired = delay === 99
+        assert.equal(f.state.offers.length, paired ? 1 : 0)
+        const route = f.state.route
+        assert.equal(route?.rate, paired ? rate : undefined)
+        assert.equal(route?.current(), paired ? true : undefined)
+        f.clock.advance(200)
+        assert.deepEqual(wakes, [nativeAt + 100])
+        assert.equal(f.state.route, route)
+        assert.equal(f.clock.pendingCount, 0)
+        f.recovery.reset()
+        assert.equal(f.state.route, null)
+        if (route) assert.equal(route.current(), false)
+      })
+
   test(`V241 SeekRoute activity after ${first} keeps routing and only counts since seeking`, (t) => {
     let revision = 0
     const f = dragFixture(t, () => {
