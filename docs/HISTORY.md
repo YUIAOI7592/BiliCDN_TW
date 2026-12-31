@@ -487,7 +487,7 @@
 
 ## 日期
 
-- 2026-12-31 的 [v2.4.9 播放核心最佳化與效能驗收](TEST_REPORT.md#效能量測)。
+- 2026-12-31 的 [v2.4.9 播放核心最佳化與效能驗收](TEST_REPORT.md#效能量測)及[安裝後實測](TEST_REPORT.md#v249-iab-r1)。
 - 2026-12-26 的 [v2.4.8 模組精簡與成品驗證](../archive/retired/docs/TEST_REPORT_HISTORY.md#v248-完整正文保存2026-12-31)及[安裝後實測](../archive/retired/docs/TEST_REPORT_HISTORY.md#v248-iab-r1)。
 - 2026-12-26 的 [v2.4.7 五階段自動驗證](../archive/retired/docs/TEST_REPORT_HISTORY.md#v247-完整正文保存2026-12-26)。
 - 2026-12-25 的 [v2.4.6 播放、路線及設定驗證](../archive/retired/docs/TEST_REPORT_HISTORY.md#v246-完整正文保存2026-12-26)。

@@ -6,7 +6,7 @@
 
 ## 目前狀態
 
-**v2.4.9 已正式發布並完成[公開交付核對](TEST_REPORT.md#v249-release)。** [首次查證](TEST_REPORT.md#v249-iab-r1)發現內建瀏覽器仍載入 v2.4.8。待 Tampermonkey 更新後直接核對本體，再執行未開始的 1×、2× 順播與緩衝內外拖曳。
+**v2.4.9 已正式發布，[公開交付](TEST_REPORT.md#v249-release)與[更新後實站驗收](TEST_REPORT.md#v249-iab-r1)已結束。** 當頁已核對新版。沒有合格試切備站，實際試切與沿用維持證據不足，依計畫不追加窗口。
 
 [v2.4.8 實站驗收](../archive/retired/docs/TEST_REPORT_HISTORY.md#v248-iab-r1)已結束。停用原因顯示、試切及沿用缺少實站樣本，不追加窗口。
 
