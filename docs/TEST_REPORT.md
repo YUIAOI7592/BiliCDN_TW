@@ -95,7 +95,11 @@ v2.4.8 五份原件與[原標籤](https://github.com/YUIAOI7592/BiliCDN_TW/tree/
 
 ### v2.4.9 公開交付核對
 
-本節於封裝時尚未發布。正式交付須比對遠端提交、標籤、唯一附件與公開更新網址的版本、大小及 SHA-256。
+2026-12-31 11:39:24（臺北時間）發布 [v2.4.9 正式版](https://github.com/YUIAOI7592/BiliCDN_TW/releases/tag/v2.4.9)。發布時的遠端 `main` 與 `v2.4.9` 標籤同指 [`6335de8`](https://github.com/YUIAOI7592/BiliCDN_TW/commit/6335de88ae7bbaa5e098e24bd9234132c2ed7a72)。GitHub 將本版列為 latest，草稿與預發行均為否。唯一附件為 `BiliCDN_TW.user.js`。
+
+- `npm run package` 退出 0。[五份原件](https://github.com/YUIAOI7592/BiliCDN_TW/tree/v2.4.9/Release/v2.4.9)、四列校驗、建置清單的 134 個輸入、兩份文件快照、兩個更新網址與保護登記均已核對。
+- 登記後的完整 `npm run verify`、`git diff --check` 與 `git diff --cached --check` 均退出 0。再以還原根驗證封存，原有 677 份檔案相符，納入新原件後共 111 份校驗表、486 列，無異常。
+- [公開更新入口](https://github.com/YUIAOI7592/BiliCDN_TW/releases/latest/download/BiliCDN_TW.user.js)未帶登入憑證下載，HTTP 200，標頭版本 `2.4.9`。公開檔與正式腳本逐位元組一致。附件、受測成品與下載檔均為 710,271 位元組，SHA-256 均為 `cc96dd8d590c27872b805ea81865fbeea9ad98493e0187de34ddb538320c8876`。
 
 ## 來源隔離與實際安裝
 

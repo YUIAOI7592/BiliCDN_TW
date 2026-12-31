@@ -6,7 +6,7 @@
 
 ## 目前狀態
 
-**v2.4.9 播放核心最佳化進入發行前驗收。** [公開交付核對](TEST_REPORT.md#v249-release)後查證安裝版本，再執行一輪[重點實站驗收](TEST_REPORT.md#v249-iab-r1)。
+**v2.4.9 已正式發布並完成[公開交付核對](TEST_REPORT.md#v249-release)。** 接續查證 Codex 內建瀏覽器載入的版本，再執行一輪[重點實站驗收](TEST_REPORT.md#v249-iab-r1)。
 
 [v2.4.8 實站驗收](../archive/retired/docs/TEST_REPORT_HISTORY.md#v248-iab-r1)已結束。停用原因顯示、試切及沿用缺少實站樣本，不追加窗口。
 
